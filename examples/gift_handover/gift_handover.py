@@ -21,9 +21,19 @@ from typing import List, Literal, Optional, Tuple, Union
 import mujoco
 import numpy as np
 import tyro
-from handover_scene import CheckConfig, ControlConfig, HandoverPhysics, SceneConfig, summarize
+from handover_scene import (
+    CheckConfig,
+    ControlConfig,
+    DisturbanceConfig,
+    HandoverPhysics,
+    SceneConfig,
+    add_wrench_arrows,
+    summarize,
+)
 from scipy.spatial.transform import Rotation, Slerp
+from sim_camera import SimCamera, SimPersonOracle
 
+from i2rt.motor_drivers.utils import MotorType
 from i2rt.robots.get_robot import get_yam_robot
 from i2rt.robots.kinematics import Kinematics
 from i2rt.robots.robot import Robot
@@ -64,12 +74,14 @@ class TaskConfig:
     (top-down stops being reachable ~0.45 m out)."""
     pick_yaw_deg: float = 0.0
     """Rotation of the top-down grasp about vertical; 0 puts the jaws along the base Y axis."""
-    park_radius: float = 0.08
-    park_z: float = 0.12
+    park_radius: float = 0.26
+    park_z: float = 0.27
     park_bearing_deg: float = 0.0
-    """Parked pose: the arm waits with the gripper pointing down, close to the base's vertical axis (this radius,
-    height and bearing, +X = toward the person). Every handover starts and ends here; the arm first travels to the
-    gift, picks it up, delivers it, and returns."""
+    park_pitch_deg: float = 10.0
+    """Parked pose: the **look pose**. The gripper points at the person (bearing 0 = +X), tipped up by this angle,
+    so the wrist camera sees them. ``park_radius``/``park_z`` place the fingertip midpoint. Every handover starts and
+    ends here: the arm waits, and once the camera sees a person it travels to the gift, picks it up, delivers it,
+    and returns. A forward-pointing YAM reaches only roughly 0.24-0.30 m out at 0.24-0.30 m up."""
     table_z: float = 0.0
     """Table surface height in the base frame. The planner refuses any sample below table_z + clearance."""
     table_clearance: float = 0.015
@@ -95,6 +107,16 @@ def pick_xyz(cfg: TaskConfig) -> np.ndarray:
 
 def park_xyz(cfg: TaskConfig) -> np.ndarray:
     return np.array(_polar(cfg.park_radius, cfg.park_bearing_deg, cfg.table_z + cfg.park_z))
+
+
+def park_rotation(cfg: TaskConfig) -> np.ndarray:
+    """grasp_site orientation at the look pose: approach axis (+Z of the tool) along the bearing, tipped up by
+    ``park_pitch_deg``; tool +X (jaw stroke) horizontal and +Y down, so the camera's image is upright."""
+    forward = np.array(
+        [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]
+    )  # columns x=(0,-1,0) y=(0,0,-1) z=(1,0,0)
+    tip = Rotation.from_euler("y", -cfg.park_pitch_deg, degrees=True).as_matrix()
+    return Rotation.from_euler("z", cfg.park_bearing_deg, degrees=True).as_matrix() @ tip @ forward
 
 
 @dataclass
@@ -313,33 +335,97 @@ class EnterTrigger:
         return True
 
 
+class SimWaitForPerson:
+    """Gate for ``HandoverPhysics.run``: the wrist camera watches until a person has been seen ``confirm`` checks
+    in a row. The stand-in person appears ``arrives_s`` seconds in (negative = never). ``box`` and ``seen`` hold the
+    latest detection for the GIF overlay."""
+
+    def __init__(
+        self,
+        sim: HandoverPhysics,
+        oracle: SimPersonOracle,
+        arrives_s: float,
+        detect_hz: float = 5.0,
+        confirm: int = 3,
+    ) -> None:
+        self._sim, self._oracle = sim, oracle
+        self._arrives, self._period, self._confirm = arrives_s, 1.0 / detect_hz, confirm
+        self._next, self._streak = 0.0, 0
+        self.box: Optional[Tuple[int, int, int, int]] = None
+        self.detected_at: Optional[float] = None
+
+    def __call__(self, t: float) -> bool:
+        self._sim.set_person_visible(0.0 <= self._arrives <= t)
+        if t >= self._next:
+            self._next = t + self._period
+            self.box = self._oracle.detect()
+            self._streak = self._streak + 1 if self.box else 0
+        if self._streak >= self._confirm:
+            self.detected_at = t
+            return True
+        return False
+
+
 class CameraPersonTrigger:
     """Fires once a person has been seen in ``confirm_frames`` consecutive frames.
 
-    ``source`` is whatever cv2.VideoCapture opens: a device index (GoPro in USB webcam mode, or an HDMI
-    capture card), or a URL (RTSP / UDP stream). Detection is OpenCV's built-in HOG person detector, which
-    needs no extra dependency; swap ``_person_present`` for YOLO or MediaPipe if it is too weak.
+    ``source`` is whatever cv2.VideoCapture opens: a device index (webcam, GoPro in USB webcam mode, or an HDMI
+    capture card), or a URL (RTSP / UDP stream). ``detector`` is ``"yolo"`` (Ultralytics, COCO class 0 = person;
+    install ``ultralytics`` yourself, it is AGPL-3.0 and not a repo dependency) or ``"hog"`` (OpenCV's built-in
+    full-body detector, no extra dependency, weak). With ``preview`` a window shows the boxes (needs a display).
     """
 
-    def __init__(self, source: Union[int, str], confirm_frames: int = 5, min_box_height_frac: float = 0.35) -> None:
+    def __init__(
+        self,
+        source: Union[int, str],
+        detector: str = "hog",
+        confirm_frames: int = 5,
+        min_box_height_frac: float = 0.35,
+        yolo_model: str = "yolov8n.pt",
+        yolo_conf: float = 0.5,
+        preview: bool = False,
+    ) -> None:
         import cv2
 
         self._cv2 = cv2
         self._cap = cv2.VideoCapture(source)
         if not self._cap.isOpened():
             raise RuntimeError(f"cannot open camera source {source!r}")
-        self._hog = cv2.HOGDescriptor()
-        self._hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
         self._confirm = confirm_frames
         self._min_h = min_box_height_frac
+        self._preview = preview
+        self._yolo = None
+        self._hog = None
+        if detector == "yolo":
+            from ultralytics import YOLO
+
+            self._yolo = YOLO(yolo_model)  # downloads the weights on first use
+            self._conf = yolo_conf
+        else:
+            self._hog = cv2.HOGDescriptor()
+            self._hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+
+    def _boxes(self, frame: np.ndarray) -> List[Tuple[int, int, int, int]]:
+        """Person boxes (x0, y0, x1, y1) in pixels."""
+        if self._yolo is not None:
+            res = self._yolo.predict(frame, classes=[0], conf=self._conf, verbose=False)[0]
+            return [tuple(int(v) for v in b) for b in res.boxes.xyxy.cpu().numpy()]  # type: ignore[misc]
+        scale = 480.0 / frame.shape[0]
+        small = self._cv2.resize(frame, None, fx=scale, fy=scale)
+        found, _ = self._hog.detectMultiScale(small, winStride=(8, 8), padding=(8, 8), scale=1.05)  # type: ignore[union-attr]
+        return [(int(x / scale), int(y / scale), int((x + w) / scale), int((y + h) / scale)) for x, y, w, h in found]
 
     def _person_present(self, frame: np.ndarray) -> bool:
-        h = frame.shape[0]
-        scale = 480.0 / h
-        small = self._cv2.resize(frame, None, fx=scale, fy=scale)
-        boxes, _ = self._hog.detectMultiScale(small, winStride=(8, 8), padding=(8, 8), scale=1.05)
+        boxes = self._boxes(frame)
         # A tall box means the person is close to the camera, i.e. actually at the table.
-        return any(bh / small.shape[0] >= self._min_h for (_, _, _, bh) in boxes)
+        ok = [b for b in boxes if (b[3] - b[1]) / frame.shape[0] >= self._min_h]
+        if self._preview:
+            for x0, y0, x1, y1 in boxes:
+                good = (x0, y0, x1, y1) in ok
+                self._cv2.rectangle(frame, (x0, y0), (x1, y1), (0, 255, 0) if good else (0, 165, 255), 2)
+            self._cv2.imshow("person trigger", frame)
+            self._cv2.waitKey(1)
+        return bool(ok)
 
     def wait(self) -> bool:
         seen = 0
@@ -354,6 +440,8 @@ class CameraPersonTrigger:
 
     def close(self) -> None:
         self._cap.release()
+        if self._preview:
+            self._cv2.destroyAllWindows()
 
 
 # --------------------------------------------------------------------------------------
@@ -382,8 +470,8 @@ def ramp_to(robot: Robot, target: np.ndarray, seconds: float, hz: float = 50.0) 
         time.sleep(1.0 / hz)
 
 
-PARK_SEED = np.array([0.0, 1.2, 1.0, -1.5, 0.0, 0.0])
-"""IK seed for the parked pose (top-down branch, joint1 facing the person)."""
+PARK_SEED = np.array([0.0, 0.2, 0.3, 0.1, 0.0, 0.0])
+"""IK seed for the look pose: the arm nearly stretched out toward the person."""
 
 
 def top_down_seed(cfg: TaskConfig) -> np.ndarray:
@@ -409,8 +497,22 @@ class Args:
     """With --physics: watch it live in a MuJoCo window, in real time."""
     video: Optional[str] = None
     """With --physics: also write a GIF of the run here (works headless)."""
-    trigger: Literal["enter", "camera", "now"] = "enter"
+    trigger: Literal["enter", "camera", "now", "sim"] = "enter"
+    """What starts a handover. ``sim`` (with --physics): the sim wrist camera watches the look pose until the stand-in
+    person appears (--person-arrives-s)."""
+    person_arrives_s: float = 3.0
+    """With --trigger sim: simulated seconds until the person steps in front of the table (negative = never)."""
+    wait_timeout_s: float = 30.0
+    """With --trigger sim: give up waiting after this many simulated seconds."""
     camera_source: str = "0"
+    detector: Literal["hog", "yolo"] = "hog"
+    """Person detector for --trigger camera. ``yolo`` needs ``pip install ultralytics`` (AGPL-3.0)."""
+    yolo_model: str = "yolov8n.pt"
+    yolo_conf: float = 0.5
+    min_person_height_frac: float = 0.35
+    """A person counts only when their box is at least this fraction of the frame height."""
+    preview: bool = False
+    """Show the camera with detection boxes in a window (needs a display)."""
     """Device index or stream URL for --trigger camera."""
     once: bool = False
     """Do one handover then exit."""
@@ -419,6 +521,8 @@ class Args:
     planner: PlannerConfig = field(default_factory=PlannerConfig)
     ctrl: ControlConfig = field(default_factory=ControlConfig)
     checks: CheckConfig = field(default_factory=CheckConfig)
+    dist: DisturbanceConfig = field(default_factory=DisturbanceConfig)
+    """External wrench on the gripper (--dist.force-std N, --dist.torque-std N m, per axis); off by default."""
 
 
 def _report(traj: PlannedTrajectory, planner: IKPlanner) -> None:
@@ -448,6 +552,8 @@ def make_sim(args: Args, planner: IKPlanner) -> HandoverPhysics:
         kd=hw.kd,
         coulomb_friction=hw.coulomb_friction,
         ctrl=args.ctrl,
+        torque_limits=np.array([MotorType.get_motor_constants(t).TORQUE_MAX for _, t in hw.motor_list]),
+        dist=args.dist,
     )
 
 
@@ -457,6 +563,11 @@ def run_physics(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigg
     if trigger is not None:
         trigger.wait()  # type: ignore[attr-defined]
         print("person detected -> handover")
+    wrist = gate = None
+    if args.trigger == "sim":
+        wrist = SimCamera(sim, "wrist_cam")
+        gate = SimWaitForPerson(sim, SimPersonOracle(wrist), args.person_arrives_s)
+    sim.set_person_visible(args.trigger != "sim")  # in sim mode the person is absent until they "arrive"
 
     frames: List[np.ndarray] = []
     frame_cb = None
@@ -468,9 +579,46 @@ def run_physics(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigg
         cam.lookat[:] = [0.25, -0.12, 0.05]
         cam.distance, cam.azimuth, cam.elevation = 1.3, 100.0, -30.0
 
+        import cv2
+
+        body = sim.model.body(args.dist.body).id
+        show_wrench = args.dist.force_std > 0 or args.dist.torque_std > 0
+
         def frame_cb(model, data) -> None:  # noqa: ANN001
             renderer.update_scene(data, cam)
-            frames.append(renderer.render().copy())
+            if show_wrench:
+                add_wrench_arrows(renderer.scene, data.xipos[body], sim.wrench)
+            img = renderer.render().copy()
+            if wrist is not None:  # picture-in-picture: what the wrist camera sees right now
+                small = cv2.resize(wrist.read().image, (284, 160))
+                if gate is not None and gate.detected_at is None:
+                    box, scale = gate.box, 284 / 640
+                else:
+                    box, scale = SimPersonOracle(wrist).detect(), 284 / 640
+                state = "waiting" if gate is not None and gate.detected_at is None and box is None else "PERSON"
+                if box is not None:
+                    x0, y0, x1, y1 = (int(v * scale) for v in box)
+                    cv2.rectangle(small, (x0, y0), (x1, y1), (0, 255, 0), 2)
+                cv2.putText(small, f"wrist cam: {state}", (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+                img[img.shape[0] - 170 : img.shape[0] - 10, 10:294] = small
+            if show_wrench:
+                f, t = sim.wrench[:3], sim.wrench[3:]
+                for k, (txt, col) in enumerate(
+                    [
+                        (
+                            f"force  [{f[0]:+5.1f} {f[1]:+5.1f} {f[2]:+5.1f}] N   |F| {np.linalg.norm(f):4.1f}",
+                            (255, 140, 0),
+                        ),
+                        (
+                            f"torque [{t[0]:+5.2f} {t[1]:+5.2f} {t[2]:+5.2f}] Nm  |T| {np.linalg.norm(t):4.2f}",
+                            (90, 140, 255),
+                        ),
+                    ]
+                ):
+                    org = (12, 26 + 24 * k)
+                    cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3, cv2.LINE_AA)
+                    cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 1, cv2.LINE_AA)
+            frames.append(img)
 
     viewer = None
     if args.viewer:
@@ -480,12 +628,26 @@ def run_physics(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigg
         viewer.cam.lookat[:] = [0.25, -0.12, 0.05]
         viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 1.3, 100.0, -30.0
     try:
-        log = sim.run(traj.q, traj.labels, traj.dt, viewer=viewer, real_time=args.viewer, frame_cb=frame_cb)
+        log = sim.run(
+            traj.q,
+            traj.labels,
+            traj.dt,
+            viewer=viewer,
+            real_time=args.viewer,
+            frame_cb=frame_cb,
+            gate=gate,
+            gate_timeout_s=args.wait_timeout_s,
+        )
+    except TimeoutError as e:
+        print(f"waiting at the look pose: {e}; no handover started (correct when nobody is there)")
+        return True
     finally:
         if viewer is not None:
             viewer.close()
             time.sleep(0.5)  # let the viewer thread finish before the model it renders is freed
 
+    if gate is not None:
+        print(f"person confirmed by the wrist camera {gate.detected_at:.1f} s after start -> handover")
     r = summarize(log, drop, sim.cfg, args.checks)
     np.set_printoptions(precision=2, suppress=True)
     c = args.ctrl
@@ -496,6 +658,20 @@ def run_physics(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigg
     print("joint error RMS [deg]:", r["joint_err_deg_rms"])
     print("joint error max [deg]:", r["joint_err_deg_max"])
     print(f"tool-tip error: RMS {r['ee_err_mm_rms']:.1f} mm, max {r['ee_err_mm_max']:.1f} mm")
+    if r["gains_clipped"]:
+        print("gains clipped to the MIT range:", ", ".join(r["gains_clipped"]))
+    if r["wrench_rms"] is not None and r["wrench_rms"].any():
+        print(
+            f"disturbance injected: force RMS {np.round(r['wrench_rms'][:3], 2)} N, "
+            f"torque RMS {np.round(r['wrench_rms'][3:], 3)} N m (per axis x, y, z)"
+        )
+    print(
+        "peak torque / motor limit per joint:",
+        np.round(r["torque_util_max"], 2),
+        "| steps clipped:",
+        np.round(100 * r["torque_sat_frac"], 1),
+        "%",
+    )
     print("=== payload ===")
     print(
         f"gift lifted {r['gift_lifted_m'] * 100:.1f} cm; max gift-to-tool offset while carried "
@@ -523,19 +699,22 @@ def run_physics(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigg
     return bool(r["passed"])
 
 
+def plan_handover(args: Args) -> Tuple[IKPlanner, np.ndarray, PlannedTrajectory]:
+    """Plan once up front: the trajectory is identical every handover."""
+    planner = IKPlanner(ArmType.YAM, GripperType(args.gripper), args.planner)
+    park_q = planner.solve(park_xyz(args.task), park_rotation(args.task), PARK_SEED)
+    if park_q is None:
+        raise SystemExit(f"parked pose {np.round(park_xyz(args.task), 3)} is unreachable pointing at the person")
+    waypoints = build_waypoints(args.task, park_q, planner.fk(park_q))
+    floor = args.task.table_z + args.task.table_clearance
+    return planner, park_q, planner.plan(waypoints, park_q, floor)
+
+
 def main(args: Args) -> None:
     logging.basicConfig(level=logging.WARNING)
     arm = ArmType.YAM
     gripper = GripperType(args.gripper)
-    planner = IKPlanner(arm, gripper, args.planner)
-
-    # Plan once up front: the trajectory is identical every handover.
-    park_q = planner.solve(park_xyz(args.task), top_down_rotation(args.task.pick_yaw_deg), PARK_SEED)
-    if park_q is None:
-        raise SystemExit(f"parked pose {np.round(park_xyz(args.task), 3)} is unreachable top-down")
-    waypoints = build_waypoints(args.task, park_q, planner.fk(park_q))
-    floor = args.task.table_z + args.task.table_clearance
-    traj = planner.plan(waypoints, park_q, floor)
+    planner, park_q, traj = plan_handover(args)
     print(
         f"gift at {np.round(pick_xyz(args.task), 3)} (bearing {args.task.pick_bearing_deg:.0f} deg), "
         f"drop at {np.round(np.array(args.task.drop_xyz), 3)}, parked at {np.round(park_xyz(args.task), 3)}"
@@ -564,7 +743,14 @@ def main(args: Args) -> None:
     trigger = None
     if args.trigger == "camera":
         src: Union[int, str] = int(args.camera_source) if args.camera_source.isdigit() else args.camera_source
-        trigger = CameraPersonTrigger(src)
+        trigger = CameraPersonTrigger(
+            src,
+            detector=args.detector,
+            min_box_height_frac=args.min_person_height_frac,
+            yolo_model=args.yolo_model,
+            yolo_conf=args.yolo_conf,
+            preview=args.preview,
+        )
     elif args.trigger == "enter":
         trigger = EnterTrigger()
 

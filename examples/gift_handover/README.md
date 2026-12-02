@@ -15,6 +15,9 @@ python examples/gift_handover/gift_handover.py --channel can0 --trigger camera -
 
 Headless rendering needs `MUJOCO_GL=egl`.
 
+Triggers: `enter` (keypress), `camera` (webcam or GoPro + detector), `sim` (simulated wrist camera, `--physics` only),
+`now`.
+
 ## Layout (base frame)
 
 Origin on the base plate, +X toward the person (straight ahead), +Y left, +Z up. The arm is bolted to the
@@ -22,9 +25,10 @@ table, so `table_z = 0`; the person stands across the table on +X.
 
 - **Gift / start:** `--task.pick-bearing-deg` (default **-90**: 90 degrees to the arm's right of the person's
   direction) and `--task.pick-radius` (0.30 m).
-- **Parked pose:** `--task.park-radius/-z/-bearing-deg` (default 0.08 m out, 0.12 m up): gripper pointing down, close
-  to the base's vertical axis. Every handover starts and ends here: the arm first sweeps (joint-space) to the gift,
-  picks it up, delivers it, and sweeps back.
+- **Look pose (park):** `--task.park-radius/-z/-bearing-deg/-pitch-deg` (default 0.26 m out, 0.27 m up, tipped 10
+  degrees up): the gripper points at the person so the wrist camera sees them. The arm waits here, goes to the gift
+  once a person is seen, and returns here. A forward-pointing YAM reaches only about 0.24-0.30 m out at that height,
+  so it is nearly stretched out (not near the base axis any more).
 - **Drop:** `--task.drop-xyz X Y Z`, the gripper centre when it opens (default 0.40, 0, 0.06).
 - Measure these on the real table; the defaults are placeholders inside the YAM's reach.
 
@@ -41,7 +45,7 @@ markers for pick and drop, and a physical 4x4x6 cm, 60 g gift. The arm is driven
 gift, so the payload is an unmodelled disturbance. It then prints tracking error and a delivery verdict
 (gift lifted, carried, and resting on the table within 5 cm of the drop point).
 
-Reference run (parked start, joint friction on, plain PD): tool-tip tracking error 2.9 mm RMS / 8.1 mm max, gift
+Reference run (starting from the look pose, joint friction on, plain PD): tool-tip tracking error 2.9 mm RMS / 8.1 mm max, gift
 carried with a 7 mm offset to the tool, landed within 2 mm of the drop point, all collision checks clean.
 
 ### Joint friction and the controller
@@ -59,6 +63,54 @@ reference run (tool-tip RMS / max):
 
 The feedforward alone recovers the frictionless baseline. The integral helps similarly but is slower, can wind up
 around contact, and its joint-2 peak error was larger at `ki 3`.
+
+### External disturbances and gain tuning
+
+`--dist.force-std N --dist.torque-std Nm` injects a random wrench on the gripper along all three force and all three
+torque axes (low-passed Gaussian, `--dist.corr-time-s`, seeded). `--ctrl.latency-s` switches to an explicit PD whose
+torque arrives that long after the state it used; `--ctrl.kp-scale/kd-scale/wrist-kp-scale/wrist-kd-scale` scale the
+gains. Gains are clipped to the motor's MIT range (kp <= 500, **kd <= 5, which joints 1-3 already sit at**) and torques
+to each motor's limit (28 N m on joints 1-3, 10 N m on 4-6).
+
+[tune_gains.py](tune_gains.py) answers "which gains are safe":
+
+```bash
+python examples/gift_handover/tune_gains.py --mode analyze   # damping, bandwidth, delay margin, tool compliance
+python examples/gift_handover/tune_gains.py --mode delay     # simulated latency sweep: where does the loop go unstable?
+python examples/gift_handover/tune_gains.py --mode sweep     # gain scale x disturbance size x seeds, run in parallel
+```
+
+What it shows for the shipped YAM gains (loop latency and rotor inertia are assumptions, see the sim's limits):
+
+- Joint PD with exact gravity compensation cannot be destabilised by gain alone; the limits are latency, the MIT caps
+  and torque. The simulated instability edge is 6 to 7 ms of loop latency (the closed-form continuous-time margin is
+  10.6 ms; the discrete step costs the rest).
+- Torque is not the constraint: a 3-sigma push needs about 1.5 N m against 10 to 28 N m of headroom.
+- The compliant link is the **wrist** (kp = 10). It is over-damped (zeta 1.3 to 2.3) with tiny inertia, so raise its kp
+  and **leave its kd alone**: scaling kd by sqrt(kp) shrinks its delay margin (about (pi/2) I / kd) and makes it chatter.
+- Shoulder kp x2 (kd stays at the cap), wrist kp x4 with kd x1 cut tool error under the nominal 2 N / 0.2 N m disturbance
+  from 7.3 to 3.3 mm RMS, with no torque clipping, and cost about 1 ms of delay margin.
+
+### Integral term: when it helps
+
+Shoulder kp x2, wrist kp x4, 2 ms loop latency, 5 seeds, tool-tip RMS (worst-seed max) in mm; `ki` is the integral gain
+as a fraction of kp per second (`--ctrl.ki`), `i_limit_frac` its clamp as a multiple of the joint's Coulomb friction
+(`--ctrl.i-limit-frac`, default 1.5):
+
+| disturbance | no ki | ki 1, clamp 1.5 | ki 1, clamp 5 | ki 10, clamp 1.5 |
+|---|---|---|---|---|
+| zero-mean noise only (2 N, 0.2 N m) | 3.2 (11.6) | 3.1 (12.8) | n/a | 3.1 (12.0) |
+| constant bias only (3 N, 0.3 N m) | 3.2 (7.4) | 2.2 (6.0) | **1.4 (4.8)** | 2.0 (5.6) |
+| bias + noise | 4.3 (12.0) | 3.6 (13.1) | **3.2 (13.0)** | 3.7 (12.2) |
+
+- On zero-mean noise the integral does nothing (RMS unchanged, worst case slightly worse). It cannot, by design.
+- On a constant bias a small ki is enough, but only if the clamp allows it: the default clamp (tied to friction, about
+  0.45 N m at the shoulder) is below the torque a 3 N push needs, so it saturates. Clamp 5x removes most of the bias;
+  beyond that nothing more is gained (the remaining 1.3 mm is trajectory lag). Raising ki past 1 buys little.
+- Peak error under noise is set by fast transients, which an integral is too slow to touch.
+- The friction feedforward (`--ctrl.friction-ff`) helped on the shipped gains with no disturbance, but with disturbances
+  present it did not (3.4 vs 3.2 mm): a disturbance-driven velocity flips `sign(q_dot)` and injects torque in the wrong
+  direction.
 
 ### Collision and pass-through checks (a failing run exits 1)
 
@@ -93,11 +145,38 @@ joint limits, below the table floor, or faster than `--planner.max-joint-speed`.
 
 ## Trigger / camera
 
-`--trigger camera` opens `--camera-source` with `cv2.VideoCapture`, so a GoPro works however it is connected
-as long as the host sees it as a video source: USB webcam mode or an HDMI capture card (device index, e.g. `0`)
-or an RTSP/UDP URL. Detection is OpenCV's HOG person detector (no new dependency, but weak); replace
-`CameraPersonTrigger._person_present` with YOLO/MediaPipe if needed. A person counts after 5 consecutive frames
-with a tall-enough box (a proxy for "at the table").
+One camera: a GoPro on the **wrist**, looking along the approach axis. The arm waits at the look pose; no person means
+no motion, a person means the handover.
+
+**In sim** (`--physics --trigger sim`): MuJoCo has a `wrist_cam` on the gripper (70 degree pinhole, 10 cm behind the
+fingertips). [sim_camera.py](sim_camera.py)'s `SimCamera` renders it behind the repo's `Camera` protocol, like
+`MFCamera`. The stand-in person is hidden until `--person-arrives-s` (negative = never); the wait gives up after
+`--wait-timeout-s` with no handover. The GIF shows the wrist view with the detection box in a corner.
+
+```bash
+MUJOCO_GL=egl python examples/gift_handover/gift_handover.py --physics --trigger sim --video out.gif
+```
+
+Limit: the person is a capsule figure that real detectors will not recognise, so `SimPersonOracle` finds them in
+MuJoCo's segmentation render (box height >= 35% of the frame). That tests the wait/trigger logic and what the camera
+sees, **not detector accuracy**. Real detection needs real footage or a textured human.
+
+**With a real camera** (`--trigger camera`): `--camera-source` goes to `cv2.VideoCapture` (webcam, GoPro in USB webcam
+mode, an HDMI capture card, or a stream URL). Works with `--physics` too, so a webcam can start the sim handover.
+`--detector` picks the person detector:
+
+- `yolo`: Ultralytics YOLO, person class only (`--yolo-model yolov8n.pt`, `--yolo-conf 0.5`). About 60 ms a frame on
+  CPU. Not a repo dependency (AGPL-3.0): `pip install ultralytics` (CPU torch is enough); the weights download into the
+  current directory on first use.
+- `hog` (default): OpenCV's full-body HOG, no extra dependency but weak, especially when a table hides the legs.
+
+A person counts after 5 consecutive frames whose box is at least `--min-person-height-frac` (0.35) of the frame
+height, a proxy for "at the table". `--preview` shows the camera with the boxes (needs a display).
+
+```bash
+MUJOCO_GL=egl python examples/gift_handover/gift_handover.py --physics --trigger camera --detector yolo --video out.gif
+python examples/gift_handover/gift_handover.py --channel can0 --trigger camera --detector yolo --camera-source 0
+```
 
 ## First-run checklist on hardware
 
