@@ -93,3 +93,5 @@ i2rt.egg-info/
 scripts/temp_*/
 
 *.mjb
+# YOLO weights downloaded on first use by examples/gift_handover
+yolov8n.pt

@@ -13,6 +13,38 @@ python examples/gift_handover/gift_handover.py --sim --trigger enter            
 python examples/gift_handover/gift_handover.py --channel can0 --trigger camera --camera-source 0   # hardware
 ```
 
+## Quick start: reproduce the reference run
+
+No hardware, camera or GPU needed.
+
+```bash
+git clone <this repo> && cd i2rt
+uv venv --python 3.11 && source .venv/bin/activate
+uv pip install -e .                       # pure Python install is enough (no compiler)
+
+# 1. plan and validate only (about 10 s); prints the plan check and exits 0
+python examples/gift_handover/gift_handover.py --dry-run
+
+# 2. the full dynamic run with the simulated wrist camera as the trigger (about 1 min); writes a GIF and the
+#    wrist-camera frames. Headless machines need MUJOCO_GL=egl.
+MUJOCO_GL=egl python examples/gift_handover/gift_handover.py --physics --trigger sim \
+    --video run.gif --snaps run_frames
+```
+
+Expected from step 2: `person confirmed by the wrist camera 3.4 s after start -> handover`, tool-tip error about
+2.6 mm RMS, gift lifted about 10.6 cm and resting on the table within a few mm of the drop point, fingertip
+pass-through depth about 0.2 mm (limit 2 mm), and a final `PASS: delivered, no collisions` with exit code 0. Any failed
+collision or pass-through check prints `FAIL` and exits 1. `run_frames/` should look like the committed
+[wrist_frames/](wrist_frames/) (21 frames plus `contact_sheet.jpg`). Small numeric differences across machines and
+MuJoCo versions are normal. With nobody arriving (`--person-arrives-s -1 --wait-timeout-s 5`) the arm just waits and
+the run exits 0.
+
+To start from your own webcam instead (needs `pip install ultralytics`, see the trigger section below):
+
+```bash
+MUJOCO_GL=egl python examples/gift_handover/gift_handover.py --physics --trigger camera --detector yolo --video run.gif
+```
+
 Headless rendering needs `MUJOCO_GL=egl`.
 
 Triggers: `enter` (keypress), `camera` (webcam or GoPro + detector), `sim` (simulated wrist camera, `--physics` only),
