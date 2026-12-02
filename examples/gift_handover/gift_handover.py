@@ -512,6 +512,10 @@ class Args:
     min_person_height_frac: float = 0.35
     """A person counts only when their box is at least this fraction of the frame height."""
     preview: bool = False
+    snaps: Optional[str] = None
+    """With --physics: save labelled wrist-camera frames of the run into this directory (JPEG, plus a contact sheet)."""
+    snap_period_s: float = 1.0
+    """Simulated seconds between --snaps frames."""
     """Show the camera with detection boxes in a window (needs a display)."""
     """Device index or stream URL for --trigger camera."""
     once: bool = False
@@ -620,6 +624,32 @@ def run_physics(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigg
                     cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 1, cv2.LINE_AA)
             frames.append(img)
 
+    snaps: List[Tuple[str, np.ndarray]] = []
+    if args.snaps:
+        import cv2
+
+        snap_cam = wrist or SimCamera(sim, "wrist_cam")
+        inner_cb, next_snap = frame_cb, [0.0]
+
+        def frame_cb(model, data) -> None:  # noqa: ANN001
+            if inner_cb is not None:
+                inner_cb(model, data)
+            t = float(data.time)
+            if t < next_snap[0]:
+                return
+            next_snap[0] = t + args.snap_period_s
+            start = gate.detected_at if gate is not None and gate.detected_at is not None else None
+            if gate is not None and start is None:
+                label = "waiting"
+            else:
+                i = round((t - (start or 0.0) - 1.0) / traj.dt)  # run() settles 1 s before the plan
+                label = "settle" if i < 0 else traj.labels[i] if i < len(traj.labels) else "tail"
+            img = snap_cam.read().image.copy()
+            text = f"t={t:5.1f}s  {label}"
+            cv2.putText(img, text, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(img, text, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 1, cv2.LINE_AA)
+            snaps.append((label, img))
+
     viewer = None
     if args.viewer:
         import mujoco.viewer
@@ -691,6 +721,20 @@ def run_physics(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigg
     for f in r["check_failures"]:
         print("  FAIL:", f)
     print("PASS: delivered, no collisions" if r["passed"] else "FAIL")
+    if args.snaps and snaps:
+        import os
+
+        import imageio.v2 as iio
+
+        os.makedirs(args.snaps, exist_ok=True)
+        for k, (_, img) in enumerate(snaps):
+            iio.imwrite(os.path.join(args.snaps, f"frame_{k:02d}.jpg"), img, quality=85)
+        cols = 4
+        pad = [np.zeros_like(snaps[0][1])] * (-len(snaps) % cols)
+        tiles = [im for _, im in snaps] + pad
+        rows = [np.hstack(tiles[r : r + cols]) for r in range(0, len(tiles), cols)]
+        iio.imwrite(os.path.join(args.snaps, "contact_sheet.jpg"), np.vstack(rows), quality=85)
+        print(f"wrote {len(snaps)} wrist-camera frames and contact_sheet.jpg to {args.snaps}")
     if args.video:
         import imageio.v2 as iio
 

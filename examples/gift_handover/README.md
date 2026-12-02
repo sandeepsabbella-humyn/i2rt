@@ -178,6 +178,21 @@ MUJOCO_GL=egl python examples/gift_handover/gift_handover.py --physics --trigger
 python examples/gift_handover/gift_handover.py --channel can0 --trigger camera --detector yolo --camera-source 0
 ```
 
+### Wrist-camera frames of a run
+
+`--snaps DIR` (with `--physics`; `--snap-period-s`, default 1 s) saves what the wrist camera sees during the run,
+each frame stamped with the simulated time and the plan segment, plus `contact_sheet.jpg`. A committed run is in
+[wrist_frames/](wrist_frames/) (`--physics --trigger sim --snaps examples/gift_handover/wrist_frames`, 21 frames):
+
+- 0-3 s `waiting`: the look pose, empty table; the person steps in at 3 s and is confirmed at 3.4 s.
+- 5-7 s `above_pick` -> `grasp`: the arm swings to the gift (blue marker) and closes on it.
+- 9-13 s `above_drop`: the gift is carried to the green marker; the jaws occlude it from this viewpoint.
+- 14-15 s `release` -> `retreat`: the gift is down on the green marker.
+- 16-20 s `park_return` -> `tail`: back at the look pose, person in view again.
+
+It is a view from the gripper, not an external one, so it shows alignment with the gift and drop marker but not the
+whole arm. The frames are from one nominal run (no disturbances).
+
 ## First-run checklist on hardware
 
 1. `--dry-run`, then `--physics`, then `--sim`, with your measured coordinates.
