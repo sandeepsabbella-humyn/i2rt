@@ -245,6 +245,39 @@ each frame stamped with the simulated time and the plan segment, plus `contact_s
 It is a view from the gripper, not an external one, so it shows alignment with the gift and drop marker but not the
 whole arm. The frames are from one nominal run (no disturbances).
 
+## Perception-driven pick (`--pick-mode detect`)
+
+Instead of a fixed grasp point, the arm goes from the parked look pose to an **observe pose** (top-down, `observe_height`
+= 0.15 m over the nominal pick spot), waits for the arm and the GoPro's ~0.4 s latency to settle, takes several
+frames, finds the gift, converts the detection to a point on the table, **plans the pick/carry/drop/return from where
+it is**, collision-checks that plan, and only then plays it.
+
+    # sim end to end: the true gift is 4 cm / 3 cm off nominal; the oracle finds it in the rendered wrist image
+    python gift_handover.py --pick-mode detect --physics --trigger now --sim-gift-offset 0.04 0.03
+    # hardware: YOLO looking for the class your gift is detected as
+    python gift_handover.py --pick-mode detect --gopro --detector yolo --gift-classes cup --detect-snaps snaps
+
+- **Localisation.** No depth sensor: the pixel of the box centre is cast through the pinhole model (camera pose =
+  forward kinematics of the measured joints + `--camera.offset-xyz`) onto the horizontal plane through the gift's
+  mid-height. At least 3 of `--detect-frames` (7) frames must agree within 20 px.
+- **Guards.** A detection farther than `--max-pick-offset` (8 cm) from the nominal spot, no stable detection, a ray that
+  misses the table, or a plan that fails the collision check all return the arm to the park without picking. On hardware
+  `--confirm-pick` (default on) prints the position and waits for Enter.
+- `--detect-snaps DIR` saves each observe frame with the box, centre and result drawn on it.
+- **Sim results** (oracle detector, no noise): position error 0.5-6 mm over offsets up to 7 cm; every offset case
+  delivered without collisions. A detection 11 cm out was refused.
+
+**What is a placeholder.** The camera offset `(0, -0.05, -0.10)` and the 70 degree vertical FOV are the *simulated*
+camera. The real GoPro's mount and intrinsics are not measured: until they are, a detected position carries an error
+you have not quantified, so keep `--confirm-pick` on and check the first pick by eye. The Linear lens still has
+distortion; calibrate (OpenCV checkerboard) and pass `--camera.intrinsics fx fy cx cy` (pixels, at
+`--camera.intrinsics-size`). The stock COCO model has no "gift" class, so `--gift-classes` has no default; the oracle
+is only for sim. The grasp yaw stays `pick_yaw_deg` (the detector gives a position, not an orientation).
+
+**Known environment issue (not this code):** on this machine EGL rendering through Mesa Zink aborts
+(`VK_ERROR_DEVICE_LOST`) on about every other process start that creates a renderer, including the older
+`--trigger sim`. Re-run it; it is not a plan failure.
+
 ## First-run checklist on hardware
 
 1. `--dry-run`, then `--physics`, then `--sim`, with your measured coordinates.
@@ -257,5 +290,5 @@ whole arm. The frames are from one nominal run (no disturbances).
 
 ## Not covered in v1
 
-Full-body collision safety beyond the hull-based checks above, force- or pull-based release, gift
-detection, and picking from a heap.
+Full-body collision safety beyond the hull-based checks above, force- or pull-based release, grasp-orientation estimation, a
+fine-tuned gift detector, calibrated camera extrinsics (hand-eye), and picking from a heap.

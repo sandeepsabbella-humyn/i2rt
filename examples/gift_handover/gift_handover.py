@@ -23,11 +23,12 @@ import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field, replace
-from typing import List, Literal, Optional, Tuple, Union
+from typing import Callable, List, Literal, Optional, Tuple, Union
 
 import mujoco
 import numpy as np
 import tyro
+from gift_perception import Detection, SimGiftOracle, WristCamera, YoloGiftDetector, consensus
 from handover_scene import (
     CheckConfig,
     ControlConfig,
@@ -99,6 +100,12 @@ class TaskConfig:
     """Gripper command when open."""
     dwell_s: float = 0.8
     """Time given to the gripper to open or close."""
+    observe_height: float = 0.15
+    """``--pick-mode detect``: height of the fingertip midpoint above the table at the observe pose, a top-down pose
+    over the nominal pick spot from which the wrist camera looks for the gift. Higher sees more table but must stay
+    inside the arm's top-down ceiling (~0.19 m at 0.45 m out)."""
+    observe_hold_s: float = 1.0
+    """Pause at the observe pose in a planned (sim) run, so the arm is still when the frame is taken."""
 
 
 def _polar(radius: float, bearing_deg: float, z: float) -> Tuple[float, float, float]:
@@ -157,9 +164,40 @@ def top_down_rotation(yaw_deg: float) -> np.ndarray:
     return Rotation.from_euler("z", yaw_deg, degrees=True).as_matrix() @ base
 
 
-def build_waypoints(cfg: TaskConfig, park_q: np.ndarray, park_pose: np.ndarray) -> List[Waypoint]:
-    """park -> above gift -> grasp -> lift -> carry -> above drop -> release -> retreat -> park."""
-    pick = pick_xyz(cfg)
+def observe_xyz(cfg: TaskConfig) -> np.ndarray:
+    """Fingertip midpoint at the observe pose: over the nominal pick spot."""
+    p = pick_xyz(cfg)
+    return np.array([p[0], p[1], cfg.table_z + cfg.observe_height])
+
+
+def build_observe_waypoints(cfg: TaskConfig, park_q: np.ndarray, park_pose: np.ndarray) -> List[Waypoint]:
+    """park -> observe pose (top-down over the nominal pick spot, by a joint-space sweep)."""
+    return [
+        Waypoint("park", park_pose[:3, 3], park_pose[:3, :3], cfg.open_gripper),
+        Waypoint(
+            "observe",
+            observe_xyz(cfg),
+            top_down_rotation(cfg.pick_yaw_deg),
+            cfg.open_gripper,
+            joint_space=True,
+            ik_seed=top_down_seed(cfg),
+        ),
+    ]
+
+
+def build_waypoints(
+    cfg: TaskConfig,
+    park_q: np.ndarray,
+    park_pose: np.ndarray,
+    pick: Optional[np.ndarray] = None,
+    start_pose: Optional[np.ndarray] = None,
+) -> List[Waypoint]:
+    """park -> above gift -> grasp -> lift -> carry -> above drop -> release -> retreat -> park.
+
+    ``pick`` overrides the nominal grasp point (a detected gift). ``start_pose`` (4x4) begins the plan at the observe
+    pose instead of the park: the approach is then a straight line, since the arm is already top-down.
+    """
+    pick = pick_xyz(cfg) if pick is None else np.asarray(pick, float)
     drop = np.array(cfg.drop_xyz)
     up = np.array([0.0, 0.0, 1.0])
     r_pick = top_down_rotation(cfg.pick_yaw_deg)
@@ -167,11 +205,19 @@ def build_waypoints(cfg: TaskConfig, park_q: np.ndarray, park_pose: np.ndarray) 
     r_drop = Rotation.from_euler("y", -cfg.drop_tilt_deg, degrees=True).as_matrix() @ top_down_rotation(0.0)
     transit = cfg.transit_height
     o = cfg.open_gripper
-    return [
-        Waypoint("park", park_pose[:3, 3], park_pose[:3, :3], o),
-        Waypoint(
-            "above_pick", pick + up * cfg.approach_height, r_pick, o, joint_space=True, ik_seed=top_down_seed(cfg)
-        ),
+    if start_pose is None:
+        head = [
+            Waypoint("park", park_pose[:3, 3], park_pose[:3, :3], o),
+            Waypoint(
+                "above_pick", pick + up * cfg.approach_height, r_pick, o, joint_space=True, ik_seed=top_down_seed(cfg)
+            ),
+        ]
+    else:
+        head = [
+            Waypoint("observe", start_pose[:3, 3], start_pose[:3, :3], o),
+            Waypoint("above_pick", pick + up * cfg.approach_height, r_pick, o),
+        ]
+    return head + [
         Waypoint("grasp", pick, r_pick, cfg.grasp_gripper, cfg.dwell_s),
         Waypoint("lift", np.array([pick[0], pick[1], transit]), r_pick, cfg.grasp_gripper),
         Waypoint("above_drop", np.array([drop[0], drop[1], transit]), r_drop, cfg.grasp_gripper),
@@ -606,6 +652,19 @@ class CameraPersonTrigger:
             self._cv2.waitKey(1)
         return bool(ok)
 
+    def grab(self, after: float, timeout_s: float = 5.0) -> np.ndarray:
+        """The next frame that *arrived* after ``after`` (a ``time.monotonic()`` stamp) and has not been returned yet.
+
+        For a still taken once the arm has stopped: pass the time it stopped plus the camera's latency (~0.4 s over
+        the GoPro's USB stream), so a frame still showing the arm in motion is never used."""
+        end = time.monotonic() + timeout_s
+        while time.monotonic() < end:
+            if self._count != self._seen and self._frame is not None and self._last_frame_t > after:
+                self._seen = self._count
+                return self._frame.copy()
+            time.sleep(0.005)
+        raise TimeoutError(f"no camera frame within {timeout_s:.0f} s")
+
     def wait(self) -> bool:
         seen = 0
         while True:
@@ -716,6 +775,29 @@ class Args:
     """Device index or stream URL for --trigger camera."""
     once: bool = False
     """Do one handover then exit."""
+    pick_mode: Literal["fixed", "detect"] = "fixed"
+    """``fixed``: grasp at the configured spot. ``detect``: go to the observe pose over it, find the gift in the wrist
+    camera, and grasp where it is (sim: the segmentation oracle; hardware: YOLO, needs --gift-classes)."""
+    gift_classes: Tuple[str, ...] = ()
+    """Class name(s) the detector reports for the gift, e.g. ``--gift-classes cup``. No default: COCO has no 'gift'."""
+    gift_model: str = "yolov8n.pt"
+    """Detector weights; use a fine-tuned model if the gift is not a COCO class."""
+    gift_conf: float = 0.35
+    detect_frames: int = 7
+    """Frames examined at the observe pose; at least 3 must agree (within 20 px)."""
+    max_pick_offset: float = 0.08
+    """Refuse a detection farther than this (m) from the nominal pick spot: a wrong object or a bad calibration."""
+    confirm_pick: bool = True
+    """Hardware: print the detected position and wait for Enter before moving to it (n aborts)."""
+    settle_s: float = 0.6
+    """Hardware: wait this long after the arm reaches the observe pose, plus the camera latency, before the still."""
+    camera_latency_s: float = 0.4
+    detect_snaps: Optional[str] = None
+    """Save the annotated observe frame of each detection into this directory."""
+    sim_gift_offset: Tuple[float, float] = (0.0, 0.0)
+    """Sim only: move the *true* gift by (x, y) metres from the nominal spot, to test that detection follows it."""
+    camera: WristCamera = field(default_factory=WristCamera)
+    """Wrist-camera mount and intrinsics. The defaults are the simulated camera; calibrate for a real GoPro."""
     cooldown_s: float = 5.0
     task: TaskConfig = field(default_factory=TaskConfig)
     planner: PlannerConfig = field(default_factory=PlannerConfig)
@@ -739,14 +821,14 @@ def _report(traj: PlannedTrajectory, planner: IKPlanner) -> None:
     print("segments:", " -> ".join(seen))
 
 
-def make_sim(args: Args, planner: IKPlanner) -> HandoverPhysics:
+def make_sim(args: Args, planner: IKPlanner, pick: Optional[np.ndarray] = None) -> HandoverPhysics:
     t = args.task
     scene = SceneConfig(table_z=t.table_z, gift_size=t.gift_size, gift_mass=t.gift_mass)
     hw = _load_arm_config(ArmType.YAM)
     return HandoverPhysics(
         planner.xml_path,
         scene,
-        pick_xyz(t),
+        pick_xyz(t) if pick is None else pick,
         np.array(t.drop_xyz),
         kp=hw.kp,
         kd=hw.kd,
@@ -970,19 +1052,239 @@ def run_physics_loop(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, 
     return ok_all
 
 
+def _floor(args: Args) -> float:
+    return args.task.table_z + args.task.table_clearance
+
+
+def plan_observe(args: Args, planner: IKPlanner, park_q: np.ndarray) -> PlannedTrajectory:
+    """park -> observe pose. Ends top-down over the nominal pick spot; ``traj.q[-1, :6]`` is the observe pose."""
+    wps = build_observe_waypoints(args.task, park_q, planner.fk(park_q))
+    return planner.plan(wps, park_q, _floor(args))
+
+
+def plan_pick_leg(args: Args, planner: IKPlanner, q_obs: np.ndarray, pick: np.ndarray) -> PlannedTrajectory:
+    """observe pose -> grasp at ``pick`` -> carry -> drop -> park."""
+    park_q = planner.solve(park_xyz(args.task), park_rotation(args.task), PARK_SEED)
+    wps = build_waypoints(args.task, park_q, planner.fk(park_q), pick=pick, start_pose=planner.fk(q_obs))
+    return planner.plan(wps, q_obs, _floor(args))
+
+
+def join(first: PlannedTrajectory, hold_s: float, second: PlannedTrajectory) -> PlannedTrajectory:
+    """``first``, a pause at its last pose, then ``second`` (which must start there)."""
+    n = round(hold_s / first.dt)
+    hold = np.repeat(first.q[-1:], n, axis=0)
+    return PlannedTrajectory(
+        np.concatenate([first.q, hold, second.q]), first.labels + ["observe_hold"] * n + second.labels, first.dt
+    )
+
+
 def plan_handover(args: Args) -> Tuple[IKPlanner, np.ndarray, PlannedTrajectory]:
-    """Plan once up front: the trajectory is identical every handover."""
+    """Plan once up front. Fixed mode: the trajectory is identical every handover. Detect mode: the *nominal* plan,
+    which checks the geometry (reachability, collisions); the real pick leg is planned after the gift is found."""
     planner = IKPlanner(ArmType.YAM, GripperType(args.gripper), args.planner)
     park_q = planner.solve(park_xyz(args.task), park_rotation(args.task), PARK_SEED)
     if park_q is None:
         raise SystemExit(f"parked pose {np.round(park_xyz(args.task), 3)} is unreachable pointing at the person")
+    if args.pick_mode == "detect":
+        obs = plan_observe(args, planner, park_q)
+        leg = plan_pick_leg(args, planner, obs.q[-1, :6], pick_xyz(args.task))
+        return planner, park_q, join(obs, args.task.observe_hold_s, leg)
     waypoints = build_waypoints(args.task, park_q, planner.fk(park_q))
-    floor = args.task.table_z + args.task.table_clearance
-    return planner, park_q, planner.plan(waypoints, park_q, floor)
+    return planner, park_q, planner.plan(waypoints, park_q, _floor(args))
+
+
+# --------------------------------------------------------------------------------------
+# Perception-driven pick
+# --------------------------------------------------------------------------------------
+
+
+@dataclass
+class Localisation:
+    pick: Optional[np.ndarray]
+    """Grasp point in the base frame, or None (see ``reason``)."""
+    det: Optional[Detection]
+    frame: Optional[np.ndarray]
+    offset: float = 0.0
+    """Horizontal distance from the nominal pick spot, m."""
+    reason: str = ""
+
+
+def localise(
+    args: Args, planner: IKPlanner, grab: Callable[[], Tuple[np.ndarray, np.ndarray]], detector: object
+) -> Localisation:
+    """Look at the gift from the (stationary) observe pose and turn the detection into a grasp point.
+
+    ``grab()`` returns a fresh BGR frame and the arm's joint angles when it was taken. Several frames must agree; the
+    pixel is cast through the camera model onto the gift's mid-height plane."""
+    t = args.task
+    dets, frame, q = [], None, None
+    for _ in range(args.detect_frames):
+        frame, q = grab()
+        dets.append(detector.detect(frame))  # type: ignore[attr-defined]
+    det = consensus(dets, min_count=3)
+    if det is None:
+        return Localisation(
+            None,
+            None,
+            frame,
+            reason=f"no stable gift detection ({sum(d is not None for d in dets)}/{len(dets)} frames)",
+        )
+    ground = args.camera.pixel_to_plane(*det.center, frame.shape, planner.fk(q), t.table_z + 0.5 * t.gift_size[2])  # type: ignore[union-attr]
+    if ground is None:
+        return Localisation(None, det, frame, reason="the detection's ray does not reach the table")
+    nominal = pick_xyz(t)
+    pick = np.array([ground[0], ground[1], nominal[2]])
+    off = float(np.linalg.norm(pick[:2] - nominal[:2]))
+    if off > args.max_pick_offset:
+        return Localisation(
+            None,
+            det,
+            frame,
+            off,
+            f"detected {off * 100:.1f} cm from the nominal spot (limit {args.max_pick_offset * 100:.0f} cm)",
+        )
+    return Localisation(pick, det, frame, off)
+
+
+def _save_detection(args: Args, loc: Localisation, k: int) -> None:
+    if args.detect_snaps is None or loc.frame is None:
+        return
+    import cv2
+
+    img = loc.frame.copy()
+    if loc.det is not None:
+        x0, y0, x1, y1 = (int(v) for v in loc.det.box)
+        cv2.rectangle(img, (x0, y0), (x1, y1), (0, 255, 0), 2)
+        cv2.circle(img, (int(loc.det.center[0]), int(loc.det.center[1])), 4, (0, 0, 255), -1)
+    note = loc.reason or f"pick {np.round(loc.pick, 3).tolist()} ({loc.offset * 100:.1f} cm from nominal)"
+    cv2.putText(img, note, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+    os.makedirs(args.detect_snaps, exist_ok=True)
+    path = os.path.join(args.detect_snaps, f"observe_{k:03d}.jpg")
+    cv2.imwrite(path, img)
+    print(f"saved {path}")
+
+
+def _detector(args: Args, truth: Optional[HandoverPhysics]) -> Tuple[object, Optional[SimCamera]]:
+    """Sim: the segmentation oracle on the truth scene's wrist camera. Hardware: YOLO on the gift class(es)."""
+    if truth is not None:
+        cam = SimCamera(truth, "wrist_cam")
+        return SimGiftOracle(cam), cam
+    try:
+        return YoloGiftDetector(args.gift_model, args.gift_classes, args.gift_conf), None
+    except ValueError as e:
+        raise SystemExit(str(e)) from e
+
+
+def _true_pick(args: Args) -> np.ndarray:
+    return pick_xyz(args.task) + np.array([args.sim_gift_offset[0], args.sim_gift_offset[1], 0.0])
+
+
+def _report_localisation(loc: Localisation, truth: Optional[np.ndarray] = None) -> None:
+    if loc.pick is None:
+        print(f"gift NOT located: {loc.reason}")
+        return
+    msg = f"gift located at {np.round(loc.pick, 3)} ({loc.offset * 100:.1f} cm from nominal, conf {loc.det.conf:.2f})"  # type: ignore[union-attr]
+    if truth is not None:
+        msg += f"; true {np.round(truth, 3)}, error {np.linalg.norm(loc.pick[:2] - truth[:2]) * 1000:.1f} mm"
+    print(msg)
+
+
+def run_physics_detect(args: Args, planner: IKPlanner, park_q: np.ndarray, trigger: Optional[object]) -> bool:
+    """End-to-end in simulation: the true gift sits at nominal + --sim-gift-offset; the arm observes from above, the
+    oracle finds it in the rendered wrist image, the pick leg is planned toward the detection, and the dynamic run
+    judges the delivery."""
+    obs = plan_observe(args, planner, park_q)
+    q_obs = obs.q[-1, :6]
+    truth_pick = _true_pick(args)
+    sim = make_sim(args, planner, truth_pick)
+    detector, cam = _detector(args, sim)
+    try:
+        sim.reset(q_obs, args.task.open_gripper)
+        loc = localise(args, planner, lambda: (cam.read().image[..., ::-1].copy(), q_obs), detector)  # type: ignore[union-attr]
+    finally:
+        cam.close()  # type: ignore[union-attr]
+    _save_detection(args, loc, 1)
+    _report_localisation(loc, truth_pick)
+    if loc.pick is None:
+        return False
+    full = join(obs, args.task.observe_hold_s, plan_pick_leg(args, planner, q_obs, loc.pick))
+    fails = sim.check_plan(full.q, full.labels, full.dt, args.checks)
+    for f in fails:
+        print("  PLAN REJECTED:", f)
+    if fails:
+        return False
+    return run_physics_loop(args, sim, full, trigger)
+
+
+def run_detect_hardware(
+    args: Args,
+    robot: Robot,
+    planner: IKPlanner,
+    park_q: np.ndarray,
+    trigger: Optional[object],
+    camera: Optional[object],
+) -> None:
+    """Parked -> (person) -> observe pose -> find the gift -> plan, check, execute the pick/carry/drop/return."""
+    rest = np.append(park_q, args.task.open_gripper)
+    obs = plan_observe(args, planner, park_q)
+    q_obs = obs.q[-1, :6]
+    truth = make_sim(args, planner, _true_pick(args)) if args.sim else None
+    detector, sim_cam = _detector(args, truth)
+    if truth is not None:
+        truth.reset(q_obs, args.task.open_gripper)
+    k = 0
+    try:
+        while True:
+            if trigger is not None and not trigger.wait():  # type: ignore[attr-defined]
+                break
+            k += 1
+            print("person detected -> observe pose", flush=True)
+            play(robot, obs)
+            time.sleep(args.settle_s)
+            t_still = time.monotonic() + args.camera_latency_s
+
+            def grab(t_still: float = t_still) -> Tuple[np.ndarray, np.ndarray]:
+                q = np.array(robot.get_joint_pos(), dtype=float)[:6]
+                if truth is not None:
+                    truth.reset(q, args.task.open_gripper)
+                    return sim_cam.read().image[..., ::-1].copy(), q  # type: ignore[union-attr]
+                return camera.grab(after=t_still), q  # type: ignore[union-attr]
+
+            loc = localise(args, planner, grab, detector)
+            _save_detection(args, loc, k)
+            _report_localisation(loc, _true_pick(args) if args.sim else None)
+            leg = None
+            if loc.pick is not None:
+                t0 = time.monotonic()
+                leg = plan_pick_leg(args, planner, q_obs, loc.pick)
+                check = make_sim(args, planner, loc.pick)
+                fails = check.check_plan(leg.q, leg.labels, leg.dt, args.checks)
+                print(f"pick leg planned and checked in {time.monotonic() - t0:.1f} s")
+                for f in fails:
+                    print("  PLAN REJECTED:", f)
+                if fails:
+                    leg = None
+            if leg is not None and args.confirm_pick and not args.sim:
+                if input("Enter to pick at the detected position, n to abort: ").strip().lower().startswith("n"):
+                    leg = None
+            if leg is None:
+                print("not picking; returning to park")
+                ramp_to(robot, rest, seconds=3.0)
+            else:
+                play(robot, leg)
+            if args.once:
+                break
+            time.sleep(args.cooldown_s)
+            if hasattr(trigger, "wait_clear"):
+                trigger.wait_clear()  # type: ignore[union-attr]
+    finally:
+        if sim_cam is not None:
+            sim_cam.close()
 
 
 def _serve(
     args: Args,
+    planner: IKPlanner,
     arm: ArmType,
     gripper: GripperType,
     sim: HandoverPhysics,
@@ -991,9 +1293,10 @@ def _serve(
     gopro: Optional[GoProStream] = None,
 ) -> None:
     trigger = None
-    if args.trigger == "camera":
+    camera = None
+    if args.trigger == "camera" or (args.pick_mode == "detect" and not args.sim and not args.physics):
         src: Union[int, str] = int(args.camera_source) if args.camera_source.isdigit() else args.camera_source
-        trigger = CameraPersonTrigger(
+        camera = CameraPersonTrigger(
             src,
             detector=args.detector,
             min_box_height_frac=args.min_person_height_frac,
@@ -1002,11 +1305,15 @@ def _serve(
             preview=args.preview,
             frame_size=gopro.frame_size if gopro is not None else (1280, 720),
         )
-    elif args.trigger == "enter":
+        if args.trigger == "camera":
+            trigger = camera
+    if args.trigger == "enter":
         trigger = EnterTrigger()
 
     if args.physics:
         try:
+            if args.pick_mode == "detect":
+                raise SystemExit(0 if run_physics_detect(args, planner, park_q, trigger) else 1)
             raise SystemExit(0 if run_physics_loop(args, sim, traj, trigger) else 1)
         finally:
             if hasattr(trigger, "close"):
@@ -1018,6 +1325,9 @@ def _serve(
     rest = np.append(park_q, args.task.open_gripper)
     try:
         ramp_to(robot, rest, seconds=3.0)
+        if args.pick_mode == "detect":
+            run_detect_hardware(args, robot, planner, park_q, trigger, camera)
+            return
         while True:
             if trigger is not None and not trigger.wait():
                 break
@@ -1035,7 +1345,9 @@ def _serve(
         try:
             ramp_to(robot, rest, seconds=3.0)
         finally:
-            if hasattr(trigger, "close"):
+            if camera is not None:
+                camera.close()
+            elif hasattr(trigger, "close"):
                 trigger.close()  # type: ignore[union-attr]
             robot.close()
 
@@ -1077,7 +1389,7 @@ def main(args: Args) -> None:
             print(f"starting the GoPro webcam stream at {gopro.ip} ...")
             gopro.start()
             args.trigger, args.camera_source = "camera", gopro.url
-        _serve(args, arm, gripper, sim, park_q, traj, gopro)
+        _serve(args, planner, arm, gripper, sim, park_q, traj, gopro)
     finally:
         if gopro is not None:
             gopro.stop()
