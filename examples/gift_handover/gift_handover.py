@@ -13,9 +13,16 @@ table-height floor. Only then is it played through ``robot.command_joint_pos``.
     python gift_handover.py --channel can0 --trigger camera --camera-source 0   # hardware
 """
 
+import json
 import logging
+import os
+import re
+import shutil
+import subprocess
+import threading
 import time
-from dataclasses import dataclass, field
+import urllib.request
+from dataclasses import dataclass, field, replace
 from typing import List, Literal, Optional, Tuple, Union
 
 import mujoco
@@ -366,13 +373,92 @@ class SimWaitForPerson:
         return False
 
 
+def find_gopro_ip() -> str:
+    """The GoPro's address on its USB network link. The host gets 172.2X.1YZ.n and the camera is 172.2X.1YZ.51."""
+    out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, check=True).stdout
+    m = re.search(r"inet (172\.2\d\.1\d\d)\.\d+/", out)
+    if m is None:
+        raise RuntimeError("no GoPro USB network interface (172.2X.1YZ.x) found: plugged in, and in USB mode?")
+    return f"{m.group(1)}.51"
+
+
+class GoProStream:
+    """Starts and stops the GoPro's USB webcam stream through its HTTP API (Open GoPro). The video then arrives as
+    MPEG-TS over UDP on this host, at ``url``. Hero 12 Black: 720p (res 7), Linear lens (fov 4).
+
+    ``start`` waits for the camera to be idle first and retries, because a start sent right after an exit has been
+    seen to go unanswered for more than 8 s. Webcam status: 0 off, 1 idle, 2 / 3 streaming."""
+
+    PORT = 8554
+    FRAME_SIZES = {4: (854, 480), 7: (1280, 720), 12: (1920, 1080)}
+
+    def __init__(self, ip: Optional[str] = None, res: int = 7, fov: int = 4) -> None:
+        self.ip = ip or find_gopro_ip()
+        self._res, self._fov = res, fov
+        self.url = f"udp://@0.0.0.0:{self.PORT}"
+        self.frame_size = self.FRAME_SIZES[res]
+
+    def _get(self, path: str, timeout: float = 8.0) -> dict:
+        with urllib.request.urlopen(f"http://{self.ip}:8080{path}", timeout=timeout) as r:
+            return json.loads(r.read().decode() or "{}")
+
+    def _status(self) -> Optional[int]:
+        try:
+            return int(self._get("/gopro/webcam/status", timeout=3.0)["status"])
+        except (OSError, ValueError, KeyError):
+            return None
+
+    def _wait_status(self, wanted: Tuple[int, ...], seconds: float) -> bool:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if self._status() in wanted:
+                return True
+            time.sleep(0.5)
+        return False
+
+    def start(self) -> None:
+        self.stop()  # a clean slate if an earlier run left the camera streaming
+        if not self._wait_status((0, 1), 15.0):
+            raise RuntimeError("the GoPro did not go idle (is it plugged in, and in USB mode?)")
+        path = f"/gopro/webcam/start?res={self._res}&fov={self._fov}&port={self.PORT}&protocol=TS"
+        for attempt in range(1, 4):
+            try:
+                resp = self._get(path)
+            except (OSError, ValueError) as e:
+                resp = {"error": repr(e)}
+            if resp.get("error", 1) == 0:
+                break
+            print(f"GoPro start attempt {attempt} failed ({resp}); retrying")
+            self.stop()
+            self._wait_status((0, 1), 10.0)
+        else:
+            raise RuntimeError("the GoPro would not start the webcam stream after 3 attempts")
+        if not self._wait_status((2, 3), 10.0):
+            raise RuntimeError("the GoPro accepted the start request but is not streaming")
+
+    def stop(self) -> None:
+        for path in ("/gopro/webcam/stop", "/gopro/webcam/exit"):
+            try:
+                self._get(path)
+            except (OSError, ValueError):
+                pass  # unplugged or already idle: nothing to stop
+
+
 class CameraPersonTrigger:
     """Fires once a person has been seen in ``confirm_frames`` consecutive frames.
 
-    ``source`` is whatever cv2.VideoCapture opens: a device index (webcam, GoPro in USB webcam mode, or an HDMI
-    capture card), or a URL (RTSP / UDP stream). ``detector`` is ``"yolo"`` (Ultralytics, COCO class 0 = person;
-    install ``ultralytics`` yourself, it is AGPL-3.0 and not a repo dependency) or ``"hog"`` (OpenCV's built-in
-    full-body detector, no extra dependency, weak). With ``preview`` a window shows the boxes (needs a display).
+    ``source`` is a device index (webcam, HDMI capture card) read with cv2.VideoCapture, or a ``udp://`` / ``rtsp://``
+    URL (a GoPro). A URL is read through an ``ffmpeg`` subprocess, which allows a short stream probe (first frame in
+    about 1.6 s, against 6.7 s through OpenCV) and, unlike OpenCV, can be killed and restarted when the stream
+    freezes. Frames are scaled to ``frame_size``. Without ``ffmpeg`` on PATH it falls back to OpenCV.
+
+    ``detector`` is ``"yolo"`` (Ultralytics, COCO class 0 = person; install ``ultralytics`` yourself, it is AGPL-3.0
+    and not a repo dependency) or ``"hog"`` (OpenCV's built-in full-body detector, no extra dependency, weak). With
+    ``preview`` a window shows the boxes (needs a display).
+
+    A background thread keeps only the newest frame, so a slow detector skips frames instead of falling behind. If no
+    new frame arrives for ``stall_timeout_s`` a warning is printed, nothing fires, and (ffmpeg mode) the reader is
+    restarted every ``stall_timeout_s`` until frames return.
     """
 
     def __init__(
@@ -384,16 +470,37 @@ class CameraPersonTrigger:
         yolo_model: str = "yolov8n.pt",
         yolo_conf: float = 0.5,
         preview: bool = False,
+        stall_timeout_s: float = 3.0,
+        clear_s: float = 2.0,
+        frame_size: Tuple[int, int] = (1280, 720),
     ) -> None:
         import cv2
 
         self._cv2 = cv2
-        self._cap = cv2.VideoCapture(source)
-        if not self._cap.isOpened():
-            raise RuntimeError(f"cannot open camera source {source!r}")
+        self._source, self._size = source, frame_size
+        self._ffmpeg = (
+            isinstance(source, str) and source.startswith(("udp://", "rtsp://")) and shutil.which("ffmpeg") is not None
+        )
+        self._proc: Optional[subprocess.Popen] = None
+        self._cap = None
+        if self._ffmpeg:
+            self._spawn()
+        else:
+            if isinstance(source, str) and source.startswith(("udp://", "rtsp://")):
+                print("WARNING: ffmpeg not found; reading the stream through OpenCV (slow start, no reconnect)")
+                os.environ.setdefault(
+                    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+                    "fflags;nobuffer|flags;low_delay|fifo_size;5000000|overrun_nonfatal;1",
+                )
+            self._cap = (
+                cv2.VideoCapture(source, cv2.CAP_FFMPEG) if isinstance(source, str) else cv2.VideoCapture(source)
+            )
+            if not self._cap.isOpened():
+                raise RuntimeError(f"cannot open camera source {source!r}")
         self._confirm = confirm_frames
         self._min_h = min_box_height_frac
         self._preview = preview
+        self._stall_s, self._clear_s = stall_timeout_s, clear_s
         self._yolo = None
         self._hog = None
         if detector == "yolo":
@@ -401,9 +508,80 @@ class CameraPersonTrigger:
 
             self._yolo = YOLO(yolo_model)  # downloads the weights on first use
             self._conf = yolo_conf
+            self._yolo.predict(np.zeros((480, 640, 3), np.uint8), verbose=False)  # warm-up: the first call is slow
         else:
             self._hog = cv2.HOGDescriptor()
             self._hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+        self._frame: Optional[np.ndarray] = None
+        self._count, self._seen = 0, 0
+        self._last_frame_t = self._last_restart = time.monotonic()
+        self._stalled = False
+        self._stop = False
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    # -- frame source ----------------------------------------------------------------------
+
+    def _spawn(self) -> None:
+        url = str(self._source)
+        if "?" not in url and url.startswith("udp://"):
+            url += "?fifo_size=5000000&overrun_nonfatal=1"
+        w, h = self._size
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "fatal",  # fatal: hides the harmless mid-GOP "non-existing PPS"
+            "-fflags", "nobuffer", "-flags", "low_delay",
+            "-probesize", "100000", "-analyzeduration", "500000",
+            "-i", url, "-vf", f"scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+        ]  # fmt: skip
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def _restart(self) -> None:
+        self._last_restart = time.monotonic()
+        old = self._proc
+        if old is not None:
+            old.kill()  # the reader's blocked read then returns short and it picks up the new process
+            old.wait()
+        self._spawn()
+
+    def _read_loop(self) -> None:
+        w, h = self._size
+        n = w * h * 3
+        while not self._stop:
+            if self._ffmpeg:
+                proc = self._proc
+                data = proc.stdout.read(n) if proc is not None and proc.stdout is not None else b""
+                if len(data) == n:
+                    self._frame = np.frombuffer(data, np.uint8).reshape(h, w, 3).copy()
+                    self._last_frame_t, self._count = time.monotonic(), self._count + 1
+                else:
+                    time.sleep(0.05)  # EOF: ffmpeg exited or is being restarted
+            else:
+                ok, frame = self._cap.read()  # type: ignore[union-attr]
+                if ok:
+                    self._frame, self._last_frame_t, self._count = frame, time.monotonic(), self._count + 1
+                else:
+                    time.sleep(0.01)
+
+    def _next_frame(self) -> np.ndarray:
+        """The newest frame not yet processed. Blocks (warning once) while the camera is silent."""
+        while True:
+            if self._count != self._seen and self._frame is not None:
+                self._seen = self._count
+                if self._stalled:
+                    print("camera frames resumed")
+                    self._stalled = False
+                return self._frame
+            now = time.monotonic()
+            if now - self._last_frame_t > self._stall_s:
+                if not self._stalled:
+                    print(f"WARNING: no camera frame for {self._stall_s:.0f} s; not triggering until it recovers")
+                    self._stalled = True
+                if self._ffmpeg and now - self._last_restart > self._stall_s:
+                    print("restarting the video reader")
+                    self._restart()
+            time.sleep(0.005)
+
+    # -- detection -------------------------------------------------------------------------
 
     def _boxes(self, frame: np.ndarray) -> List[Tuple[int, int, int, int]]:
         """Person boxes (x0, y0, x1, y1) in pixels."""
@@ -420,6 +598,7 @@ class CameraPersonTrigger:
         # A tall box means the person is close to the camera, i.e. actually at the table.
         ok = [b for b in boxes if (b[3] - b[1]) / frame.shape[0] >= self._min_h]
         if self._preview:
+            frame = frame.copy()
             for x0, y0, x1, y1 in boxes:
                 good = (x0, y0, x1, y1) in ok
                 self._cv2.rectangle(frame, (x0, y0), (x1, y1), (0, 255, 0) if good else (0, 165, 255), 2)
@@ -430,16 +609,29 @@ class CameraPersonTrigger:
     def wait(self) -> bool:
         seen = 0
         while True:
-            ok, frame = self._cap.read()
-            if not ok:
-                time.sleep(0.05)
-                continue
-            seen = seen + 1 if self._person_present(frame) else 0
+            seen = seen + 1 if self._person_present(self._next_frame()) else 0
             if seen >= self._confirm:
                 return True
 
+    def wait_clear(self) -> None:
+        """Return once no person has been in view for ``clear_s`` seconds, so one person cannot trigger twice."""
+        clear_since: Optional[float] = None
+        while True:
+            if self._person_present(self._next_frame()):
+                clear_since = None
+            else:
+                clear_since = clear_since if clear_since is not None else time.monotonic()
+                if time.monotonic() - clear_since >= self._clear_s:
+                    return
+
     def close(self) -> None:
-        self._cap.release()
+        self._stop = True
+        if self._proc is not None:
+            self._proc.kill()
+            self._proc.wait()
+        self._reader.join(timeout=1.0)
+        if self._cap is not None and not self._reader.is_alive():  # releasing under a blocked read() can crash
+            self._cap.release()
         if self._preview:
             self._cv2.destroyAllWindows()
 
@@ -505,6 +697,10 @@ class Args:
     wait_timeout_s: float = 30.0
     """With --trigger sim: give up waiting after this many simulated seconds."""
     camera_source: str = "0"
+    gopro: bool = False
+    """Start the GoPro's USB webcam stream, use it as the camera for --trigger camera (implied), and stop it on exit.
+    The camera's address is found from its USB network link; override with --gopro-ip."""
+    gopro_ip: Optional[str] = None
     detector: Literal["hog", "yolo"] = "hog"
     """Person detector for --trigger camera. ``yolo`` needs ``pip install ultralytics`` (AGPL-3.0)."""
     yolo_model: str = "yolov8n.pt"
@@ -565,8 +761,9 @@ def run_physics(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigg
     """Dynamic run; returns True if the gift was delivered and every collision check held."""
     drop = np.array(args.task.drop_xyz)
     if trigger is not None:
+        print("waiting for a person ...", flush=True)
         trigger.wait()  # type: ignore[attr-defined]
-        print("person detected -> handover")
+        print("person detected -> handover", flush=True)
     wrist = gate = None
     if args.trigger == "sim":
         wrist = SimCamera(sim, "wrist_cam")
@@ -575,6 +772,7 @@ def run_physics(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigg
 
     frames: List[np.ndarray] = []
     frame_cb = None
+    renderer = snap_cam = None
     if args.video:
         import mujoco
 
@@ -672,6 +870,9 @@ def run_physics(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigg
         print(f"waiting at the look pose: {e}; no handover started (correct when nobody is there)")
         return True
     finally:
+        for c in (renderer, wrist, snap_cam):  # close the GL contexts now, not at garbage collection
+            if c is not None:
+                c.close()
         if viewer is not None:
             viewer.close()
             time.sleep(0.5)  # let the viewer thread finish before the model it renders is freed
@@ -743,6 +944,32 @@ def run_physics(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigg
     return bool(r["passed"])
 
 
+def _numbered(path: str, k: int) -> str:
+    root, ext = os.path.splitext(path)
+    return f"{root}_{k}{ext}"
+
+
+def run_physics_loop(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigger: Optional[object]) -> bool:
+    """With a camera trigger: wait for a person, run the handover, wait ``cooldown_s``, wait for the scene to clear,
+    repeat until Ctrl-C (or one run with --once). Any other trigger runs once. True if every run passed."""
+    looping = args.trigger == "camera" and not args.once
+    ok_all, k = True, 0
+    try:
+        while True:
+            k += 1
+            run_args = replace(args, video=_numbered(args.video, k)) if looping and args.video else args
+            ok_all = run_physics(run_args, sim, traj, trigger) and ok_all
+            if not looping:
+                break
+            print(f"run {k} {'passed' if ok_all else 'had a failure'}; cooling down {args.cooldown_s:.0f} s ...")
+            time.sleep(args.cooldown_s)
+            trigger.wait_clear()  # type: ignore[union-attr]
+            print("scene clear; waiting for the next person (Ctrl-C to quit)")
+    except KeyboardInterrupt:
+        print("interrupted")
+    return ok_all
+
+
 def plan_handover(args: Args) -> Tuple[IKPlanner, np.ndarray, PlannedTrajectory]:
     """Plan once up front: the trajectory is identical every handover."""
     planner = IKPlanner(ArmType.YAM, GripperType(args.gripper), args.planner)
@@ -752,6 +979,65 @@ def plan_handover(args: Args) -> Tuple[IKPlanner, np.ndarray, PlannedTrajectory]
     waypoints = build_waypoints(args.task, park_q, planner.fk(park_q))
     floor = args.task.table_z + args.task.table_clearance
     return planner, park_q, planner.plan(waypoints, park_q, floor)
+
+
+def _serve(
+    args: Args,
+    arm: ArmType,
+    gripper: GripperType,
+    sim: HandoverPhysics,
+    park_q: np.ndarray,
+    traj: PlannedTrajectory,
+    gopro: Optional[GoProStream] = None,
+) -> None:
+    trigger = None
+    if args.trigger == "camera":
+        src: Union[int, str] = int(args.camera_source) if args.camera_source.isdigit() else args.camera_source
+        trigger = CameraPersonTrigger(
+            src,
+            detector=args.detector,
+            min_box_height_frac=args.min_person_height_frac,
+            yolo_model=args.yolo_model,
+            yolo_conf=args.yolo_conf,
+            preview=args.preview,
+            frame_size=gopro.frame_size if gopro is not None else (1280, 720),
+        )
+    elif args.trigger == "enter":
+        trigger = EnterTrigger()
+
+    if args.physics:
+        try:
+            raise SystemExit(0 if run_physics_loop(args, sim, traj, trigger) else 1)
+        finally:
+            if hasattr(trigger, "close"):
+                trigger.close()  # type: ignore[union-attr]  # kills the ffmpeg reader
+
+    robot = get_yam_robot(
+        channel=args.channel, arm_type=arm, gripper_type=gripper, sim=args.sim, zero_gravity_mode=False
+    )
+    rest = np.append(park_q, args.task.open_gripper)
+    try:
+        ramp_to(robot, rest, seconds=3.0)
+        while True:
+            if trigger is not None and not trigger.wait():
+                break
+            print("person detected -> handover")
+            play(robot, traj)
+            if args.once:
+                break
+            time.sleep(args.cooldown_s)
+            if hasattr(trigger, "wait_clear"):
+                trigger.wait_clear()  # type: ignore[union-attr]
+    except KeyboardInterrupt:
+        print("interrupted; returning to park")
+    finally:
+        # close() zeroes torque and the arm sags, so park it first.
+        try:
+            ramp_to(robot, rest, seconds=3.0)
+        finally:
+            if hasattr(trigger, "close"):
+                trigger.close()  # type: ignore[union-attr]
+            robot.close()
 
 
 def main(args: Args) -> None:
@@ -784,47 +1070,18 @@ def main(args: Args) -> None:
     if (args.viewer or args.video) and not args.physics:
         raise SystemExit("--viewer and --video need --physics")
 
-    trigger = None
-    if args.trigger == "camera":
-        src: Union[int, str] = int(args.camera_source) if args.camera_source.isdigit() else args.camera_source
-        trigger = CameraPersonTrigger(
-            src,
-            detector=args.detector,
-            min_box_height_frac=args.min_person_height_frac,
-            yolo_model=args.yolo_model,
-            yolo_conf=args.yolo_conf,
-            preview=args.preview,
-        )
-    elif args.trigger == "enter":
-        trigger = EnterTrigger()
-
-    if args.physics:
-        raise SystemExit(0 if run_physics(args, sim, traj, trigger) else 1)
-
-    robot = get_yam_robot(
-        channel=args.channel, arm_type=arm, gripper_type=gripper, sim=args.sim, zero_gravity_mode=False
-    )
-    rest = np.append(park_q, args.task.open_gripper)
+    gopro = None
     try:
-        ramp_to(robot, rest, seconds=3.0)
-        while True:
-            if trigger is not None and not trigger.wait():
-                break
-            print("person detected -> handover")
-            play(robot, traj)
-            if args.once:
-                break
-            time.sleep(args.cooldown_s)
-    except KeyboardInterrupt:
-        print("interrupted; returning to park")
+        if args.gopro:
+            gopro = GoProStream(args.gopro_ip)
+            print(f"starting the GoPro webcam stream at {gopro.ip} ...")
+            gopro.start()
+            args.trigger, args.camera_source = "camera", gopro.url
+        _serve(args, arm, gripper, sim, park_q, traj, gopro)
     finally:
-        # close() zeroes torque and the arm sags, so park it first.
-        try:
-            ramp_to(robot, rest, seconds=3.0)
-        finally:
-            if hasattr(trigger, "close"):
-                trigger.close()  # type: ignore[union-attr]
-            robot.close()
+        if gopro is not None:
+            gopro.stop()
+            print("GoPro stream stopped")
 
 
 if __name__ == "__main__":

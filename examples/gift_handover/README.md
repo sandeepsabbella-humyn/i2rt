@@ -193,9 +193,9 @@ Limit: the person is a capsule figure that real detectors will not recognise, so
 MuJoCo's segmentation render (box height >= 35% of the frame). That tests the wait/trigger logic and what the camera
 sees, **not detector accuracy**. Real detection needs real footage or a textured human.
 
-**With a real camera** (`--trigger camera`): `--camera-source` goes to `cv2.VideoCapture` (webcam, GoPro in USB webcam
-mode, an HDMI capture card, or a stream URL). Works with `--physics` too, so a webcam can start the sim handover.
-`--detector` picks the person detector:
+**With a real camera** (`--trigger camera`): `--camera-source` is a device index (webcam, HDMI capture card) or a
+`udp://` / `rtsp://` URL. Works with `--physics` too, so a webcam or GoPro can start the sim handover. `--detector`
+picks the person detector:
 
 - `yolo`: Ultralytics YOLO, person class only (`--yolo-model yolov8n.pt`, `--yolo-conf 0.5`). About 60 ms a frame on
   CPU. Not a repo dependency (AGPL-3.0): `pip install ultralytics` (CPU torch is enough); the weights download into the
@@ -205,10 +205,30 @@ mode, an HDMI capture card, or a stream URL). Works with `--physics` too, so a w
 A person counts after 5 consecutive frames whose box is at least `--min-person-height-frac` (0.35) of the frame
 height, a proxy for "at the table". `--preview` shows the camera with the boxes (needs a display).
 
+**GoPro over USB (`--gopro`)**: no SD card, HDMI capture card or extra Linux packages beyond `ffmpeg`.
+
 ```bash
-MUJOCO_GL=egl python examples/gift_handover/gift_handover.py --physics --trigger camera --detector yolo --video out.gif
-python examples/gift_handover/gift_handover.py --channel can0 --trigger camera --detector yolo --camera-source 0
+# camera on USB-C (data cable), USB mode = "GoPro Connect" (the default); needs ffmpeg on PATH
+MUJOCO_GL=egl python examples/gift_handover/gift_handover.py --gopro --detector yolo --physics
 ```
+
+`--gopro` finds the camera on its USB network link (it shows up as `172.2X.1YZ.51`; override with `--gopro-ip`), asks it
+over its HTTP API to start the webcam stream (720p, Linear lens), reads the UDP video through an `ffmpeg` subprocess,
+and stops the stream on exit, including on Ctrl-C. It implies `--trigger camera`. The Hero 12 gets warm in webcam mode:
+do not leave it streaming for long.
+
+The loop with a camera trigger (stop with Ctrl-C, or `--once` for one run): wait for a person, run the handover,
+wait `--cooldown-s` (5 s), wait until nobody has been in view for 2 s, then wait for the next person.
+
+Notes from bring-up:
+- The log may show a few `non-existing PPS` lines when joining the stream: the decoder starts mid-GOP and waits for the
+  next keyframe (the GoPro sends one every 0.33 s). The `ffmpeg` reader hides them.
+- First frame takes about 1.6 s through the `ffmpeg` reader (6.7 s through OpenCV, which ignores shorter probe settings).
+- If no frame arrives for 3 s the trigger prints a warning, cannot fire, and restarts the reader until frames return.
+- `GoProStream.start` waits for the camera to be idle and retries: a start sent right after an exit was once unanswered
+  for over 8 s.
+- `--video` is slow: rendering plus GIF encoding took about 55 s against 1.5 s for the physics itself, and the cooldown
+  starts only after the GIF is written. Leave `--video` off for trigger testing.
 
 ### Wrist-camera frames of a run
 
