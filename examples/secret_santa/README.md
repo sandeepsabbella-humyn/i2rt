@@ -22,7 +22,12 @@ python examples/secret_santa/runner.py gift-handover-piper --physics --trigger n
 
 The same task on the Piper (`i2rt/robot_models/arm/agileX_piper/`), with defaults sized to its shorter reach. It is
 driven by the model's own position actuators, so the `--control.*` gains do not apply, and it needs `--physics`
-until a hardware driver exists. See the changelog for the `grasp_site`/`tcp_site` frames added to its model.
+until a hardware driver exists.
+
+**Assumption:** the Piper's joint limits (and actuator gains and force ranges) are taken from the Menagerie XML as
+correct; they have not been checked against the real arm. The planner rejects anything outside those limits.
+
+See the changelog for the `grasp_site`/`tcp_site` frames added to its model.
 
 ## Quick start: reproduce the reference run
 
