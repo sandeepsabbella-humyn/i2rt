@@ -54,7 +54,7 @@ class SimPersonOracle:
     """Says whether the stand-in person is in the wrist camera's view, and where (pixel box x0, y0, x1, y1).
 
     A person counts when their visible pixels span at least ``min_box_height_frac`` of the image height, the same
-    "tall enough means close enough" rule as the hardware ``CameraPersonTrigger``.
+    rule as the hardware ``CameraPersonTrigger``.
     """
 
     def __init__(self, cam: SimCamera, min_box_height_frac: float = 0.35) -> None:

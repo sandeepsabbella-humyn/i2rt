@@ -44,6 +44,17 @@ path source, not a workspace member (members are forced editable, which breaks t
 hook's uv (`uvx uv@0.11.24 lock`) — a newer uv rewrites unrelated markers. SOEM 2.x is GPLv3/commercial
 and drops the `ec_` API: do not upgrade the vendored copy without a licence review.
 
+### Code style (applies to new and touched code, `examples/` in particular)
+
+- **Names say what a thing is.** Prefer clarity to brevity: `has_disturbance`, not `has_dist`;
+  `joint_positions`, not `q`. No single-letter or abbreviated names outside a one-line comprehension or established
+  math (`dt` is not established enough: write `timestep_seconds`).
+- **Code explains itself; comments are the exception.** Write one only for what the code cannot say: a unit, a
+  coordinate frame, a hardware quirk, or a non-obvious *why*. A comment that restates the next line, or that
+  exists to excuse an unclear name, is a name to fix instead.
+- **Keep a changelog.** The secret santa demo keeps `examples/secret_santa/CHANGELOG.md`; every important
+  architectural change is recorded there in the commit that makes it.
+
 ### Tooling conventions
 
 - **All CLIs use `tyro`, never `argparse`.** Every `.py` entry point (in `scripts/`, `i2rt/`, `examples/`)
