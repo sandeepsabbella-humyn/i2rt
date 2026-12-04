@@ -10,11 +10,13 @@ from typing import Optional, Tuple
 
 def find_gopro_ip() -> str:
     """The GoPro's address on its USB network link. The host gets 172.2X.1YZ.n and the camera is 172.2X.1YZ.51."""
-    out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, check=True).stdout
-    m = re.search(r"inet (172\.2\d\.1\d\d)\.\d+/", out)
-    if m is None:
+    address_listing = subprocess.run(
+        ["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, check=True
+    ).stdout
+    match = re.search(r"inet (172\.2\d\.1\d\d)\.\d+/", address_listing)
+    if match is None:
         raise RuntimeError("no GoPro USB network interface (172.2X.1YZ.x) found: plugged in, and in USB mode?")
-    return f"{m.group(1)}.51"
+    return f"{match.group(1)}.51"
 
 
 class GoProStream:
@@ -27,15 +29,15 @@ class GoProStream:
     PORT = 8554
     FRAME_SIZES = {4: (854, 480), 7: (1280, 720), 12: (1920, 1080)}
 
-    def __init__(self, ip: Optional[str] = None, res: int = 7, fov: int = 4) -> None:
-        self.ip = ip or find_gopro_ip()
-        self._res, self._fov = res, fov
+    def __init__(self, ip_address: Optional[str] = None, resolution_code: int = 7, lens_code: int = 4) -> None:
+        self.ip_address = ip_address or find_gopro_ip()
+        self._resolution_code, self._lens_code = resolution_code, lens_code
         self.url = f"udp://@0.0.0.0:{self.PORT}"
-        self.frame_size = self.FRAME_SIZES[res]
+        self.frame_size = self.FRAME_SIZES[resolution_code]
 
     def _get(self, path: str, timeout: float = 8.0) -> dict:
-        with urllib.request.urlopen(f"http://{self.ip}:8080{path}", timeout=timeout) as r:
-            return json.loads(r.read().decode() or "{}")
+        with urllib.request.urlopen(f"http://{self.ip_address}:8080{path}", timeout=timeout) as response:
+            return json.loads(response.read().decode() or "{}")
 
     def _status(self) -> Optional[int]:
         try:
@@ -44,8 +46,8 @@ class GoProStream:
             return None
 
     def _wait_status(self, wanted: Tuple[int, ...], seconds: float) -> bool:
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
             if self._status() in wanted:
                 return True
             time.sleep(0.5)

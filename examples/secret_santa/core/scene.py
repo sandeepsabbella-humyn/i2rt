@@ -32,109 +32,141 @@ class SceneConfig:
     the fingertips and 5 cm above the jaws, looking along the approach axis."""
 
 
-def build_scene(xml_path: str, cfg: SceneConfig, pick_xyz: np.ndarray, drop_xyz: np.ndarray) -> mujoco.MjModel:
+WOOD_RGBA = [0.62, 0.45, 0.28, 1.0]
+CONTACT_FRICTION = [1.0, 0.005, 0.0001]
+ARM_BODY_CHAIN = ["base", "link1", "link2", "link3", "link4", "link5", "gripper"]
+EXTRA_NON_COLLIDING_PAIRS = [("link5", "tip_left"), ("link5", "tip_right"), ("gripper", "tip_right")]
+
+
+def build_scene(xml_path: str, config: SceneConfig, pick_xyz: np.ndarray, drop_xyz: np.ndarray) -> mujoco.MjModel:
     """Load the composed arm model and add a table, floor, person stand-in, target markers and the gift."""
     spec = mujoco.MjSpec.from_file(xml_path)
     spec.visual.global_.offwidth = 1280
     spec.visual.global_.offheight = 720
-    wb = spec.worldbody
-    box, cyl, cap, sph = (
-        mujoco.mjtGeom.mjGEOM_BOX,
-        mujoco.mjtGeom.mjGEOM_CYLINDER,
-        mujoco.mjtGeom.mjGEOM_CAPSULE,
-        mujoco.mjtGeom.mjGEOM_SPHERE,
-    )
-    wood = [0.62, 0.45, 0.28, 1.0]
+    _exclude_neighbouring_link_collisions(spec)
+    spec.worldbody.add_light(pos=[0.4, -0.3, 2.5], dir=[0, 0.1, -1], diffuse=[0.8, 0.8, 0.8])
+    _add_floor(spec, config)
+    _add_table(spec, config)
+    _add_person_stand_in(spec, config)
+    _add_target_markers(spec, config, pick_xyz, drop_xyz)
+    _add_gift(spec, config, pick_xyz)
+    _add_finger_pads(spec)
+    _add_wrist_camera(spec, config)
+    return spec.compile()
 
-    # Convex-hull meshes of neighbouring links overlap a few mm at some joint angles (base/link1 does at
-    # joint1 = -90 deg). Harmless for kinematics, but under contact dynamics it shoves the arm, so adjacent
-    # bodies never collide. The existing excludes cover only the wrist.
-    chain = ["base", "link1", "link2", "link3", "link4", "link5", "gripper"]
-    pairs = list(pairwise(chain)) + [
-        ("link5", "tip_left"),
-        ("link5", "tip_right"),
-        ("gripper", "tip_right"),
-    ]
-    existing = {frozenset((e.bodyname1, e.bodyname2)) for e in spec.excludes}
-    for a, b in pairs:
-        if frozenset((a, b)) not in existing and spec.body(a) is not None and spec.body(b) is not None:
-            spec.add_exclude(bodyname1=a, bodyname2=b)
 
-    wb.add_light(pos=[0.4, -0.3, 2.5], dir=[0, 0.1, -1], diffuse=[0.8, 0.8, 0.8])
-    wb.add_geom(
+def _exclude_neighbouring_link_collisions(spec: mujoco.MjSpec) -> None:
+    """Convex-hull meshes of neighbouring links overlap a few mm at some joint angles (base/link1 does at
+    joint1 = -90 deg). Harmless for kinematics, but under contact dynamics it shoves the arm. The arm model's own
+    excludes cover only the wrist."""
+    body_pairs = list(pairwise(ARM_BODY_CHAIN)) + EXTRA_NON_COLLIDING_PAIRS
+    already_excluded = {frozenset((exclude.bodyname1, exclude.bodyname2)) for exclude in spec.excludes}
+    for first_body, second_body in body_pairs:
+        if (
+            frozenset((first_body, second_body)) not in already_excluded
+            and spec.body(first_body) is not None
+            and spec.body(second_body) is not None
+        ):
+            spec.add_exclude(bodyname1=first_body, bodyname2=second_body)
+
+
+def _add_floor(spec: mujoco.MjSpec, config: SceneConfig) -> None:
+    spec.worldbody.add_geom(
         name="floor",
-        type=box,
+        type=mujoco.mjtGeom.mjGEOM_BOX,
         size=[2.5, 2.5, 0.01],
-        pos=[0.4, 0.0, cfg.table_z - cfg.table_height - 0.01],
+        pos=[0.4, 0.0, config.table_z - config.table_height - 0.01],
         rgba=[0.32, 0.34, 0.38, 1.0],
     )
 
-    # Table: a top plus four legs. The base plate sits on the top (welded to the world, so no contact).
-    x0, x1 = cfg.table_x
-    cx, hx, hy, t = 0.5 * (x0 + x1), 0.5 * (x1 - x0), cfg.table_y_half, cfg.table_thickness
-    wb.add_geom(
+
+def _add_table(spec: mujoco.MjSpec, config: SceneConfig) -> None:
+    """A top plus four legs. The arm's base plate sits on the top, welded to the world, so they never collide."""
+    table_min_x, table_max_x = config.table_x
+    center_x = 0.5 * (table_min_x + table_max_x)
+    half_x = 0.5 * (table_max_x - table_min_x)
+    half_y = config.table_y_half
+    thickness = config.table_thickness
+    spec.worldbody.add_geom(
         name="table_top",
-        type=box,
-        size=[hx, hy, t / 2],
-        pos=[cx, 0.0, cfg.table_z - t / 2],
-        rgba=wood,
-        friction=[1.0, 0.005, 0.0001],
+        type=mujoco.mjtGeom.mjGEOM_BOX,
+        size=[half_x, half_y, thickness / 2],
+        pos=[center_x, 0.0, config.table_z - thickness / 2],
+        rgba=WOOD_RGBA,
+        friction=CONTACT_FRICTION,
         solref=STIFF_SOLREF,
         solimp=STIFF_SOLIMP,
     )
-    leg_h = cfg.table_height - t
-    for i, (sx, sy) in enumerate([(-1, -1), (-1, 1), (1, -1), (1, 1)]):
-        wb.add_geom(
-            name=f"table_leg{i}",
-            type=box,
-            size=[0.025, 0.025, leg_h / 2],
-            pos=[cx + sx * (hx - 0.04), sy * (hy - 0.04), cfg.table_z - t - leg_h / 2],
+    leg_height = config.table_height - thickness
+    for leg_index, (sign_x, sign_y) in enumerate([(-1, -1), (-1, 1), (1, -1), (1, 1)]):
+        spec.worldbody.add_geom(
+            name=f"table_leg{leg_index}",
+            type=mujoco.mjtGeom.mjGEOM_BOX,
+            size=[0.025, 0.025, leg_height / 2],
+            pos=[
+                center_x + sign_x * (half_x - 0.04),
+                sign_y * (half_y - 0.04),
+                config.table_z - thickness - leg_height / 2,
+            ],
             rgba=[0.45, 0.32, 0.2, 1.0],
         )
 
-    # Person stand-in across the table, facing the arm. Visual only (contype/conaffinity 0).
-    px = cfg.person_x
-    z0 = cfg.table_z - cfg.table_height
-    for name, typ, size, pos, rgba in [
-        ("person_legs", cap, [0.09, 0.40, 0], [px, 0.0, z0 + 0.5], [0.2, 0.25, 0.45, 1]),
-        ("person_torso", cap, [0.15, 0.22, 0], [px, 0.0, z0 + 1.2], [0.75, 0.3, 0.25, 1]),
-        ("person_head", sph, [0.11, 0, 0], [px, 0.0, z0 + 1.72], [0.9, 0.75, 0.62, 1]),
-    ]:
-        wb.add_geom(name=name, type=typ, size=size, pos=pos, rgba=rgba, contype=0, conaffinity=0)
 
-    # Flat markers on the table: blue = where the gift starts, green = where it should land.
-    for name, xyz, rgba in [
-        ("pick_marker", pick_xyz, [0.2, 0.4, 1.0, 0.5]),
-        ("drop_marker", drop_xyz, [0.2, 0.9, 0.3, 0.5]),
+def _add_person_stand_in(spec: mujoco.MjSpec, config: SceneConfig) -> None:
+    """A capsule figure across the table, facing the arm. Visual only: it never collides."""
+    floor_z = config.table_z - config.table_height
+    capsule, sphere = mujoco.mjtGeom.mjGEOM_CAPSULE, mujoco.mjtGeom.mjGEOM_SPHERE
+    for name, geom_type, size, height, rgba in [
+        ("person_legs", capsule, [0.09, 0.40, 0], 0.5, [0.2, 0.25, 0.45, 1]),
+        ("person_torso", capsule, [0.15, 0.22, 0], 1.2, [0.75, 0.3, 0.25, 1]),
+        ("person_head", sphere, [0.11, 0, 0], 1.72, [0.9, 0.75, 0.62, 1]),
     ]:
-        wb.add_geom(
+        spec.worldbody.add_geom(
             name=name,
-            type=cyl,
-            size=[0.05, 0.0008, 0],
-            pos=[xyz[0], xyz[1], cfg.table_z + 0.0008],
+            type=geom_type,
+            size=size,
+            pos=[config.person_x, 0.0, floor_z + height],
             rgba=rgba,
             contype=0,
             conaffinity=0,
         )
 
-    gift = wb.add_body(name="gift", pos=[pick_xyz[0], pick_xyz[1], cfg.table_z + cfg.gift_size[2] / 2])
+
+def _add_target_markers(spec: mujoco.MjSpec, config: SceneConfig, pick_xyz: np.ndarray, drop_xyz: np.ndarray) -> None:
+    """Flat discs on the table: blue where the gift starts, green where it should land."""
+    for name, xyz, rgba in [
+        ("pick_marker", pick_xyz, [0.2, 0.4, 1.0, 0.5]),
+        ("drop_marker", drop_xyz, [0.2, 0.9, 0.3, 0.5]),
+    ]:
+        spec.worldbody.add_geom(
+            name=name,
+            type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+            size=[0.05, 0.0008, 0],
+            pos=[xyz[0], xyz[1], config.table_z + 0.0008],
+            rgba=rgba,
+            contype=0,
+            conaffinity=0,
+        )
+
+
+def _add_gift(spec: mujoco.MjSpec, config: SceneConfig, pick_xyz: np.ndarray) -> None:
+    gift = spec.worldbody.add_body(
+        name="gift", pos=[pick_xyz[0], pick_xyz[1], config.table_z + config.gift_size[2] / 2]
+    )
     gift.add_freejoint().name = "gift_free"
     gift.add_geom(
         name="gift_geom",
-        type=box,
-        size=[s / 2 for s in cfg.gift_size],
-        mass=cfg.gift_mass,
+        type=mujoco.mjtGeom.mjGEOM_BOX,
+        size=[side_length / 2 for side_length in config.gift_size],
+        mass=config.gift_mass,
         rgba=[0.85, 0.1, 0.15, 1.0],
-        friction=[1.0, 0.005, 0.0001],
+        friction=CONTACT_FRICTION,
         solref=STIFF_SOLREF,
         solimp=STIFF_SOLIMP,
     )
-    _add_finger_pads(spec)
-    _add_wrist_camera(spec, cfg)
-    return spec.compile()
 
 
-def _add_wrist_camera(spec: mujoco.MjSpec, cfg: SceneConfig) -> None:
+def _add_wrist_camera(spec: mujoco.MjSpec, config: SceneConfig) -> None:
     """Add ``wrist_cam`` on the gripper body: the single camera (a GoPro on the wrist) looks along the approach axis.
 
     MuJoCo cameras look along their local -Z with +Y up; ``xyaxes`` gives the camera's right and up vectors.
@@ -142,18 +174,21 @@ def _add_wrist_camera(spec: mujoco.MjSpec, cfg: SceneConfig) -> None:
     model = spec.compile()
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
-    sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, SITE)
-    site_p, site_r = data.site_xpos[sid].copy(), data.site_xmat[sid].reshape(3, 3).copy()
+    site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, SITE)
+    site_position, site_rotation = data.site_xpos[site_id].copy(), data.site_xmat[site_id].reshape(3, 3).copy()
     body = model.body("gripper")
-    r_body = data.xmat[body.id].reshape(3, 3)
-    pos_world = site_p + site_r @ np.asarray(cfg.wrist_cam_offset)
+    body_rotation = data.xmat[body.id].reshape(3, 3)
+    camera_position_world = site_position + site_rotation @ np.asarray(config.wrist_cam_offset)
     # camera looks along tool +Z (approach); its up is tool -Y (tool Y points down); its right is tool +X
-    right_b, up_b = r_body.T @ site_r[:, 0], r_body.T @ (-site_r[:, 1])
+    right_in_body_frame, up_in_body_frame = (
+        body_rotation.T @ site_rotation[:, 0],
+        body_rotation.T @ (-site_rotation[:, 1]),
+    )
     spec.body("gripper").add_camera(
         name="wrist_cam",
-        pos=list(r_body.T @ (pos_world - data.xpos[body.id])),
-        xyaxes=list(right_b) + list(up_b),
-        fovy=cfg.wrist_cam_fovy_deg,
+        pos=list(body_rotation.T @ (camera_position_world - data.xpos[body.id])),
+        xyaxes=list(right_in_body_frame) + list(up_in_body_frame),
+        fovy=config.wrist_cam_fovy_deg,
     )
 
 
@@ -172,34 +207,41 @@ def _add_finger_pads(
         "joint7"
     ).range[1]
     mujoco.mj_forward(model, data)  # open jaws at q = 0; the pad frames are defined against this pose
-    sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, SITE)
-    site_p, site_r = data.site_xpos[sid].copy(), data.site_xmat[sid].reshape(3, 3).copy()
+    site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, SITE)
+    site_position, site_rotation = data.site_xpos[site_id].copy(), data.site_xmat[site_id].reshape(3, 3).copy()
     for name in ("tip_left", "tip_right"):
         body = model.body(name)
-        gid = next(g for g in range(model.ngeom) if model.geom_bodyid[g] == body.id)
-        mid = model.geom_dataid[gid]
-        v = model.mesh_vert[model.mesh_vertadr[mid] : model.mesh_vertadr[mid] + model.mesh_vertnum[mid]]
-        in_site = (site_r.T @ ((data.geom_xmat[gid].reshape(3, 3) @ v.T).T + data.geom_xpos[gid] - site_p).T).T
-        near_tip = in_site[(in_site[:, 2] > -0.01) & (in_site[:, 2] <= 0.002)]  # last cm toward the fingertip end
+        geom_id = next(geom_spec for geom_spec in range(model.ngeom) if model.geom_bodyid[geom_spec] == body.id)
+        mesh_id = model.geom_dataid[geom_id]
+        mesh_vertices = model.mesh_vert[
+            model.mesh_vertadr[mesh_id] : model.mesh_vertadr[mesh_id] + model.mesh_vertnum[mesh_id]
+        ]
+        vertices_in_site_frame = (
+            site_rotation.T
+            @ ((data.geom_xmat[geom_id].reshape(3, 3) @ mesh_vertices.T).T + data.geom_xpos[geom_id] - site_position).T
+        ).T
+        near_tip = vertices_in_site_frame[
+            (vertices_in_site_frame[:, 2] > -0.01) & (vertices_in_site_frame[:, 2] <= 0.002)
+        ]  # last cm toward the fingertip end
         side = np.sign(near_tip[:, 0].mean())  # jaw-stroke side (tool X) this finger lives on
         inner = np.abs(near_tip[:, 0]).min()
         centre_site = np.array([side * (inner + thickness / 2), 0.0, -length / 2])
-        centre_world = site_p + site_r @ centre_site
-        r_body = data.xmat[body.id].reshape(3, 3)
+        centre_world = site_position + site_rotation @ centre_site
+        body_rotation = data.xmat[body.id].reshape(3, 3)
         quat = np.zeros(4)
-        mujoco.mju_mat2Quat(quat, (r_body.T @ site_r).flatten())
-        b = spec.body(name)
-        b.add_geom(
+        mujoco.mju_mat2Quat(quat, (body_rotation.T @ site_rotation).flatten())
+        finger_body_spec = spec.body(name)
+        finger_body_spec.add_geom(
             name=f"{name}_pad",
             type=mujoco.mjtGeom.mjGEOM_BOX,
             size=[thickness / 2, half_width, length / 2],
-            pos=r_body.T @ (centre_world - data.xpos[body.id]),
+            pos=body_rotation.T @ (centre_world - data.xpos[body.id]),
             quat=quat,
             friction=[1.5, 0.005, 0.0001],
             solref=STIFF_SOLREF,
             solimp=STIFF_SOLIMP,
             rgba=[0.1, 0.1, 0.1, 1.0],
         )
-        for g in b.geoms:
-            if g.type == mujoco.mjtGeom.mjGEOM_MESH:
-                g.contype, g.conaffinity = 0, 0
+        for geom_spec in finger_body_spec.geoms:
+            if geom_spec.type == mujoco.mjtGeom.mjGEOM_MESH:
+                geom_spec.contype, geom_spec.conaffinity = 0, 0

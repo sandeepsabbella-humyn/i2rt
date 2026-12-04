@@ -14,11 +14,14 @@ scene, **not** a detector's accuracy.
 import time
 from typing import Optional, Tuple
 
+import cv2
 import mujoco
 import numpy as np
 from core.physics import HandoverPhysics
 
 from i2rt.camera.camera import CameraFrame
+
+INSET_SIZE = (284, 160)
 
 
 class SimCamera:
@@ -40,12 +43,12 @@ class SimCamera:
         self._renderer.enable_segmentation_rendering()
         try:
             self._renderer.update_scene(self._sim.data, camera=self.name)  # type: ignore[attr-defined]
-            seg = self._renderer.render()
+            segmentation = self._renderer.render()
         finally:
             self._renderer.disable_segmentation_rendering()
-        ids = seg[..., 0].astype(int)
-        ids[seg[..., 1] != mujoco.mjtObj.mjOBJ_GEOM] = -1
-        return ids
+        geom_ids = segmentation[..., 0].astype(int)
+        geom_ids[segmentation[..., 1] != mujoco.mjtObj.mjOBJ_GEOM] = -1
+        return geom_ids
 
     def close(self) -> None:
         self._renderer.close()
@@ -58,21 +61,27 @@ class SimPersonOracle:
     rule as the hardware ``CameraPersonTrigger``.
     """
 
-    def __init__(self, cam: SimCamera, min_box_height_frac: float = 0.35) -> None:
-        self._cam = cam
-        self._min_h = min_box_height_frac
-        model = cam._sim.model  # type: ignore[attr-defined]
-        self._person = [i for i in range(model.ngeom) if (model.geom(i).name or "").startswith("person_")]
+    def __init__(self, camera: SimCamera, min_box_height_fraction: float = 0.35) -> None:
+        self._cam = camera
+        self._min_box_height_fraction = min_box_height_fraction
+        model = camera._sim.model  # type: ignore[attr-defined]
+        self._person = [
+            geom_index
+            for geom_index in range(model.ngeom)
+            if (model.geom(geom_index).name or "").startswith("person_")
+        ]
         self._model = model
 
     def detect(self) -> Optional[Tuple[int, int, int, int]]:
-        ids = self._cam.read_geom_ids()
-        shown = [g for g in self._person if self._model.geom_rgba[g, 3] > 0.5]  # hidden = person absent
-        ys, xs = np.nonzero(np.isin(ids, shown))
-        if ys.size == 0:
+        geom_ids = self._cam.read_geom_ids()
+        shown = [
+            geom_id for geom_id in self._person if self._model.geom_rgba[geom_id, 3] > 0.5
+        ]  # hidden = person absent
+        pixel_rows, pixel_columns = np.nonzero(np.isin(geom_ids, shown))
+        if pixel_rows.size == 0:
             return None
-        box = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
-        return box if (box[3] - box[1]) / ids.shape[0] >= self._min_h else None
+        box = (int(pixel_columns.min()), int(pixel_rows.min()), int(pixel_columns.max()), int(pixel_rows.max()))
+        return box if (box[3] - box[1]) / geom_ids.shape[0] >= self._min_box_height_fraction else None
 
 
 class SimWaitForPerson:
@@ -84,23 +93,49 @@ class SimWaitForPerson:
         self,
         sim: HandoverPhysics,
         oracle: SimPersonOracle,
-        arrives_s: float,
+        arrives_seconds: float,
         detect_hz: float = 5.0,
-        confirm: int = 3,
+        confirm_count: int = 3,
     ) -> None:
         self._sim, self._oracle = sim, oracle
-        self._arrives, self._period, self._confirm = arrives_s, 1.0 / detect_hz, confirm
-        self._next, self._streak = 0.0, 0
+        self._arrival_seconds, self._detection_period_seconds, self._confirm_count = (
+            arrives_seconds,
+            1.0 / detect_hz,
+            confirm_count,
+        )
+        self._next_detection_seconds, self._detection_streak = 0.0, 0
         self.box: Optional[Tuple[int, int, int, int]] = None
         self.detected_at: Optional[float] = None
 
-    def __call__(self, t: float) -> bool:
-        self._sim.set_person_visible(0.0 <= self._arrives <= t)
-        if t >= self._next:
-            self._next = t + self._period
+    def __call__(self, elapsed_seconds: float) -> bool:
+        self._sim.set_person_visible(0.0 <= self._arrival_seconds <= elapsed_seconds)
+        if elapsed_seconds >= self._next_detection_seconds:
+            self._next_detection_seconds = elapsed_seconds + self._detection_period_seconds
             self.box = self._oracle.detect()
-            self._streak = self._streak + 1 if self.box else 0
-        if self._streak >= self._confirm:
-            self.detected_at = t
+            self._detection_streak = self._detection_streak + 1 if self.box else 0
+        if self._detection_streak >= self._confirm_count:
+            self.detected_at = elapsed_seconds
             return True
         return False
+
+
+class WristInset:
+    """The wrist camera's current view, annotated with the person detection, sized for a corner of the overview."""
+
+    def __init__(self, camera: SimCamera, oracle: SimPersonOracle, gate: Optional[SimWaitForPerson]) -> None:
+        self._camera = camera
+        self._oracle = oracle
+        self._gate = gate
+
+    def __call__(self) -> np.ndarray:
+        image = self._camera.read().image
+        scale = INSET_SIZE[0] / image.shape[1]
+        inset = cv2.resize(image, INSET_SIZE)
+        still_waiting = self._gate is not None and self._gate.detected_at is None
+        box = self._gate.box if still_waiting else self._oracle.detect()
+        state = "waiting" if still_waiting and box is None else "PERSON"
+        if box is not None:
+            left, top, right, bottom = (int(coordinate * scale) for coordinate in box)
+            cv2.rectangle(inset, (left, top), (right, bottom), (0, 255, 0), 2)
+        cv2.putText(inset, f"wrist cam: {state}", (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        return inset

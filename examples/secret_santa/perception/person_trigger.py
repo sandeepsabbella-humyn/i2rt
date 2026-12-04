@@ -43,24 +43,24 @@ class CameraPersonTrigger:
         source: Union[int, str],
         detector: str = "hog",
         confirm_frames: int = 5,
-        min_box_height_frac: float = 0.35,
+        min_box_height_fraction: float = 0.35,
         yolo_model: str = "yolov8n.pt",
-        yolo_conf: float = 0.5,
+        yolo_confidence: float = 0.5,
         preview: bool = False,
-        stall_timeout_s: float = 3.0,
-        clear_s: float = 2.0,
+        stall_timeout_seconds: float = 3.0,
+        clear_seconds: float = 2.0,
         frame_size: Tuple[int, int] = (1280, 720),
     ) -> None:
         import cv2
 
         self._cv2 = cv2
-        self._source, self._size = source, frame_size
-        self._ffmpeg = (
+        self._source, self._frame_size = source, frame_size
+        self._uses_ffmpeg = (
             isinstance(source, str) and source.startswith(("udp://", "rtsp://")) and shutil.which("ffmpeg") is not None
         )
-        self._proc: Optional[subprocess.Popen] = None
-        self._cap = None
-        if self._ffmpeg:
+        self._ffmpeg_process: Optional[subprocess.Popen] = None
+        self._video_capture = None
+        if self._uses_ffmpeg:
             self._spawn()
         else:
             if isinstance(source, str) and source.startswith(("udp://", "rtsp://")):
@@ -69,125 +69,136 @@ class CameraPersonTrigger:
                     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
                     "fflags;nobuffer|flags;low_delay|fifo_size;5000000|overrun_nonfatal;1",
                 )
-            self._cap = (
+            self._video_capture = (
                 cv2.VideoCapture(source, cv2.CAP_FFMPEG) if isinstance(source, str) else cv2.VideoCapture(source)
             )
-            if not self._cap.isOpened():
+            if not self._video_capture.isOpened():
                 raise RuntimeError(f"cannot open camera source {source!r}")
-        self._confirm = confirm_frames
-        self._min_h = min_box_height_frac
+        self._confirm_frame_count = confirm_frames
+        self._min_box_height_fraction = min_box_height_fraction
         self._preview = preview
-        self._stall_s, self._clear_s = stall_timeout_s, clear_s
-        self._yolo = None
-        self._hog = None
+        self._stall_seconds, self._clear_seconds = stall_timeout_seconds, clear_seconds
+        self._yolo_model = None
+        self._hog_detector = None
         if detector == "yolo":
             from ultralytics import YOLO
 
-            self._yolo = YOLO(yolo_model)  # downloads the weights on first use
-            self._conf = yolo_conf
-            self._yolo.predict(np.zeros((480, 640, 3), np.uint8), verbose=False)  # warm-up: the first call is slow
+            self._yolo_model = YOLO(yolo_model)  # downloads the weights on first use
+            self._yolo_confidence = yolo_confidence
+            self._yolo_model.predict(
+                np.zeros((480, 640, 3), np.uint8), verbose=False
+            )  # warm-up: the first call is slow
         else:
-            self._hog = cv2.HOGDescriptor()
-            self._hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+            self._hog_detector = cv2.HOGDescriptor()
+            self._hog_detector.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
         self._frame: Optional[np.ndarray] = None
-        self._count, self._seen = 0, 0
-        self._last_frame_t = self._last_restart = time.monotonic()
+        self._frame_count, self._consumed_frame_count = 0, 0
+        self._last_frame_time = self._last_restart = time.monotonic()
         self._stalled = False
-        self._stop = False
-        self._reader = threading.Thread(target=self._read_loop, daemon=True)
-        self._reader.start()
-
-    # -- frame source ----------------------------------------------------------------------
+        self._stop_requested = False
+        self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader_thread.start()
 
     def _spawn(self) -> None:
         url = str(self._source)
         if "?" not in url and url.startswith("udp://"):
             url += "?fifo_size=5000000&overrun_nonfatal=1"
-        w, h = self._size
-        cmd = [
+        frame_width, frame_height = self._frame_size
+        ffmpeg_command = [
             "ffmpeg", "-hide_banner", "-loglevel", "fatal",  # fatal: hides the harmless mid-GOP "non-existing PPS"
             "-fflags", "nobuffer", "-flags", "low_delay",
             "-probesize", "100000", "-analyzeduration", "500000",
-            "-i", url, "-vf", f"scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+            "-i", url, "-vf", f"scale={frame_width}:{frame_height}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
         ]  # fmt: skip
-        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self._ffmpeg_process = subprocess.Popen(ffmpeg_command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def _restart(self) -> None:
         self._last_restart = time.monotonic()
-        old = self._proc
-        if old is not None:
-            old.kill()  # the reader's blocked read then returns short and it picks up the new process
-            old.wait()
+        old_process = self._ffmpeg_process
+        if old_process is not None:
+            old_process.kill()  # the reader's blocked read then returns short and it picks up the new process
+            old_process.wait()
         self._spawn()
 
     def _read_loop(self) -> None:
-        w, h = self._size
-        n = w * h * 3
-        while not self._stop:
-            if self._ffmpeg:
-                proc = self._proc
-                data = proc.stdout.read(n) if proc is not None and proc.stdout is not None else b""
-                if len(data) == n:
-                    self._frame = np.frombuffer(data, np.uint8).reshape(h, w, 3).copy()
-                    self._last_frame_t, self._count = time.monotonic(), self._count + 1
+        frame_width, frame_height = self._frame_size
+        frame_byte_count = frame_width * frame_height * 3
+        while not self._stop_requested:
+            if self._uses_ffmpeg:
+                process = self._ffmpeg_process
+                frame_bytes = (
+                    process.stdout.read(frame_byte_count)
+                    if process is not None and process.stdout is not None
+                    else b""
+                )
+                if len(frame_bytes) == frame_byte_count:
+                    self._frame = np.frombuffer(frame_bytes, np.uint8).reshape(frame_height, frame_width, 3).copy()
+                    self._last_frame_time, self._frame_count = time.monotonic(), self._frame_count + 1
                 else:
                     time.sleep(0.05)  # EOF: ffmpeg exited or is being restarted
             else:
-                ok, frame = self._cap.read()  # type: ignore[union-attr]
-                if ok:
-                    self._frame, self._last_frame_t, self._count = frame, time.monotonic(), self._count + 1
+                frame_read, frame = self._video_capture.read()  # type: ignore[union-attr]
+                if frame_read:
+                    self._frame, self._last_frame_time, self._frame_count = (
+                        frame,
+                        time.monotonic(),
+                        self._frame_count + 1,
+                    )
                 else:
                     time.sleep(0.01)
 
     def _next_frame(self) -> np.ndarray:
         """The newest frame not yet processed. Blocks (warning once) while the camera is silent."""
         while True:
-            if self._count != self._seen and self._frame is not None:
-                self._seen = self._count
+            if self._frame_count != self._consumed_frame_count and self._frame is not None:
+                self._consumed_frame_count = self._frame_count
                 if self._stalled:
                     print("camera frames resumed")
                     self._stalled = False
                 return self._frame
-            now = time.monotonic()
-            if now - self._last_frame_t > self._stall_s:
+            current_time = time.monotonic()
+            if current_time - self._last_frame_time > self._stall_seconds:
                 if not self._stalled:
-                    print(f"WARNING: no camera frame for {self._stall_s:.0f} s; not triggering until it recovers")
+                    print(
+                        f"WARNING: no camera frame for {self._stall_seconds:.0f} s; not triggering until it recovers"
+                    )
                     self._stalled = True
-                if self._ffmpeg and now - self._last_restart > self._stall_s:
+                if self._uses_ffmpeg and current_time - self._last_restart > self._stall_seconds:
                     print("restarting the video reader")
                     self._restart()
             time.sleep(0.005)
 
-    # -- detection -------------------------------------------------------------------------
-
     def _boxes(self, frame: np.ndarray) -> List[Tuple[int, int, int, int]]:
         """Person boxes (x0, y0, x1, y1) in pixels."""
-        if self._yolo is not None:
-            res = self._yolo.predict(frame, classes=[0], conf=self._conf, verbose=False)[0]
-            return [tuple(int(v) for v in b) for b in res.boxes.xyxy.cpu().numpy()]  # type: ignore[misc]
+        if self._yolo_model is not None:
+            result = self._yolo_model.predict(frame, classes=[0], conf=self._yolo_confidence, verbose=False)[0]
+            return [tuple(int(coordinate) for coordinate in box) for box in result.boxes.xyxy.cpu().numpy()]  # type: ignore[misc]
         scale = 480.0 / frame.shape[0]
         small = self._cv2.resize(frame, None, fx=scale, fy=scale)
-        found, _ = self._hog.detectMultiScale(small, winStride=(8, 8), padding=(8, 8), scale=1.05)  # type: ignore[union-attr]
-        return [(int(x / scale), int(y / scale), int((x + w) / scale), int((y + h) / scale)) for x, y, w, h in found]
+        found, _ = self._hog_detector.detectMultiScale(small, winStride=(8, 8), padding=(8, 8), scale=1.05)  # type: ignore[union-attr]
+        return [
+            (int(left / scale), int(top / scale), int((left + width) / scale), int((top + height) / scale))
+            for left, top, width, height in found
+        ]
 
     def _person_present(self, frame: np.ndarray) -> bool:
         boxes = self._boxes(frame)
         # A tall box means the person is close to the camera, i.e. actually at the table.
-        ok = [b for b in boxes if (b[3] - b[1]) / frame.shape[0] >= self._min_h]
+        tall_boxes = [box for box in boxes if (box[3] - box[1]) / frame.shape[0] >= self._min_box_height_fraction]
         if self._preview:
             frame = frame.copy()
-            for x0, y0, x1, y1 in boxes:
-                good = (x0, y0, x1, y1) in ok
-                self._cv2.rectangle(frame, (x0, y0), (x1, y1), (0, 255, 0) if good else (0, 165, 255), 2)
+            for left, top, right, bottom in boxes:
+                good = (left, top, right, bottom) in tall_boxes
+                self._cv2.rectangle(frame, (left, top), (right, bottom), (0, 255, 0) if good else (0, 165, 255), 2)
             self._cv2.imshow("person trigger", frame)
             self._cv2.waitKey(1)
-        return bool(ok)
+        return bool(tall_boxes)
 
     def wait(self) -> bool:
         seen = 0
         while True:
             seen = seen + 1 if self._person_present(self._next_frame()) else 0
-            if seen >= self._confirm:
+            if seen >= self._confirm_frame_count:
                 return True
 
     def wait_clear(self) -> None:
@@ -198,16 +209,18 @@ class CameraPersonTrigger:
                 clear_since = None
             else:
                 clear_since = clear_since if clear_since is not None else time.monotonic()
-                if time.monotonic() - clear_since >= self._clear_s:
+                if time.monotonic() - clear_since >= self._clear_seconds:
                     return
 
     def close(self) -> None:
-        self._stop = True
-        if self._proc is not None:
-            self._proc.kill()
-            self._proc.wait()
-        self._reader.join(timeout=1.0)
-        if self._cap is not None and not self._reader.is_alive():  # releasing under a blocked read() can crash
-            self._cap.release()
+        self._stop_requested = True
+        if self._ffmpeg_process is not None:
+            self._ffmpeg_process.kill()
+            self._ffmpeg_process.wait()
+        self._reader_thread.join(timeout=1.0)
+        if (
+            self._video_capture is not None and not self._reader_thread.is_alive()
+        ):  # releasing under a blocked read() can crash
+            self._video_capture.release()
         if self._preview:
             self._cv2.destroyAllWindows()

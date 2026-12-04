@@ -1,6 +1,6 @@
 # Gift handover (v1, no learning)
 
-A YAM with a parallel gripper (`--arm yam`) picks a gift from a **fixed** spot and drops it at a **fixed**
+A YAM with a parallel gripper (`--arm-type yam`) picks a gift from a **fixed** spot and drops it at a **fixed**
 target when a person appears. The motion is a short list of Cartesian waypoints for `grasp_site`; each
 segment is sampled at 50 Hz, solved with `Kinematics.ik` (warm-started, so one IK branch), validated
 offline, then streamed through `robot.command_joint_pos`.
@@ -36,7 +36,7 @@ Expected from step 2: `person confirmed by the wrist camera 3.4 s after start ->
 pass-through depth about 0.2 mm (limit 2 mm), and a final `PASS: delivered, no collisions` with exit code 0. Any failed
 collision or pass-through check prints `FAIL` and exits 1. `run_frames/` should look like the committed
 [wrist_frames/](wrist_frames/) (21 frames plus `contact_sheet.jpg`). Small numeric differences across machines and
-MuJoCo versions are normal. With nobody arriving (`--person-arrives-s -1 --wait-timeout-s 5`) the arm just waits and
+MuJoCo versions are normal. With nobody arriving (`--person-arrives-seconds -1 --wait-timeout-seconds 5`) the arm just waits and
 the run exits 0.
 
 To start from your own webcam instead (needs `pip install ultralytics`, see the trigger section below):
@@ -83,24 +83,24 @@ carried with a 7 mm offset to the tool, landed within 2 mm of the drop point, al
 ### Joint friction and the controller
 
 The plant gives each arm joint Coulomb friction from the arm config's `coulomb_friction` (N m); viscous drag is left
-out (negligible at these speeds). `--ctrl.no-joint-friction` removes it. Two optional controller terms, tried on the
+out (negligible at these speeds). `--control.no-joint-friction` removes it. Two optional controller terms, tried on the
 reference run (tool-tip RMS / max):
 
 | controller | RMS | max |
 |---|---|---|
 | plant without friction (baseline) | 2.3 mm | 6.8 mm |
 | plain PD, friction on | 2.9 mm | 8.1 mm |
-| `--ctrl.friction-ff` (hardware-style `coulomb * sign(q_dot)`) | 2.3 mm | 6.9 mm |
-| `--ctrl.ki 1` / `--ctrl.ki 3` (integral, clamped, anti-windup) | 2.4 / 2.1 mm | 6.4 / 6.5 mm |
+| `--control.friction-ff` (hardware-style `coulomb * sign(q_dot)`) | 2.3 mm | 6.9 mm |
+| `--control.ki 1` / `--control.ki 3` (integral, clamped, anti-windup) | 2.4 / 2.1 mm | 6.4 / 6.5 mm |
 
 The feedforward alone recovers the frictionless baseline. The integral helps similarly but is slower, can wind up
 around contact, and its joint-2 peak error was larger at `ki 3`.
 
 ### External disturbances and gain tuning
 
-`--dist.force-std N --dist.torque-std Nm` injects a random wrench on the gripper along all three force and all three
-torque axes (low-passed Gaussian, `--dist.corr-time-s`, seeded). `--ctrl.latency-s` switches to an explicit PD whose
-torque arrives that long after the state it used; `--ctrl.kp-scale/kd-scale/wrist-kp-scale/wrist-kd-scale` scale the
+`--disturbance.force-std N --disturbance.torque-std Nm` injects a random wrench on the gripper along all three force and all three
+torque axes (low-passed Gaussian, `--disturbance.corr-time-seconds`, seeded). `--control.latency-seconds` switches to an explicit PD whose
+torque arrives that long after the state it used; `--control.kp-scale/kd-scale/wrist-kp-scale/wrist-kd-scale` scale the
 gains. Gains are clipped to the motor's MIT range (kp <= 500, **kd <= 5, which joints 1-3 already sit at**) and torques
 to each motor's limit (28 N m on joints 1-3, 10 N m on 4-6).
 
@@ -126,8 +126,8 @@ What it shows for the shipped YAM gains (loop latency and rotor inertia are assu
 ### Integral term: when it helps
 
 Shoulder kp x2, wrist kp x4, 2 ms loop latency, 5 seeds, tool-tip RMS (worst-seed max) in mm; `ki` is the integral gain
-as a fraction of kp per second (`--ctrl.ki`), `i_limit_frac` its clamp as a multiple of the joint's Coulomb friction
-(`--ctrl.i-limit-frac`, default 1.5):
+as a fraction of kp per second (`--control.ki`), `i_limit_fraction` its clamp as a multiple of the joint's Coulomb friction
+(`--control.i-limit-fraction`, default 1.5):
 
 | disturbance | no ki | ki 1, clamp 1.5 | ki 1, clamp 5 | ki 10, clamp 1.5 |
 |---|---|---|---|---|
@@ -140,7 +140,7 @@ as a fraction of kp per second (`--ctrl.ki`), `i_limit_frac` its clamp as a mult
   0.45 N m at the shoulder) is below the torque a 3 N push needs, so it saturates. Clamp 5x removes most of the bias;
   beyond that nothing more is gained (the remaining 1.3 mm is trajectory lag). Raising ki past 1 buys little.
 - Peak error under noise is set by fast transients, which an integral is too slow to touch.
-- The friction feedforward (`--ctrl.friction-ff`) helped on the shipped gains with no disturbance, but with disturbances
+- The friction feedforward (`--control.friction-ff`) helped on the shipped gains with no disturbance, but with disturbances
   present it did not (3.4 vs 3.2 mm): a disturbance-driven velocity flips `sign(q_dot)` and injects torque in the wrong
   direction.
 
@@ -151,7 +151,7 @@ and again at **every physics step** in `--physics`:
 
 - **self-collision** between non-adjacent arm bodies, **arm vs table**, **arm vs gift**: fail on any penetration
   deeper than 0.1 mm;
-- **fingertips vs gift and table**: fail if a pad penetrates deeper than `--checks.pen-tol` (2 mm). Contacts are
+- **fingertips vs gift and table**: fail if a pad penetrates deeper than `--checks.penetration-tolerance` (2 mm). Contacts are
   stiffened so a firm grasp stays around 0.2 mm;
 - **TCP vs gift**: the gripper's flange frame (`tcp_site`, ~15 cm behind the fingertips) must stay at least
   `--checks.tcp-clearance` (10 mm) from the gift box. The fingertip midpoint `grasp_site` is reported but is
@@ -182,8 +182,8 @@ no motion, a person means the handover.
 
 **In sim** (`--physics --trigger sim`): MuJoCo has a `wrist_cam` on the gripper (70 degree pinhole, 10 cm behind the
 fingertips). [perception/sim_camera.py](perception/sim_camera.py)'s `SimCamera` renders it behind the repo's `Camera` protocol, like
-`MFCamera`. The stand-in person is hidden until `--person-arrives-s` (negative = never); the wait gives up after
-`--wait-timeout-s` with no handover. The GIF shows the wrist view with the detection box in a corner.
+`MFCamera`. The stand-in person is hidden until `--person-arrives-seconds` (negative = never); the wait gives up after
+`--wait-timeout-seconds` with no handover. The GIF shows the wrist view with the detection box in a corner.
 
 ```bash
 MUJOCO_GL=egl python examples/secret_santa/runner.py gift-handover --physics --trigger sim --video out.gif
@@ -197,12 +197,12 @@ sees, **not detector accuracy**. Real detection needs real footage or a textured
 `udp://` / `rtsp://` URL. Works with `--physics` too, so a webcam or GoPro can start the sim handover. `--detector`
 picks the person detector:
 
-- `yolo`: Ultralytics YOLO, person class only (`--yolo-model yolov8n.pt`, `--yolo-conf 0.5`). About 60 ms a frame on
+- `yolo`: Ultralytics YOLO, person class only (`--yolo-model yolov8n.pt`, `--yolo-confidence 0.5`). About 60 ms a frame on
   CPU. Not a repo dependency (AGPL-3.0): `pip install ultralytics` (CPU torch is enough); the weights download into the
   current directory on first use.
 - `hog` (default): OpenCV's full-body HOG, no extra dependency but weak, especially when a table hides the legs.
 
-A person counts after 5 consecutive frames whose box is at least `--min-person-height-frac` (0.35) of the frame
+A person counts after 5 consecutive frames whose box is at least `--min-person-height-fraction` (0.35) of the frame
 height, a proxy for "at the table". `--preview` shows the camera with the boxes (needs a display).
 
 **GoPro over USB (`--gopro`)**: no SD card, HDMI capture card or extra Linux packages beyond `ffmpeg`.
@@ -218,7 +218,7 @@ and stops the stream on exit, including on Ctrl-C. It implies `--trigger camera`
 do not leave it streaming for long.
 
 The loop with a camera trigger (stop with Ctrl-C, or `--once` for one run): wait for a person, run the handover,
-wait `--cooldown-s` (5 s), wait until nobody has been in view for 2 s, then wait for the next person.
+wait `--cooldown-seconds` (5 s), wait until nobody has been in view for 2 s, then wait for the next person.
 
 Notes from bring-up:
 - The log may show a few `non-existing PPS` lines when joining the stream: the decoder starts mid-GOP and waits for the
@@ -232,7 +232,7 @@ Notes from bring-up:
 
 ### Wrist-camera frames of a run
 
-`--snaps DIR` (with `--physics`; `--snap-period-s`, default 1 s) saves what the wrist camera sees during the run,
+`--snaps DIR` (with `--physics`; `--snap-period-seconds`, default 1 s) saves what the wrist camera sees during the run,
 each frame stamped with the simulated time and the plan segment, plus `contact_sheet.jpg`. A committed run is in
 [wrist_frames/](wrist_frames/) (`--physics --trigger sim --snaps examples/secret_santa/wrist_frames`, 21 frames):
 

@@ -73,13 +73,13 @@ def _delay_margin(kp: float, kd: float, inertia: float) -> Tuple[float, float, f
 
 
 def analyze(a: TuneArgs) -> None:
-    planner, _, traj = plan_handover(a.base)
-    a.base.ctrl = replace(a.base.ctrl, latency_s=None)
+    planner, _, trajectory = plan_handover(a.base)
+    a.base.control = replace(a.base.control, latency_seconds=None)
     sim = make_sim(a.base, planner)
     m, d = sim.model, mujoco.MjData(sim.model)
-    kp, kd, arm = sim._kp, sim._kd, sim.ctrl.armature
-    hw = _load_arm_config(ArmType.YAM)
-    tmax = np.array([MotorType.get_motor_constants(t).TORQUE_MAX for _, t in hw.motor_list])
+    kp, kd, armature = sim._kp, sim._kd, sim.control.armature
+    arm_hardware_config = _load_arm_config(ArmType.YAM)
+    tmax = np.array([MotorType.get_motor_constants(t).TORQUE_MAX for _, t in arm_hardware_config.motor_list])
     site = m.site("grasp_site").id
 
     inertia = np.zeros((0, ARM_DOFS))
@@ -87,7 +87,7 @@ def analyze(a: TuneArgs) -> None:
     comp_t = comp_r = np.zeros(0)
     jac_t = np.zeros((0, 3, ARM_DOFS))
     M = np.zeros((m.nv, m.nv))
-    for row in traj.q[::5]:
+    for row in trajectory.joint_positions[::5]:
         sim._set_state(d, row[:ARM_DOFS], row[ARM_DOFS], np.array([0.0, 0.0, -5.0]))
         mujoco.mj_forward(m, d)
         mujoco.mj_fullM(m, d, M)
@@ -95,7 +95,7 @@ def analyze(a: TuneArgs) -> None:
         mujoco.mj_jacSite(m, d, jp, jr, site)
         J = np.vstack([jp[:, :ARM_DOFS], jr[:, :ARM_DOFS]])
         C = J @ np.diag(1.0 / kp) @ J.T  # tool compliance: displacement (m, rad) per unit wrench (N, N m)
-        inertia = np.vstack([inertia, np.diag(M)[:ARM_DOFS] + arm])
+        inertia = np.vstack([inertia, np.diag(M)[:ARM_DOFS] + armature])
         grav = np.vstack([grav, np.abs(d.qfrc_bias[:ARM_DOFS])])
         comp_t = np.append(comp_t, np.linalg.eigvalsh(C[:3, :3]).max())
         comp_r = np.append(comp_r, np.linalg.eigvalsh(C[3:, 3:]).max())
@@ -147,11 +147,14 @@ def analyze(a: TuneArgs) -> None:
 
 def _evaluate(args: Args) -> Dict[str, object]:
     os.chdir(tempfile.gettempdir())  # MuJoCo drops MUJOCO_LOG.TXT in the cwd when it warns
-    planner, _, traj = plan_handover(args)
+    planner, _, trajectory = plan_handover(args)
     sim = make_sim(args, planner)
-    log = sim.run(traj.q, traj.labels, traj.dt)
-    r = summarize(log, np.array(args.task.drop_xyz), sim.cfg, args.checks)
-    finite = bool(np.isfinite(np.array(log.q_act)).all() and np.isfinite(np.array(log.gift)).all())
+    tracking_log = sim.run(trajectory.joint_positions, trajectory.labels, trajectory.timestep_seconds)
+    r = summarize(tracking_log, np.array(args.task.drop_xyz), sim.scene_config, args.checks)
+    finite = bool(
+        np.isfinite(np.array(tracking_log.actual_joint_positions)).all()
+        and np.isfinite(np.array(tracking_log.gift)).all()
+    )
     return {
         "ok": float(finite and bool(r["passed"])),
         "rms": float(r["ee_err_mm_rms"]) if finite else np.inf,
@@ -173,16 +176,18 @@ def _evaluate(args: Args) -> Dict[str, object]:
 def _jobs_args(
     a: TuneArgs, kp_scale: float, dist_scale: float, seed: int, latency_ms: float, wrist_kp_scale: float = 1.0
 ) -> Args:
-    ctrl = replace(
-        a.base.ctrl,
+    control = replace(
+        a.base.control,
         kp_scale=kp_scale,
         kd_scale=float(np.sqrt(kp_scale)),
         wrist_kp_scale=wrist_kp_scale,
         wrist_kd_scale=a.wrist_kd_scale,
-        latency_s=latency_ms / 1000.0,
+        latency_seconds=latency_ms / 1000.0,
     )
-    dist = replace(a.base.dist, force_std=a.force_std * dist_scale, torque_std=a.torque_std * dist_scale, seed=seed)
-    return replace(a.base, ctrl=ctrl, dist=dist)
+    disturbance = replace(
+        a.base.disturbance, force_std=a.force_std * dist_scale, torque_std=a.torque_std * dist_scale, seed=seed
+    )
+    return replace(a.base, control=control, disturbance=disturbance)
 
 
 def _map(jobs: List[Args], workers: int) -> List[Dict[str, object]]:
@@ -191,7 +196,7 @@ def _map(jobs: List[Args], workers: int) -> List[Dict[str, object]]:
 
 
 def delay_sweep(a: TuneArgs) -> None:
-    jobs = [_jobs_args(a, a.base.ctrl.kp_scale, 0.0, 0, ms, a.base.ctrl.wrist_kp_scale) for ms in a.delays_ms]
+    jobs = [_jobs_args(a, a.base.control.kp_scale, 0.0, 0, ms, a.base.control.wrist_kp_scale) for ms in a.delays_ms]
     res = _map(jobs, a.workers)
     print("\n=== latency sweep (configured gains, no disturbance, explicit PD) ===")
     print("latency [ms]   tool RMS [mm]   tool max [mm]   passed")
@@ -209,7 +214,7 @@ def sweep(a: TuneArgs) -> None:
     )
     print(
         f"disturbance 1.0x = {a.force_std} N and {a.torque_std} N m std per axis, correlation "
-        f"{a.base.dist.corr_time_s * 1000:.0f} ms"
+        f"{a.base.disturbance.corr_time_seconds * 1000:.0f} ms"
     )
     print(
         "shoulder kp x | wrist kp x | dist x | passed | tool RMS [mm] | tool max, worst seed [mm] | peak torque/limit | clipped % | failure"

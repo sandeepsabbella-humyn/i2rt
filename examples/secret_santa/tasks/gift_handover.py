@@ -17,18 +17,20 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field, replace
-from typing import Annotated, List, Literal, Optional, Tuple, Union
+from typing import Annotated, Callable, List, Literal, Optional, Tuple, Union
 
 import numpy as np
 import tyro
-from core.contact_checks import CheckConfig
+from core.contact_checks import CheckConfig, ContactMonitor
 from core.execution import play, ramp_to
-from core.physics import ControlConfig, DisturbanceConfig, HandoverPhysics, add_wrench_arrows, summarize
+from core.physics import ControlConfig, DisturbanceConfig, HandoverPhysics, summarize
 from core.planning import IKPlanner, PlannedTrajectory, PlannerConfig, Waypoint
+from core.recording import SnapshotRecorder, VideoRecorder, point_overview_camera
+from core.report import print_physics_report
 from core.scene import SceneConfig
 from perception.gopro import GoProStream
 from perception.person_trigger import CameraPersonTrigger, EnterTrigger
-from perception.sim_camera import SimCamera, SimPersonOracle, SimWaitForPerson
+from perception.sim_camera import SimCamera, SimPersonOracle, SimWaitForPerson, WristInset
 from scipy.spatial.transform import Rotation
 
 from i2rt.motor_drivers.utils import MotorType
@@ -36,6 +38,11 @@ from i2rt.robots.get_robot import get_yam_robot
 from i2rt.robots.utils import ArmType, GripperType, _load_arm_config
 
 logger = logging.getLogger(__name__)
+
+SETTLE_SECONDS = 1.0
+PARK_RAMP_SECONDS = 3.0
+DEFAULT_FRAME_SIZE = (1280, 720)
+VIEWER_SHUTDOWN_SECONDS = 0.5
 
 
 @dataclass
@@ -82,38 +89,44 @@ class TaskConfig:
     """Gripper command while holding (0 = fully closed, 1 = open). The gift stops the jaws."""
     open_gripper: float = 1.0
     """Gripper command when open."""
-    dwell_s: float = 0.8
+    dwell_seconds: float = 0.8
     """Time given to the gripper to open or close."""
     observe_height: float = 0.15
     """Height of the fingertip midpoint above the table at the observe pose: top-down over the nominal pick spot,
     where the wrist camera will look at the gift. Must stay inside the arm's top-down ceiling (~0.19 m)."""
-    observe_hold_s: float = 1.0
+    observe_hold_seconds: float = 1.0
     """Pause at the observe pose."""
 
 
-def _polar(radius: float, bearing_deg: float, z: float) -> Tuple[float, float, float]:
-    b = np.radians(bearing_deg)
-    return (float(radius * np.cos(b)), float(radius * np.sin(b)), z)
+def _polar(radius: float, bearing_deg: float, height: float) -> Tuple[float, float, float]:
+    bearing_rad = np.radians(bearing_deg)
+    return (float(radius * np.cos(bearing_rad)), float(radius * np.sin(bearing_rad)), height)
 
 
-def pick_xyz(cfg: TaskConfig) -> np.ndarray:
+def pick_xyz(task_config: TaskConfig) -> np.ndarray:
     """Gripper centre while closing on the gift. ``grasp_site`` is the fingertip *ends*; the pads extend ~9 cm above
     it, so it goes a bit below the gift's centre to put the pads across its centre of mass."""
-    return np.array(_polar(cfg.pick_radius, cfg.pick_bearing_deg, cfg.table_z + 0.4 * cfg.gift_size[2]))
+    return np.array(
+        _polar(
+            task_config.pick_radius, task_config.pick_bearing_deg, task_config.table_z + 0.4 * task_config.gift_size[2]
+        )
+    )
 
 
-def park_xyz(cfg: TaskConfig) -> np.ndarray:
-    return np.array(_polar(cfg.park_radius, cfg.park_bearing_deg, cfg.table_z + cfg.park_z))
+def park_xyz(task_config: TaskConfig) -> np.ndarray:
+    return np.array(
+        _polar(task_config.park_radius, task_config.park_bearing_deg, task_config.table_z + task_config.park_z)
+    )
 
 
-def park_rotation(cfg: TaskConfig) -> np.ndarray:
+def park_rotation(task_config: TaskConfig) -> np.ndarray:
     """grasp_site orientation at the look pose: approach axis (+Z of the tool) along the bearing, tipped up by
     ``park_pitch_deg``; tool +X (jaw stroke) horizontal and +Y down, so the camera's image is upright."""
     forward = np.array(
         [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]
     )  # columns x=(0,-1,0) y=(0,0,-1) z=(1,0,0)
-    tip = Rotation.from_euler("y", -cfg.park_pitch_deg, degrees=True).as_matrix()
-    return Rotation.from_euler("z", cfg.park_bearing_deg, degrees=True).as_matrix() @ tip @ forward
+    tilt_rotation = Rotation.from_euler("y", -task_config.park_pitch_deg, degrees=True).as_matrix()
+    return Rotation.from_euler("z", task_config.park_bearing_deg, degrees=True).as_matrix() @ tilt_rotation @ forward
 
 
 def top_down_rotation(yaw_deg: float) -> np.ndarray:
@@ -129,60 +142,77 @@ def top_down_rotation(yaw_deg: float) -> np.ndarray:
     return Rotation.from_euler("z", yaw_deg, degrees=True).as_matrix() @ base
 
 
-def observe_xyz(cfg: TaskConfig) -> np.ndarray:
-    p = pick_xyz(cfg)
-    return np.array([p[0], p[1], cfg.table_z + cfg.observe_height])
+def observe_xyz(task_config: TaskConfig) -> np.ndarray:
+    pick_position = pick_xyz(task_config)
+    return np.array([pick_position[0], pick_position[1], task_config.table_z + task_config.observe_height])
 
 
-def build_observe_waypoints(cfg: TaskConfig, park_pose: np.ndarray) -> List[Waypoint]:
+def build_observe_waypoints(task_config: TaskConfig, park_pose: np.ndarray) -> List[Waypoint]:
     """park -> observe pose, by a joint-space sweep."""
     return [
-        Waypoint("park", park_pose[:3, 3], park_pose[:3, :3], cfg.open_gripper),
+        Waypoint("park", park_pose[:3, 3], park_pose[:3, :3], task_config.open_gripper),
         Waypoint(
             "observe",
-            observe_xyz(cfg),
-            top_down_rotation(cfg.pick_yaw_deg),
-            cfg.open_gripper,
+            observe_xyz(task_config),
+            top_down_rotation(task_config.pick_yaw_deg),
+            task_config.open_gripper,
             joint_space=True,
-            ik_seed=top_down_seed(cfg),
+            ik_seed=top_down_seed(task_config),
         ),
     ]
 
 
 def build_waypoints(
-    cfg: TaskConfig, park_q: np.ndarray, park_pose: np.ndarray, start_pose: Optional[np.ndarray] = None
+    task_config: TaskConfig,
+    park_joint_positions: np.ndarray,
+    park_pose: np.ndarray,
+    start_pose: Optional[np.ndarray] = None,
 ) -> List[Waypoint]:
     """park -> above gift -> grasp -> lift -> carry -> above drop -> release -> retreat -> park.
 
     With ``start_pose`` (4x4, the observe pose) the plan starts there and the approach is a straight line.
     """
-    pick = pick_xyz(cfg)
-    drop = np.array(cfg.drop_xyz)
-    up = np.array([0.0, 0.0, 1.0])
-    r_pick = top_down_rotation(cfg.pick_yaw_deg)
+    pick = pick_xyz(task_config)
+    drop = np.array(task_config.drop_xyz)
+    up_direction = np.array([0.0, 0.0, 1.0])
+    pick_rotation = top_down_rotation(task_config.pick_yaw_deg)
     # Release with the jaws pointing down (or tipped forward by drop_tilt_deg) so the gift falls onto the table.
-    r_drop = Rotation.from_euler("y", -cfg.drop_tilt_deg, degrees=True).as_matrix() @ top_down_rotation(0.0)
-    transit = cfg.transit_height
-    o = cfg.open_gripper
+    drop_rotation = Rotation.from_euler("y", -task_config.drop_tilt_deg, degrees=True).as_matrix() @ top_down_rotation(
+        0.0
+    )
+    transit = task_config.transit_height
+    open_command = task_config.open_gripper
     if start_pose is None:
-        head = [
-            Waypoint("park", park_pose[:3, 3], park_pose[:3, :3], o),
+        approach_waypoints = [
+            Waypoint("park", park_pose[:3, 3], park_pose[:3, :3], open_command),
             Waypoint(
-                "above_pick", pick + up * cfg.approach_height, r_pick, o, joint_space=True, ik_seed=top_down_seed(cfg)
+                "above_pick",
+                pick + up_direction * task_config.approach_height,
+                pick_rotation,
+                open_command,
+                joint_space=True,
+                ik_seed=top_down_seed(task_config),
             ),
         ]
     else:
-        head = [
-            Waypoint("observe", start_pose[:3, 3], start_pose[:3, :3], o),
-            Waypoint("above_pick", pick + up * cfg.approach_height, r_pick, o),
+        approach_waypoints = [
+            Waypoint("observe", start_pose[:3, 3], start_pose[:3, :3], open_command),
+            Waypoint("above_pick", pick + up_direction * task_config.approach_height, pick_rotation, open_command),
         ]
-    return head + [
-        Waypoint("grasp", pick, r_pick, cfg.grasp_gripper, cfg.dwell_s),
-        Waypoint("lift", np.array([pick[0], pick[1], transit]), r_pick, cfg.grasp_gripper),
-        Waypoint("above_drop", np.array([drop[0], drop[1], transit]), r_drop, cfg.grasp_gripper),
-        Waypoint("release", drop, r_drop, o, cfg.dwell_s),
-        Waypoint("retreat", np.array([drop[0], drop[1], transit]), r_drop, o),
-        Waypoint("park_return", park_pose[:3, 3], park_pose[:3, :3], o, joint_space=True, q=park_q),
+    return approach_waypoints + [
+        Waypoint("grasp", pick, pick_rotation, task_config.grasp_gripper, task_config.dwell_seconds),
+        Waypoint("lift", np.array([pick[0], pick[1], transit]), pick_rotation, task_config.grasp_gripper),
+        Waypoint("above_drop", np.array([drop[0], drop[1], transit]), drop_rotation, task_config.grasp_gripper),
+        Waypoint("release", drop, drop_rotation, open_command, task_config.dwell_seconds),
+        Waypoint("retreat", np.array([drop[0], drop[1], transit]), drop_rotation, open_command),
+        Waypoint(
+            "park_return",
+            park_pose[:3, 3],
+            park_pose[:3, :3],
+            open_command,
+            joint_space=True,
+            joint_positions=park_joint_positions,
+        ),
     ]
 
 
@@ -190,15 +220,15 @@ PARK_SEED = np.array([0.0, 0.2, 0.3, 0.1, 0.0, 0.0])
 """IK seed for the look pose: the arm nearly stretched out toward the person."""
 
 
-def top_down_seed(cfg: TaskConfig) -> np.ndarray:
+def top_down_seed(task_config: TaskConfig) -> np.ndarray:
     """IK seed on the top-down branch (joint4 ~ -1.5; the other branch cannot hold the gripper pointing down),
     with joint1 already turned toward the gift so IK does not have to find the quarter turn."""
-    return np.array([np.radians(cfg.pick_bearing_deg), 1.2, 1.0, -1.5, 0.0, 0.0])
+    return np.array([np.radians(task_config.pick_bearing_deg), 1.2, 1.0, -1.5, 0.0, 0.0])
 
 
 @dataclass
 class Args:
-    arm: Literal["yam"] = "yam"
+    arm_type: Literal["yam"] = "yam"
     gripper: Literal["linear_4310", "linear_3507", "crank_4310"] = "linear_4310"
     channel: str = "can0"
     """CAN channel (ignored with --sim)."""
@@ -215,12 +245,13 @@ class Args:
     """With --physics: also write a GIF of the run here (works headless)."""
     trigger: Literal["enter", "camera", "now", "sim"] = "enter"
     """What starts a handover. ``sim`` (with --physics): the sim wrist camera watches the look pose until the stand-in
-    person appears (--person-arrives-s)."""
-    person_arrives_s: float = 3.0
+    person appears (--person-arrives-seconds)."""
+    person_arrives_seconds: float = 3.0
     """With --trigger sim: simulated seconds until the person steps in front of the table (negative = never)."""
-    wait_timeout_s: float = 30.0
+    wait_timeout_seconds: float = 30.0
     """With --trigger sim: give up waiting after this many simulated seconds."""
     camera_source: str = "0"
+    """Device index or stream URL for --trigger camera."""
     gopro: bool = False
     """Start the GoPro's USB webcam stream, use it as the camera for --trigger camera (implied), and stop it on exit.
     The camera's address is found from its USB network link; override with --gopro-ip."""
@@ -228,347 +259,274 @@ class Args:
     detector: Literal["hog", "yolo"] = "hog"
     """Person detector for --trigger camera. ``yolo`` needs ``pip install ultralytics`` (AGPL-3.0)."""
     yolo_model: str = "yolov8n.pt"
-    yolo_conf: float = 0.5
-    min_person_height_frac: float = 0.35
+    yolo_confidence: float = 0.5
+    min_person_height_fraction: float = 0.35
     """A person counts only when their box is at least this fraction of the frame height."""
     preview: bool = False
+    """Show the camera with detection boxes in a window (needs a display)."""
     snaps: Optional[str] = None
     """With --physics: save labelled wrist-camera frames of the run into this directory (JPEG, plus a contact sheet)."""
-    snap_period_s: float = 1.0
+    snap_period_seconds: float = 1.0
     """Simulated seconds between --snaps frames."""
-    """Show the camera with detection boxes in a window (needs a display)."""
-    """Device index or stream URL for --trigger camera."""
     once: bool = False
     """Do one handover then exit."""
     observe: bool = False
-    """Go park -> observe pose (top-down over the gift, paused ``observe_hold_s``) -> pick, instead of park -> pick."""
-    cooldown_s: float = 5.0
+    """Go park -> observe pose (top-down over the gift, paused ``observe_hold_seconds``) -> pick, instead of park -> pick."""
+    cooldown_seconds: float = 5.0
     task: TaskConfig = field(default_factory=TaskConfig)
     planner: PlannerConfig = field(default_factory=PlannerConfig)
-    ctrl: ControlConfig = field(default_factory=ControlConfig)
+    control: ControlConfig = field(default_factory=ControlConfig)
     checks: CheckConfig = field(default_factory=CheckConfig)
-    dist: DisturbanceConfig = field(default_factory=DisturbanceConfig)
-    """External wrench on the gripper (--dist.force-std N, --dist.torque-std N m, per axis); off by default."""
+    disturbance: DisturbanceConfig = field(default_factory=DisturbanceConfig)
+    """External wrench on the gripper (--disturbance.force-std N, --disturbance.torque-std N m, per axis); off by default."""
 
 
-def _report(traj: PlannedTrajectory, planner: IKPlanner) -> None:
-    dur = len(traj.q) * traj.dt
-    vmax = np.max(np.abs(np.diff(traj.q[:, :6], axis=0)), axis=0) / traj.dt
-    zs = np.array([planner.fk(q[:6])[2, 3] for q in traj.q])
-    print(f"planned {len(traj.q)} samples, {dur:.1f} s")
-    print("peak joint speed (rad/s):", np.round(vmax, 2))
-    print(f"lowest grasp_site z: {zs.min():.3f} m")
+def _report(trajectory: PlannedTrajectory, planner: IKPlanner) -> None:
+    duration_seconds = len(trajectory.joint_positions) * trajectory.timestep_seconds
+    peak_joint_speeds = (
+        np.max(np.abs(np.diff(trajectory.joint_positions[:, :6], axis=0)), axis=0) / trajectory.timestep_seconds
+    )
+    site_heights = np.array([planner.fk(joint_positions[:6])[2, 3] for joint_positions in trajectory.joint_positions])
+    print(f"planned {len(trajectory.joint_positions)} samples, {duration_seconds:.1f} s")
+    print("peak joint speed (rad/s):", np.round(peak_joint_speeds, 2))
+    print(f"lowest grasp_site z: {site_heights.min():.3f} m")
     seen: List[str] = []
-    for lab in traj.labels:
-        if lab not in seen:
-            seen.append(lab)
+    for label in trajectory.labels:
+        if label not in seen:
+            seen.append(label)
     print("segments:", " -> ".join(seen))
 
 
 def make_sim(args: Args, planner: IKPlanner) -> HandoverPhysics:
-    t = args.task
-    scene = SceneConfig(table_z=t.table_z, gift_size=t.gift_size, gift_mass=t.gift_mass)
-    hw = _load_arm_config(ArmType.YAM)
+    task_config = args.task
+    scene_config = SceneConfig(
+        table_z=task_config.table_z, gift_size=task_config.gift_size, gift_mass=task_config.gift_mass
+    )
+    arm_hardware_config = _load_arm_config(ArmType.YAM)
+    torque_limits = np.array(
+        [MotorType.get_motor_constants(motor_type).TORQUE_MAX for _, motor_type in arm_hardware_config.motor_list]
+    )
     return HandoverPhysics(
         planner.xml_path,
-        scene,
-        pick_xyz(t),
-        np.array(t.drop_xyz),
-        kp=hw.kp,
-        kd=hw.kd,
-        coulomb_friction=hw.coulomb_friction,
-        ctrl=args.ctrl,
-        torque_limits=np.array([MotorType.get_motor_constants(t).TORQUE_MAX for _, t in hw.motor_list]),
-        dist=args.dist,
+        scene_config,
+        pick_xyz(task_config),
+        np.array(task_config.drop_xyz),
+        kp=arm_hardware_config.kp,
+        kd=arm_hardware_config.kd,
+        coulomb_friction=arm_hardware_config.coulomb_friction,
+        control=args.control,
+        torque_limits=torque_limits,
+        disturbance=args.disturbance,
     )
 
 
-def run_physics(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigger: Optional[object]) -> bool:
+def _plan_label_at(
+    simulated_seconds: float, gate: Optional[SimWaitForPerson], trajectory: PlannedTrajectory, settle_seconds: float
+) -> str:
+    if gate is not None and gate.detected_at is None:
+        return "waiting"
+    trajectory_start_seconds = (gate.detected_at if gate is not None else 0.0) + settle_seconds
+    sample_index = round((simulated_seconds - trajectory_start_seconds) / trajectory.timestep_seconds)
+    if sample_index < 0:
+        return "settle"
+    return trajectory.labels[sample_index] if sample_index < len(trajectory.labels) else "tail"
+
+
+def _compose_frame_callbacks(callbacks: List[Callable]) -> Optional[Callable]:
+    if not callbacks:
+        return None
+
+    def on_frame(model: object, data: object) -> None:
+        for callback in callbacks:
+            callback(model, data)
+
+    return on_frame
+
+
+def run_physics(
+    args: Args, simulation: HandoverPhysics, trajectory: PlannedTrajectory, trigger: Optional[object]
+) -> bool:
     """Dynamic run; returns True if the gift was delivered and every collision check held."""
-    drop = np.array(args.task.drop_xyz)
+    drop_xyz = np.array(args.task.drop_xyz)
     if trigger is not None:
         print("waiting for a person ...", flush=True)
         trigger.wait()  # type: ignore[attr-defined]
         print("person detected -> handover", flush=True)
-    wrist = gate = None
+    wrist_camera = person_gate = None
     if args.trigger == "sim":
-        wrist = SimCamera(sim, "wrist_cam")
-        gate = SimWaitForPerson(sim, SimPersonOracle(wrist), args.person_arrives_s)
-    sim.set_person_visible(args.trigger != "sim")  # in sim mode the person is absent until they "arrive"
+        wrist_camera = SimCamera(simulation, "wrist_cam")
+        person_gate = SimWaitForPerson(simulation, SimPersonOracle(wrist_camera), args.person_arrives_seconds)
+    simulation.set_person_visible(args.trigger != "sim")
 
-    frames: List[np.ndarray] = []
-    frame_cb = None
-    renderer = snap_cam = None
+    frame_callbacks: List[Callable] = []
+    video_recorder = snapshot_recorder = snapshot_camera = None
     if args.video:
-        import mujoco
-
-        renderer = mujoco.Renderer(sim.model, 480, 854)
-        cam = mujoco.MjvCamera()
-        cam.lookat[:] = [0.25, -0.12, 0.05]
-        cam.distance, cam.azimuth, cam.elevation = 1.3, 100.0, -30.0
-
-        import cv2
-
-        body = sim.model.body(args.dist.body).id
-        show_wrench = args.dist.force_std > 0 or args.dist.torque_std > 0
-
-        def frame_cb(model, data) -> None:  # noqa: ANN001
-            renderer.update_scene(data, cam)
-            if show_wrench:
-                add_wrench_arrows(renderer.scene, data.xipos[body], sim.wrench)
-            img = renderer.render().copy()
-            if wrist is not None:  # picture-in-picture: what the wrist camera sees right now
-                small = cv2.resize(wrist.read().image, (284, 160))
-                if gate is not None and gate.detected_at is None:
-                    box, scale = gate.box, 284 / 640
-                else:
-                    box, scale = SimPersonOracle(wrist).detect(), 284 / 640
-                state = "waiting" if gate is not None and gate.detected_at is None and box is None else "PERSON"
-                if box is not None:
-                    x0, y0, x1, y1 = (int(v * scale) for v in box)
-                    cv2.rectangle(small, (x0, y0), (x1, y1), (0, 255, 0), 2)
-                cv2.putText(small, f"wrist cam: {state}", (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-                img[img.shape[0] - 170 : img.shape[0] - 10, 10:294] = small
-            if show_wrench:
-                f, t = sim.wrench[:3], sim.wrench[3:]
-                for k, (txt, col) in enumerate(
-                    [
-                        (
-                            f"force  [{f[0]:+5.1f} {f[1]:+5.1f} {f[2]:+5.1f}] N   |F| {np.linalg.norm(f):4.1f}",
-                            (255, 140, 0),
-                        ),
-                        (
-                            f"torque [{t[0]:+5.2f} {t[1]:+5.2f} {t[2]:+5.2f}] Nm  |T| {np.linalg.norm(t):4.2f}",
-                            (90, 140, 255),
-                        ),
-                    ]
-                ):
-                    org = (12, 26 + 24 * k)
-                    cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3, cv2.LINE_AA)
-                    cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 1, cv2.LINE_AA)
-            frames.append(img)
-
-    snaps: List[Tuple[str, np.ndarray]] = []
+        wrist_inset = (
+            WristInset(wrist_camera, SimPersonOracle(wrist_camera), person_gate) if wrist_camera is not None else None
+        )
+        disturbance = args.disturbance
+        video_recorder = VideoRecorder(
+            simulation,
+            disturbance.body,
+            shows_wrench=disturbance.force_std > 0 or disturbance.torque_std > 0,
+            wrist_inset=wrist_inset,
+        )
+        frame_callbacks.append(video_recorder.on_frame)
     if args.snaps:
-        import cv2
-
-        snap_cam = wrist or SimCamera(sim, "wrist_cam")
-        inner_cb, next_snap = frame_cb, [0.0]
-
-        def frame_cb(model, data) -> None:  # noqa: ANN001
-            if inner_cb is not None:
-                inner_cb(model, data)
-            t = float(data.time)
-            if t < next_snap[0]:
-                return
-            next_snap[0] = t + args.snap_period_s
-            start = gate.detected_at if gate is not None and gate.detected_at is not None else None
-            if gate is not None and start is None:
-                label = "waiting"
-            else:
-                i = round((t - (start or 0.0) - 1.0) / traj.dt)  # run() settles 1 s before the plan
-                label = "settle" if i < 0 else traj.labels[i] if i < len(traj.labels) else "tail"
-            img = snap_cam.read().image.copy()
-            text = f"t={t:5.1f}s  {label}"
-            cv2.putText(img, text, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 3, cv2.LINE_AA)
-            cv2.putText(img, text, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 1, cv2.LINE_AA)
-            snaps.append((label, img))
+        snapshot_camera = wrist_camera or SimCamera(simulation, "wrist_cam")
+        snapshot_recorder = SnapshotRecorder(
+            lambda: snapshot_camera.read().image,
+            lambda simulated_seconds: _plan_label_at(simulated_seconds, person_gate, trajectory, SETTLE_SECONDS),
+            args.snap_period_seconds,
+        )
+        frame_callbacks.append(snapshot_recorder.on_frame)
 
     viewer = None
     if args.viewer:
         import mujoco.viewer
 
-        viewer = mujoco.viewer.launch_passive(sim.model, sim.data)
-        viewer.cam.lookat[:] = [0.25, -0.12, 0.05]
-        viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 1.3, 100.0, -30.0
+        viewer = mujoco.viewer.launch_passive(simulation.model, simulation.data)
+        point_overview_camera(viewer.cam)
     try:
-        log = sim.run(
-            traj.q,
-            traj.labels,
-            traj.dt,
+        tracking_log = simulation.run(
+            trajectory.joint_positions,
+            trajectory.labels,
+            trajectory.timestep_seconds,
+            settle_seconds=SETTLE_SECONDS,
             viewer=viewer,
             real_time=args.viewer,
-            frame_cb=frame_cb,
-            gate=gate,
-            gate_timeout_s=args.wait_timeout_s,
+            on_frame=_compose_frame_callbacks(frame_callbacks),
+            gate=person_gate,
+            gate_timeout_seconds=args.wait_timeout_seconds,
         )
-    except TimeoutError as e:
-        print(f"waiting at the look pose: {e}; no handover started (correct when nobody is there)")
+    except TimeoutError as timeout:
+        print(f"waiting at the look pose: {timeout}; no handover started (correct when nobody is there)")
         return True
     finally:
-        for c in (renderer, wrist, snap_cam):  # close the GL contexts now, not at garbage collection
-            if c is not None:
-                c.close()
+        for gl_resource in (video_recorder, wrist_camera, snapshot_camera):
+            if gl_resource is not None:
+                gl_resource.close()
         if viewer is not None:
             viewer.close()
-            time.sleep(0.5)  # let the viewer thread finish before the model it renders is freed
+            time.sleep(VIEWER_SHUTDOWN_SECONDS)
 
-    if gate is not None:
-        print(f"person confirmed by the wrist camera {gate.detected_at:.1f} s after start -> handover")
-    r = summarize(log, drop, sim.cfg, args.checks)
-    np.set_printoptions(precision=2, suppress=True)
-    c = args.ctrl
-    print(
-        f"\n=== tracking (PD + gravity comp; joint friction {'on' if c.joint_friction else 'off'}, "
-        f"friction FF {'on' if c.friction_ff else 'off'}, ki {c.ki}) ==="
-    )
-    print("joint error RMS [deg]:", r["joint_err_deg_rms"])
-    print("joint error max [deg]:", r["joint_err_deg_max"])
-    print(f"tool-tip error: RMS {r['ee_err_mm_rms']:.1f} mm, max {r['ee_err_mm_max']:.1f} mm")
-    if r["gains_clipped"]:
-        print("gains clipped to the MIT range:", ", ".join(r["gains_clipped"]))
-    if r["wrench_rms"] is not None and r["wrench_rms"].any():
-        print(
-            f"disturbance injected: force RMS {np.round(r['wrench_rms'][:3], 2)} N, "
-            f"torque RMS {np.round(r['wrench_rms'][3:], 3)} N m (per axis x, y, z)"
-        )
-    print(
-        "peak torque / motor limit per joint:",
-        np.round(r["torque_util_max"], 2),
-        "| steps clipped:",
-        np.round(100 * r["torque_sat_frac"], 1),
-        "%",
-    )
-    print("=== payload ===")
-    print(
-        f"gift lifted {r['gift_lifted_m'] * 100:.1f} cm; max gift-to-tool offset while carried "
-        f"{r['carry_gift_to_tool_mm_max']:.0f} mm"
-    )
-    print(
-        f"gift final xyz {np.round(r['gift_final_xyz'], 3)}  drop point (x, y) {np.round(drop[:2], 3)}  "
-        f"xy error {r['gift_xy_err_to_target_m'] * 1000:.0f} mm  resting on table: {r['gift_resting_on_table']}"
-    )
-    print("=== collision checks (worst case over every physics step) ===")
-    for kind, (n, depth, pair) in r["contacts"].items():
-        print(f"  {kind:13s} contacts {n:5d}  max depth {depth * 1000:5.2f} mm  {pair}")
-    print(
-        f"  TCP (flange) closest to gift: {r['tcp_min_clearance_m'] * 1000:.0f} mm | "
-        f"grasp_site closest: {r['grasp_site_min_clearance_m'] * 1000:.0f} mm (inside the box while it holds it)"
-    )
-    for f in r["check_failures"]:
-        print("  FAIL:", f)
-    print("PASS: delivered, no collisions" if r["passed"] else "FAIL")
-    if args.snaps and snaps:
-        import os
-
-        import imageio.v2 as iio
-
-        os.makedirs(args.snaps, exist_ok=True)
-        for k, (_, img) in enumerate(snaps):
-            iio.imwrite(os.path.join(args.snaps, f"frame_{k:02d}.jpg"), img, quality=85)
-        cols = 4
-        pad = [np.zeros_like(snaps[0][1])] * (-len(snaps) % cols)
-        tiles = [im for _, im in snaps] + pad
-        rows = [np.hstack(tiles[r : r + cols]) for r in range(0, len(tiles), cols)]
-        iio.imwrite(os.path.join(args.snaps, "contact_sheet.jpg"), np.vstack(rows), quality=85)
-        print(f"wrote {len(snaps)} wrist-camera frames and contact_sheet.jpg to {args.snaps}")
-    if args.video:
-        import imageio.v2 as iio
-
-        iio.mimsave(args.video, frames, duration=1 / 30, loop=0)
-        print(f"wrote {args.video} ({len(frames)} frames)")
-    return bool(r["passed"])
+    if person_gate is not None:
+        print(f"person confirmed by the wrist camera {person_gate.detected_at:.1f} s after start -> handover")
+    result = summarize(tracking_log, drop_xyz, simulation.scene_config, args.checks)
+    print_physics_report(result, drop_xyz, args.control)
+    if snapshot_recorder is not None and snapshot_recorder.snapshots:
+        snapshot_recorder.write(args.snaps)
+    if video_recorder is not None:
+        video_recorder.write(args.video)
+    return bool(result["passed"])
 
 
-def _numbered(path: str, k: int) -> str:
-    root, ext = os.path.splitext(path)
-    return f"{root}_{k}{ext}"
+def _numbered(path: str, run_number: int) -> str:
+    root, extension = os.path.splitext(path)
+    return f"{root}_{run_number}{extension}"
 
 
-def run_physics_loop(args: Args, sim: HandoverPhysics, traj: PlannedTrajectory, trigger: Optional[object]) -> bool:
-    """With a camera trigger: wait for a person, run the handover, wait ``cooldown_s``, wait for the scene to clear,
-    repeat until Ctrl-C (or one run with --once). Any other trigger runs once. True if every run passed."""
-    looping = args.trigger == "camera" and not args.once
-    ok_all, k = True, 0
+def run_physics_loop(
+    args: Args, simulation: HandoverPhysics, trajectory: PlannedTrajectory, trigger: Optional[object]
+) -> bool:
+    """With a camera trigger: wait for a person, run the handover, wait ``cooldown_seconds``, wait for the scene to
+    clear, repeat until Ctrl-C (or one run with --once). Any other trigger runs once. True if every run passed."""
+    is_looping = args.trigger == "camera" and not args.once
+    every_run_passed, run_number = True, 0
     try:
         while True:
-            k += 1
-            run_args = replace(args, video=_numbered(args.video, k)) if looping and args.video else args
-            ok_all = run_physics(run_args, sim, traj, trigger) and ok_all
-            if not looping:
+            run_number += 1
+            run_args = replace(args, video=_numbered(args.video, run_number)) if is_looping and args.video else args
+            every_run_passed = run_physics(run_args, simulation, trajectory, trigger) and every_run_passed
+            if not is_looping:
                 break
-            print(f"run {k} {'passed' if ok_all else 'had a failure'}; cooling down {args.cooldown_s:.0f} s ...")
-            time.sleep(args.cooldown_s)
+            outcome = "passed" if every_run_passed else "had a failure"
+            print(f"run {run_number} {outcome}; cooling down {args.cooldown_seconds:.0f} s ...")
+            time.sleep(args.cooldown_seconds)
             trigger.wait_clear()  # type: ignore[union-attr]
             print("scene clear; waiting for the next person (Ctrl-C to quit)")
     except KeyboardInterrupt:
         print("interrupted")
-    return ok_all
+    return every_run_passed
+
+
+def _plan_via_observe_pose(
+    args: Args, planner: IKPlanner, park_joint_positions: np.ndarray, floor_z: float
+) -> PlannedTrajectory:
+    """park -> observe pose -> a pause -> the pick, carry, drop and return."""
+    park_pose = planner.fk(park_joint_positions)
+    to_observe = planner.plan(build_observe_waypoints(args.task, park_pose), park_joint_positions, floor_z)
+    observe_joint_positions = to_observe.joint_positions[-1, :6]
+    pick_leg = planner.plan(
+        build_waypoints(args.task, park_joint_positions, park_pose, start_pose=planner.fk(observe_joint_positions)),
+        observe_joint_positions,
+        floor_z,
+    )
+    hold_sample_count = round(args.task.observe_hold_seconds / to_observe.timestep_seconds)
+    hold = np.repeat(to_observe.joint_positions[-1:], hold_sample_count, axis=0)
+    return PlannedTrajectory(
+        np.concatenate([to_observe.joint_positions, hold, pick_leg.joint_positions]),
+        to_observe.labels + ["observe_hold"] * hold_sample_count + pick_leg.labels,
+        to_observe.timestep_seconds,
+    )
 
 
 def plan_handover(args: Args) -> Tuple[IKPlanner, np.ndarray, PlannedTrajectory]:
     """Plan once up front: the trajectory is identical every handover."""
     planner = IKPlanner(ArmType.YAM, GripperType(args.gripper), args.planner)
-    park_q = planner.solve(park_xyz(args.task), park_rotation(args.task), PARK_SEED)
-    if park_q is None:
+    park_joint_positions = planner.solve(park_xyz(args.task), park_rotation(args.task), PARK_SEED)
+    if park_joint_positions is None:
         raise SystemExit(f"parked pose {np.round(park_xyz(args.task), 3)} is unreachable pointing at the person")
-    floor = args.task.table_z + args.task.table_clearance
+    floor_z = args.task.table_z + args.task.table_clearance
     if args.observe:
-        to_observe = planner.plan(build_observe_waypoints(args.task, planner.fk(park_q)), park_q, floor)
-        observe_q = to_observe.q[-1, :6]
-        pick_leg = planner.plan(
-            build_waypoints(args.task, park_q, planner.fk(park_q), start_pose=planner.fk(observe_q)), observe_q, floor
-        )
-        hold_samples = round(args.task.observe_hold_s / to_observe.dt)
-        hold = np.repeat(to_observe.q[-1:], hold_samples, axis=0)
-        return (
-            planner,
-            park_q,
-            PlannedTrajectory(
-                np.concatenate([to_observe.q, hold, pick_leg.q]),
-                to_observe.labels + ["observe_hold"] * hold_samples + pick_leg.labels,
-                to_observe.dt,
-            ),
-        )
-    waypoints = build_waypoints(args.task, park_q, planner.fk(park_q))
-    return planner, park_q, planner.plan(waypoints, park_q, floor)
+        return planner, park_joint_positions, _plan_via_observe_pose(args, planner, park_joint_positions, floor_z)
+    waypoints = build_waypoints(args.task, park_joint_positions, planner.fk(park_joint_positions))
+    return planner, park_joint_positions, planner.plan(waypoints, park_joint_positions, floor_z)
 
 
-def _serve(
-    args: Args,
-    arm: ArmType,
-    gripper: GripperType,
-    sim: HandoverPhysics,
-    park_q: np.ndarray,
-    traj: PlannedTrajectory,
-    gopro: Optional[GoProStream] = None,
-) -> None:
-    trigger = None
+def _build_trigger(args: Args, gopro: Optional[GoProStream]) -> Optional[object]:
     if args.trigger == "camera":
-        src: Union[int, str] = int(args.camera_source) if args.camera_source.isdigit() else args.camera_source
-        trigger = CameraPersonTrigger(
-            src,
+        source: Union[int, str] = int(args.camera_source) if args.camera_source.isdigit() else args.camera_source
+        return CameraPersonTrigger(
+            source,
             detector=args.detector,
-            min_box_height_frac=args.min_person_height_frac,
+            min_box_height_fraction=args.min_person_height_fraction,
             yolo_model=args.yolo_model,
-            yolo_conf=args.yolo_conf,
+            yolo_confidence=args.yolo_confidence,
             preview=args.preview,
-            frame_size=gopro.frame_size if gopro is not None else (1280, 720),
+            frame_size=gopro.frame_size if gopro is not None else DEFAULT_FRAME_SIZE,
         )
-    elif args.trigger == "enter":
-        trigger = EnterTrigger()
+    if args.trigger == "enter":
+        return EnterTrigger()
+    return None
 
-    if args.physics:
-        try:
-            raise SystemExit(0 if run_physics_loop(args, sim, traj, trigger) else 1)
-        finally:
-            if hasattr(trigger, "close"):
-                trigger.close()  # type: ignore[union-attr]  # kills the ffmpeg reader
 
+def _close_trigger(trigger: Optional[object]) -> None:
+    if hasattr(trigger, "close"):
+        trigger.close()  # type: ignore[union-attr]
+
+
+def _run_on_robot(
+    args: Args,
+    gripper: GripperType,
+    park_joint_positions: np.ndarray,
+    trajectory: PlannedTrajectory,
+    trigger: Optional[object],
+) -> None:
     robot = get_yam_robot(
-        channel=args.channel, arm_type=arm, gripper_type=gripper, sim=args.sim, zero_gravity_mode=False
+        channel=args.channel, arm_type=ArmType.YAM, gripper_type=gripper, sim=args.sim, zero_gravity_mode=False
     )
-    rest = np.append(park_q, args.task.open_gripper)
+    park_command = np.append(park_joint_positions, args.task.open_gripper)
     try:
-        ramp_to(robot, rest, seconds=3.0)
+        ramp_to(robot, park_command, seconds=PARK_RAMP_SECONDS)
         while True:
-            if trigger is not None and not trigger.wait():
+            if trigger is not None and not trigger.wait():  # type: ignore[attr-defined]
                 break
             print("person detected -> handover")
-            play(robot, traj)
+            play(robot, trajectory)
             if args.once:
                 break
-            time.sleep(args.cooldown_s)
+            time.sleep(args.cooldown_seconds)
             if hasattr(trigger, "wait_clear"):
                 trigger.wait_clear()  # type: ignore[union-attr]
     except KeyboardInterrupt:
@@ -576,37 +534,59 @@ def _serve(
     finally:
         # close() zeroes torque and the arm sags, so park it first.
         try:
-            ramp_to(robot, rest, seconds=3.0)
+            ramp_to(robot, park_command, seconds=PARK_RAMP_SECONDS)
         finally:
-            if hasattr(trigger, "close"):
-                trigger.close()  # type: ignore[union-attr]
+            _close_trigger(trigger)
             robot.close()
+
+
+def _serve(
+    args: Args,
+    gripper: GripperType,
+    simulation: HandoverPhysics,
+    park_joint_positions: np.ndarray,
+    trajectory: PlannedTrajectory,
+    gopro: Optional[GoProStream] = None,
+) -> None:
+    trigger = _build_trigger(args, gopro)
+    if args.physics:
+        try:
+            raise SystemExit(0 if run_physics_loop(args, simulation, trajectory, trigger) else 1)
+        finally:
+            _close_trigger(trigger)
+    _run_on_robot(args, gripper, park_joint_positions, trajectory, trigger)
+
+
+def _print_plan_check(contact_monitor: ContactMonitor) -> None:
+    def max_depth_mm(kind: str) -> float:
+        return contact_monitor.stats[kind].max_depth * 1000
+
+    print(
+        f"plan check: self-collision {max_depth_mm('self'):.1f} mm, arm/table {max_depth_mm('arm_table'):.1f} mm, "
+        f"fingertips/table {max_depth_mm('finger_table'):.1f} mm, "
+        f"fingertips/gift (approach) {max_depth_mm('finger_gift'):.1f} mm, "
+        f"TCP-to-gift {contact_monitor.tcp_min * 1000:.0f} mm"
+    )
 
 
 def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
     logging.basicConfig(level=logging.WARNING)
-    arm = ArmType.YAM
     gripper = GripperType(args.gripper)
-    planner, park_q, traj = plan_handover(args)
+    planner, park_joint_positions, trajectory = plan_handover(args)
     print(
         f"gift at {np.round(pick_xyz(args.task), 3)} (bearing {args.task.pick_bearing_deg:.0f} deg), "
         f"drop at {np.round(np.array(args.task.drop_xyz), 3)}, parked at {np.round(park_xyz(args.task), 3)}"
     )
-    _report(traj, planner)
+    _report(trajectory, planner)
 
-    # Kinematic collision check of the whole plan. A plan that fails never reaches a simulator or the robot.
-    sim = make_sim(args, planner)
-    fails = sim.check_plan(traj.q, traj.labels, traj.dt, args.checks)
-    mon = sim._plan_monitor
-    print(
-        f"plan check: self-collision {mon.stats['self'].max_depth * 1000:.1f} mm, arm/table "
-        f"{mon.stats['arm_table'].max_depth * 1000:.1f} mm, fingertips/table {mon.stats['finger_table'].max_depth * 1000:.1f} mm, "
-        f"fingertips/gift (approach) {mon.stats['finger_gift'].max_depth * 1000:.1f} mm, "
-        f"TCP-to-gift {mon.tcp_min * 1000:.0f} mm"
+    simulation = make_sim(args, planner)
+    failures = simulation.check_plan(
+        trajectory.joint_positions, trajectory.labels, trajectory.timestep_seconds, args.checks
     )
-    if fails:
-        for f in fails:
-            print("  PLAN REJECTED:", f)
+    _print_plan_check(simulation.plan_contact_monitor)
+    if failures:
+        for failure in failures:
+            print("  PLAN REJECTED:", failure)
         raise SystemExit(1)
     if args.dry_run:
         return
@@ -617,10 +597,10 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
     try:
         if args.gopro:
             gopro = GoProStream(args.gopro_ip)
-            print(f"starting the GoPro webcam stream at {gopro.ip} ...")
+            print(f"starting the GoPro webcam stream at {gopro.ip_address} ...")
             gopro.start()
             args.trigger, args.camera_source = "camera", gopro.url
-        _serve(args, arm, gripper, sim, park_q, traj, gopro)
+        _serve(args, gripper, simulation, park_joint_positions, trajectory, gopro)
     finally:
         if gopro is not None:
             gopro.stop()
