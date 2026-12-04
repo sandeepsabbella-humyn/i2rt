@@ -77,7 +77,8 @@ def analyze(a: TuneArgs) -> None:
     a.base.control = replace(a.base.control, latency_seconds=None)
     sim = make_sim(a.base, planner)
     m, d = sim.model, mujoco.MjData(sim.model)
-    kp, kd, armature = sim._kp, sim._kd, sim.control.armature
+    controller = sim.controllers[0]
+    kp, kd, armature = controller.kp, controller.kd, sim.control.armature
     arm_hardware_config = _load_arm_config(ArmType.YAM)
     tmax = np.array([MotorType.get_motor_constants(t).TORQUE_MAX for _, t in arm_hardware_config.motor_list])
     site = m.site("grasp_site").id
@@ -88,7 +89,7 @@ def analyze(a: TuneArgs) -> None:
     jac_t = np.zeros((0, 3, ARM_DOFS))
     M = np.zeros((m.nv, m.nv))
     for row in trajectory.joint_positions[::5]:
-        sim._set_state(d, row[:ARM_DOFS], row[ARM_DOFS], np.array([0.0, 0.0, -5.0]))
+        controller.set_state(d, row[:ARM_DOFS], row[ARM_DOFS], np.array([0.0, 0.0, -5.0]))
         mujoco.mj_forward(m, d)
         mujoco.mj_fullM(m, d, M)
         jp, jr = np.zeros((3, m.nv)), np.zeros((3, m.nv))
@@ -149,7 +150,7 @@ def _evaluate(args: Args) -> Dict[str, object]:
     os.chdir(tempfile.gettempdir())  # MuJoCo drops MUJOCO_LOG.TXT in the cwd when it warns
     planner, _, trajectory = plan_handover(args)
     sim = make_sim(args, planner)
-    tracking_log = sim.run(trajectory.joint_positions, trajectory.labels, trajectory.timestep_seconds)
+    [tracking_log] = sim.run([trajectory.joint_positions], [trajectory.labels], trajectory.timestep_seconds)
     r = summarize(tracking_log, np.array(args.task.drop_xyz), sim.scene_config, args.checks)
     finite = bool(
         np.isfinite(np.array(tracking_log.actual_joint_positions)).all()

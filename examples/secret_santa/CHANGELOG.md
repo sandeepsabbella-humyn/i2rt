@@ -6,6 +6,29 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **Two arms, one scene: `dual-gift-handover` and `dual-gift-handover-piper`** (`tasks/dual_gift_handover.py`).
+  Two arms of the same type stand side by side, `--base-spacing` (0.80 m) apart, and both hand a gift to the
+  person in front of them at the same time. Simulation only.
+  - **World frame** is now on the table, between the arms: +X toward the people, bases at `y = +-spacing/2`.
+    Arm A (at +y) picks from its right (bearing -90 degrees), so its gift lies toward the table centre; arm B is
+    the mirror image about the x-z plane (gift, drop and base positions reflect).
+  - **Arm B's trajectory is arm A's, reflected**: planned once, then the joints whose axes lie in the x-z plane
+    are negated (`ArmProfile.mirror_joint_signs`: YAM `-1 +1 +1 +1 -1 -1`, Piper `-1 +1 +1 -1 +1 +1`, measured
+    against forward kinematics). The YAM's mirror is exact to 0.08 mm; the Piper's model is slightly asymmetric
+    (2.8 mm). A reflected tool pose is the same pose turned 180 degrees about vertical, which a symmetric gripper
+    cannot tell apart, so planning B separately would only re-find the same path (and failed on the first try
+    through a different IK branch).
+  - **Each arm has its own trigger**: its own wrist camera and its own stand-in person (`--person-arrival-seconds
+    A B`). A detector only counts the person in front of its arm, so the other arm's person never starts it.
+    `--trigger now` starts both arms together; with `sim` they start independently, each when its own person
+    appears, and an arm whose person never comes stays at its look pose.
+  - Checks: the plan check poses both arms together (a shorter trajectory holds its last pose) and adds an
+    `inter_arm` contact kind, which fails at any penetration between one arm (or its gift) and the other.
+    Independent start times are covered because the arms stay on their own side of `y = 0`.
+  - Not supported yet: `--snaps`, the disturbance wrench, hardware.
+- `core/station.py` (`ArmStation`: arm profile, base position, name prefix, world pick and drop) and
+  `core/arm_controller.py` (`ArmController`: one arm's joints, control law and load statistics, extracted from
+  `HandoverPhysics`).
 - **AgileX Piper support (simulation only).** `python runner.py gift-handover-piper ...` runs the same pick and place
   on the Piper (`i2rt/robot_models/arm/agileX_piper/`, the DeepMind MuJoCo Menagerie model, MIT licence, with its
   meshes). It plans, checks collisions and runs the dynamic physics; `--physics` is required because there is no
@@ -34,6 +57,14 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   kinematic collision check, the park pose and the observe pose. They run in the repo's pytest.
 
 ### Changed
+- **`HandoverPhysics(stations, scene, control, disturbance)` drives any number of arms.** `build_scene` attaches
+  the first arm as the root model and the others under a name prefix (`b_`), and builds one gift, person stand-in,
+  pair of markers and wrist camera per arm. `ContactMonitor(model, station, other_stations)`, `check_plan` and
+  `run` take one trajectory per arm, and `run` returns one `TrackingLog` (or None for an arm that never started)
+  per arm. The hold-until-person loop became part of the run loop, so each arm starts on its own gate.
+  Single-arm results are unchanged: plans and physics reports are identical to before.
+- `VideoRecorder` takes a list of wrist insets and the overview camera's target and distance; `SimPersonOracle`
+  and `SimWaitForPerson` take the person's name prefix and the arm index.
 - `HandoverPhysics(profile, scene, pick, drop, control, disturbance)`: gains, friction and torque limits now come
   from the `ArmProfile`; `DisturbanceConfig.body` defaults to the arm's mount body. `IKPlanner(profile, config)`,
   `build_scene(profile, ...)` and `ContactMonitor(model, profile)` take the profile too.

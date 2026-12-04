@@ -1,13 +1,13 @@
 """The MuJoCo scene: table, floor, person stand-in, markers, the gift, finger pads and the wrist camera."""
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import List, Tuple
 
 import mujoco
 import numpy as np
 
-from core.arm_profile import ArmProfile
 from core.constants import SITE, STIFF_SOLIMP, STIFF_SOLREF
+from core.station import ArmStation
 
 
 @dataclass
@@ -37,36 +37,61 @@ CONTACT_FRICTION = [1.0, 0.005, 0.0001]
 FINGER_PAD_FRICTION = [1.5, 0.005, 0.0001]
 
 
-def build_scene(
-    profile: ArmProfile, config: SceneConfig, pick_xyz: np.ndarray, drop_xyz: np.ndarray
-) -> mujoco.MjModel:
-    """Load the arm model and add a table, floor, person stand-in, target markers and the gift."""
-    spec = mujoco.MjSpec.from_file(profile.xml_path)
-    for keyframe in list(spec.keys):
-        spec.delete(keyframe)
+def build_scene(stations: List[ArmStation], config: SceneConfig) -> mujoco.MjModel:
+    """Load the arms and add a table, floor, a person stand-in in front of each arm, target markers and the gifts."""
+    spec = _load_arms(stations)
     spec.visual.global_.offwidth = 1280
     spec.visual.global_.offheight = 720
-    _exclude_neighbouring_link_collisions(spec, profile)
+    for station in stations:
+        _exclude_neighbouring_link_collisions(spec, station)
     spec.worldbody.add_light(pos=[0.4, -0.3, 2.5], dir=[0, 0.1, -1], diffuse=[0.8, 0.8, 0.8])
     _add_floor(spec, config)
     _add_table(spec, config)
-    _add_person_stand_in(spec, config)
-    _add_target_markers(spec, config, pick_xyz, drop_xyz)
-    _add_gift(spec, config, pick_xyz)
-    if profile.needs_finger_pads:
-        _add_finger_pads(spec, profile)
-    else:
-        _stiffen_finger_contacts(spec, profile)
-    _add_wrist_camera(spec, config, profile)
+    for station in stations:
+        _add_person_stand_in(spec, config, station)
+    for station in stations:
+        _add_target_markers(spec, config, station)
+    for station in stations:
+        _add_gift(spec, config, station)
+    for station in stations:
+        if station.profile.needs_finger_pads:
+            _add_finger_pads(spec, station)
+        else:
+            _stiffen_finger_contacts(spec, station)
+    for station in stations:
+        _add_wrist_camera(spec, config, station)
     return spec.compile()
 
 
-def _exclude_neighbouring_link_collisions(spec: mujoco.MjSpec, profile: ArmProfile) -> None:
+def _load_arms(stations: List[ArmStation]) -> mujoco.MjSpec:
+    """The first arm is the root model (its options and defaults apply); the others are attached under a prefix."""
+    first = stations[0]
+    assert first.prefix == "", "the first arm keeps its own names"
+    spec = _load_arm_spec(first)
+    if any(first.base_position):
+        base_body = spec.body(first.profile.arm_body_names[0])
+        base_body.pos = np.asarray(base_body.pos) + np.asarray(first.base_position)
+    for station in stations[1:]:
+        child = _load_arm_spec(station)
+        frame = spec.worldbody.add_frame(pos=list(station.base_position))
+        frame.attach_body(child.body(station.profile.arm_body_names[0]), station.prefix, "")
+    return spec
+
+
+def _load_arm_spec(station: ArmStation) -> mujoco.MjSpec:
+    spec = mujoco.MjSpec.from_file(station.profile.xml_path)
+    for keyframe in list(spec.keys):
+        spec.delete(keyframe)
+    return spec
+
+
+def _exclude_neighbouring_link_collisions(spec: mujoco.MjSpec, station: ArmStation) -> None:
     """Convex-hull meshes of neighbouring links overlap a few mm at some joint angles (base/link1 does at
     joint1 = -90 deg). Harmless for kinematics, but under contact dynamics it shoves the arm. The arm model's own
     excludes cover only the wrist."""
     already_excluded = {frozenset((exclude.bodyname1, exclude.bodyname2)) for exclude in spec.excludes}
-    for first_body, second_body in profile.neighbour_body_pairs:
+    for first_body_name, second_body_name in station.profile.neighbour_body_pairs:
+        first_body, second_body = station.name(first_body_name), station.name(second_body_name)
         if (
             frozenset((first_body, second_body)) not in already_excluded
             and spec.body(first_body) is not None
@@ -117,8 +142,8 @@ def _add_table(spec: mujoco.MjSpec, config: SceneConfig) -> None:
         )
 
 
-def _add_person_stand_in(spec: mujoco.MjSpec, config: SceneConfig) -> None:
-    """A capsule figure across the table, facing the arm. Visual only: it never collides."""
+def _add_person_stand_in(spec: mujoco.MjSpec, config: SceneConfig, station: ArmStation) -> None:
+    """A capsule figure across the table from the arm, facing it. Visual only: it never collides."""
     floor_z = config.table_z - config.table_height
     capsule, sphere = mujoco.mjtGeom.mjGEOM_CAPSULE, mujoco.mjtGeom.mjGEOM_SPHERE
     for name, geom_type, size, height, rgba in [
@@ -127,24 +152,24 @@ def _add_person_stand_in(spec: mujoco.MjSpec, config: SceneConfig) -> None:
         ("person_head", sphere, [0.11, 0, 0], 1.72, [0.9, 0.75, 0.62, 1]),
     ]:
         spec.worldbody.add_geom(
-            name=name,
+            name=station.name(name),
             type=geom_type,
             size=size,
-            pos=[config.person_x, 0.0, floor_z + height],
+            pos=[config.person_x, station.base_position[1], floor_z + height],
             rgba=rgba,
             contype=0,
             conaffinity=0,
         )
 
 
-def _add_target_markers(spec: mujoco.MjSpec, config: SceneConfig, pick_xyz: np.ndarray, drop_xyz: np.ndarray) -> None:
+def _add_target_markers(spec: mujoco.MjSpec, config: SceneConfig, station: ArmStation) -> None:
     """Flat discs on the table: blue where the gift starts, green where it should land."""
     for name, xyz, rgba in [
-        ("pick_marker", pick_xyz, [0.2, 0.4, 1.0, 0.5]),
-        ("drop_marker", drop_xyz, [0.2, 0.9, 0.3, 0.5]),
+        ("pick_marker", station.pick_xyz, [0.2, 0.4, 1.0, 0.5]),
+        ("drop_marker", station.drop_xyz, [0.2, 0.9, 0.3, 0.5]),
     ]:
         spec.worldbody.add_geom(
-            name=name,
+            name=station.name(name),
             type=mujoco.mjtGeom.mjGEOM_CYLINDER,
             size=[0.05, 0.0008, 0],
             pos=[xyz[0], xyz[1], config.table_z + 0.0008],
@@ -154,13 +179,14 @@ def _add_target_markers(spec: mujoco.MjSpec, config: SceneConfig, pick_xyz: np.n
         )
 
 
-def _add_gift(spec: mujoco.MjSpec, config: SceneConfig, pick_xyz: np.ndarray) -> None:
+def _add_gift(spec: mujoco.MjSpec, config: SceneConfig, station: ArmStation) -> None:
+    pick_xyz = station.pick_xyz
     gift = spec.worldbody.add_body(
-        name="gift", pos=[pick_xyz[0], pick_xyz[1], config.table_z + config.gift_size[2] / 2]
+        name=station.name("gift"), pos=[pick_xyz[0], pick_xyz[1], config.table_z + config.gift_size[2] / 2]
     )
-    gift.add_freejoint().name = "gift_free"
+    gift.add_freejoint().name = station.name("gift_free")
     gift.add_geom(
-        name="gift_geom",
+        name=station.name("gift_geom"),
         type=mujoco.mjtGeom.mjGEOM_BOX,
         size=[side_length / 2 for side_length in config.gift_size],
         mass=config.gift_mass,
@@ -171,7 +197,7 @@ def _add_gift(spec: mujoco.MjSpec, config: SceneConfig, pick_xyz: np.ndarray) ->
     )
 
 
-def _add_wrist_camera(spec: mujoco.MjSpec, config: SceneConfig, profile: ArmProfile) -> None:
+def _add_wrist_camera(spec: mujoco.MjSpec, config: SceneConfig, station: ArmStation) -> None:
     """Add ``wrist_cam`` on the mount body: the single camera (a GoPro on the wrist) looks along the approach axis.
 
     MuJoCo cameras look along their local -Z with +Y up; ``xyaxes`` gives the camera's right and up vectors.
@@ -179,9 +205,9 @@ def _add_wrist_camera(spec: mujoco.MjSpec, config: SceneConfig, profile: ArmProf
     model = spec.compile()
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
-    site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, SITE)
+    site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, station.name(SITE))
     site_position, site_rotation = data.site_xpos[site_id].copy(), data.site_xmat[site_id].reshape(3, 3).copy()
-    body = model.body(profile.mount_body_name)
+    body = model.body(station.name(station.profile.mount_body_name))
     body_rotation = data.xmat[body.id].reshape(3, 3)
     camera_position_world = site_position + site_rotation @ np.asarray(config.wrist_cam_offset)
     # camera looks along tool +Z (approach); its up is tool -Y (tool Y points down); its right is tool +X
@@ -189,18 +215,18 @@ def _add_wrist_camera(spec: mujoco.MjSpec, config: SceneConfig, profile: ArmProf
         body_rotation.T @ site_rotation[:, 0],
         body_rotation.T @ (-site_rotation[:, 1]),
     )
-    spec.body(profile.mount_body_name).add_camera(
-        name="wrist_cam",
+    spec.body(station.name(station.profile.mount_body_name)).add_camera(
+        name=station.name("wrist_cam"),
         pos=list(body_rotation.T @ (camera_position_world - data.xpos[body.id])),
         xyaxes=list(right_in_body_frame) + list(up_in_body_frame),
         fovy=config.wrist_cam_fovy_deg,
     )
 
 
-def _stiffen_finger_contacts(spec: mujoco.MjSpec, profile: ArmProfile) -> None:
+def _stiffen_finger_contacts(spec: mujoco.MjSpec, station: ArmStation) -> None:
     """The arm's own finger boxes are thin (5 mm); give them the same stiff, grippy contact as the finger pads."""
-    for finger_body_name in profile.finger_body_names:
-        for geom_spec in spec.body(finger_body_name).geoms:
+    for finger_body_name in station.profile.finger_body_names:
+        for geom_spec in spec.body(station.name(finger_body_name)).geoms:
             if geom_spec.contype or geom_spec.conaffinity:
                 geom_spec.friction = FINGER_PAD_FRICTION
                 geom_spec.solref = STIFF_SOLREF
@@ -209,7 +235,7 @@ def _stiffen_finger_contacts(spec: mujoco.MjSpec, profile: ArmProfile) -> None:
 
 def _add_finger_pads(
     spec: mujoco.MjSpec,
-    profile: ArmProfile,
+    station: ArmStation,
     thickness: float = 0.008,
     half_width: float = 0.0175,
     length: float = 0.05,
@@ -222,12 +248,13 @@ def _add_finger_pads(
     """
     model = spec.compile()
     data = mujoco.MjData(model)
-    for finger_joint_name in profile.finger_joint_names:
-        data.qpos[model.joint(finger_joint_name).qposadr[0]] = model.joint(profile.finger_joint_names[0]).range[1]
+    finger_joint_names = [station.name(name) for name in station.profile.finger_joint_names]
+    for finger_joint_name in finger_joint_names:
+        data.qpos[model.joint(finger_joint_name).qposadr[0]] = model.joint(finger_joint_names[0]).range[1]
     mujoco.mj_forward(model, data)  # open jaws at q = 0; the pad frames are defined against this pose
-    site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, SITE)
+    site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, station.name(SITE))
     site_position, site_rotation = data.site_xpos[site_id].copy(), data.site_xmat[site_id].reshape(3, 3).copy()
-    for name in profile.finger_body_names:
+    for name in (station.name(finger_body) for finger_body in station.profile.finger_body_names):
         body = model.body(name)
         geom_id = next(geom_spec for geom_spec in range(model.ngeom) if model.geom_bodyid[geom_spec] == body.id)
         mesh_id = model.geom_dataid[geom_id]

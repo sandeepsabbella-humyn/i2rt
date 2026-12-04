@@ -29,6 +29,19 @@ correct; they have not been checked against the real arm. The planner rejects an
 
 See the changelog for the `grasp_site`/`tcp_site` frames added to its model.
 
+### Two arms at once (simulation only)
+
+```bash
+python examples/secret_santa/runner.py dual-gift-handover --dry-run
+python examples/secret_santa/runner.py dual-gift-handover --trigger now --viewer
+python examples/secret_santa/runner.py dual-gift-handover --trigger sim --person-arrival-seconds 3 7 --video out.gif
+python examples/secret_santa/runner.py dual-gift-handover-piper --trigger now --viewer
+```
+
+Two arms of the same type, 0.80 m apart (`--base-spacing`), each with its own gift, person and camera. The world
+frame is on the table between them; arm A (at +y) picks toward the table centre and arm B mirrors it. Each arm
+starts when its own camera sees the person in front of it. See the changelog for how the mirror is built.
+
 ## Quick start: reproduce the reference run
 
 No hardware, camera or GPU needed.

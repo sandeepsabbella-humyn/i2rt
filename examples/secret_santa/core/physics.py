@@ -15,51 +15,20 @@ gripper's flange frame) reaching the gift.
 Not modelled: motor torque limits, encoder quantisation, latency, the real gripper's force limiter.
 """
 
-from collections import deque
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import mujoco
 import numpy as np
 
-from core.arm_profile import ArmProfile, ControlMode
-from core.constants import ARM_DOFS, MIT_KD_MAX, MIT_KP_MAX, SITE
+from core.arm_controller import ArmController, ControlConfig
+from core.arm_profile import ArmProfile
+from core.constants import ARM_DOFS
 from core.contact_checks import CheckConfig, ContactMonitor
 from core.scene import SceneConfig, build_scene
+from core.station import ArmStation
 
-
-@dataclass
-class ControlConfig:
-    joint_friction: bool = True
-    """Plant: give each arm joint Coulomb friction (the arm config's ``coulomb_friction``, N m)."""
-    friction_ff: bool = False
-    """Controller: add ``coulomb_friction * sign(q_dot)`` feedforward, as the hardware's
-    ``use_coulomb_friction`` does (with a small velocity deadband so it does not chatter at rest)."""
-    ki: float = 0.0
-    """Controller: integral gain as a fraction of kp per second (tau_i = ki * kp * integral of the error). The
-    integral is clamped at ``i_limit_frac`` x each joint's Coulomb friction and stops accumulating while clamped.
-    0 = off."""
-    i_limit_fraction: float = 1.5
-    """Integral clamp, as a multiple of the joint's Coulomb friction. The integral can only cancel a constant
-    disturbance up to this torque, so a large bias needs a larger clamp (and risks more windup)."""
-    gripper_kp: float = 300.0
-    gripper_kd: float = 10.0
-    armature: float = 0.005
-    """Reflected rotor inertia per arm joint, kg m^2. An assumption, needed for a stable step."""
-    kp_scale: float = 1.0
-    kd_scale: float = 1.0
-    """Multipliers on the arm config's kp / kd (for gain sweeps)."""
-    wrist_kp_scale: float = 1.0
-    wrist_kd_scale: float = 1.0
-    """Extra multipliers on joints 4-6 only (the DM4310 wrist), on top of the two above."""
-    clamp_to_mit: bool = True
-    """Clip the scaled gains to the motor's MIT-mode range (kp <= 500, kd <= 5): the motor cannot take more, and
-    the YAM's joints 1-3 already sit at kd = 5."""
-    torque_limit: bool = True
-    """Clip each joint's commanded torque at its motor's TORQUE_MAX (28 N m on joints 1-3, 10 N m on 4-6)."""
-    latency_seconds: Optional[float] = None
-    """None = ideal loop (kd applied as implicit joint damping). A number >= 0 switches to an explicit PD whose
-    torque reaches the joint that many seconds after the state it was computed from, as on the real CAN loop."""
+__all__ = ["ControlConfig", "DisturbanceConfig", "HandoverPhysics", "TrackingLog", "summarize"]
 
 
 @dataclass
@@ -106,8 +75,8 @@ def add_wrench_arrows(
 
 
 class WrenchNoise:
-    def __init__(self, config: DisturbanceConfig, physics_timestep_seconds: float) -> None:
-        self._random_generator = np.random.default_rng(config.seed)
+    def __init__(self, config: DisturbanceConfig, physics_timestep_seconds: float, station_index: int = 0) -> None:
+        self._random_generator = np.random.default_rng(config.seed + station_index)
         self._standard_deviations = np.array([config.force_std] * 3 + [config.torque_std] * 3)
         self._decay_per_step = float(np.exp(-physics_timestep_seconds / config.corr_time_seconds))
         self._noise_state = (
@@ -143,284 +112,214 @@ class TrackingLog:
     gains_clipped: Optional[List[str]] = None
 
 
+@dataclass
+class _ArmRun:
+    """One arm's progress through a run: its reference, its clock and what it has logged."""
+
+    controller: ArmController
+    reference: np.ndarray
+    reference_velocities: np.ndarray
+    reference_labels: List[str]
+    gate: Optional[Callable[[float], bool]]
+    contact_monitor: ContactMonitor
+    tracking_log: TrackingLog
+    noise: Optional[WrenchNoise]
+    start_tick: Optional[int] = None
+    timed_out: bool = False
+
+    def has_started(self) -> bool:
+        return self.start_tick is not None
+
+    def sample_index(self, tick: int) -> int:
+        assert self.start_tick is not None
+        return tick - self.start_tick
+
+    def is_running(self, tick: int) -> bool:
+        return self.has_started() and self.sample_index(tick) < len(self.reference) - 1
+
+    def is_settled(self, tick: int) -> bool:
+        return self.timed_out or (self.has_started() and not self.is_running(tick))
+
+
 class HandoverPhysics:
-    """Dynamic plant: scene + PD/gravity-comp torque control tracking a planned joint trajectory."""
+    """Dynamic plant: the scene with one or more arms, each tracking its own planned joint trajectory."""
 
     def __init__(
         self,
-        profile: ArmProfile,
+        stations: List[ArmStation],
         scene: SceneConfig,
-        pick_xyz: np.ndarray,
-        drop_xyz: np.ndarray,
         control: Optional[ControlConfig] = None,
         disturbance: Optional[DisturbanceConfig] = None,
     ) -> None:
-        self.profile = profile
+        self.stations = stations
         self.scene_config = scene
         self.control = control or ControlConfig()
         self.disturbance = disturbance or DisturbanceConfig()
-        self.model = build_scene(profile, scene, pick_xyz, drop_xyz)
+        self.model = build_scene(stations, scene)
         self.data = mujoco.MjData(self.model)
-        self.person_geoms = [
-            joint_index
-            for joint_index in range(self.model.ngeom)
-            if (self.model.geom(joint_index).name or "").startswith("person_")
-        ]
-        # Gravity-comp model = the robot without the gift, like the real controller's.
-        self._arm_model = mujoco.MjModel.from_xml_path(profile.xml_path)
-        self._arm_data = mujoco.MjData(self._arm_model)
-        self._uses_position_actuators = profile.control_mode is ControlMode.POSITION_ACTUATORS
-        self.gains_clipped: List[str] = []
-        self._torque_delay_queue: deque = deque()
+        self.controllers = [ArmController(self.model, station, self.control) for station in stations]
         self.wrench = np.zeros(6)
-        """The disturbance applied on the latest physics step (world frame), for drawing."""
-        self.wrench_origin = np.zeros(3)
-        self._peak_torque_utilisation = np.zeros(ARM_DOFS)
-        self._saturated_step_counts = np.zeros(ARM_DOFS)
-        if self._uses_position_actuators:
-            self._init_position_actuators()
-        else:
-            self._init_torque_pd()
-        model = self.model
-        self._fingers = [model.joint(joint_name) for joint_name in profile.finger_joint_names]
-        self._finger_open_ends, self._finger_closed_ends = [], []
-        for finger, is_open_at_upper_limit in zip(self._fingers, profile.finger_open_at_upper_limit, strict=True):
-            lower_limit, upper_limit = finger.range
-            self._finger_open_ends.append(float(upper_limit if is_open_at_upper_limit else lower_limit))
-            self._finger_closed_ends.append(float(lower_limit if is_open_at_upper_limit else upper_limit))
-        self._gift_qpos_address = model.joint("gift_free").qposadr[0]
-        self._site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, SITE)
-        self._arm_site_id = mujoco.mj_name2id(self._arm_model, mujoco.mjtObj.mjOBJ_SITE, SITE)
-        self._pick_xyz = np.asarray(pick_xyz, float)
+        """The disturbance applied on the latest physics step to the first arm (world frame), for drawing."""
+        self.plan_contact_monitors: List[ContactMonitor] = []
 
-    def _init_torque_pd(self) -> None:
-        profile, control_config, model = self.profile, self.control, self.model
-        wrist_kp_scales = np.array([1.0] * 3 + [control_config.wrist_kp_scale] * 3)
-        wrist_kd_scales = np.array([1.0] * 3 + [control_config.wrist_kd_scale] * 3)
-        scaled_kp = np.asarray(profile.kp, float) * control_config.kp_scale * wrist_kp_scales
-        scaled_kd = np.asarray(profile.kd, float) * control_config.kd_scale * wrist_kd_scales
-        if control_config.clamp_to_mit:
-            for joint_index in range(ARM_DOFS):
-                if scaled_kp[joint_index] > MIT_KP_MAX:
-                    self.gains_clipped.append(f"kp[{joint_index + 1}] {scaled_kp[joint_index]:.0f}->{MIT_KP_MAX:.0f}")
-                if scaled_kd[joint_index] > MIT_KD_MAX:
-                    self.gains_clipped.append(f"kd[{joint_index + 1}] {scaled_kd[joint_index]:.1f}->{MIT_KD_MAX:.1f}")
-            scaled_kp, scaled_kd = np.minimum(scaled_kp, MIT_KP_MAX), np.minimum(scaled_kd, MIT_KD_MAX)
-        self._kp, self._kd = scaled_kp, scaled_kd
-        self._joint_torque_limits = (
-            np.full(ARM_DOFS, np.inf)
-            if profile.torque_limits is None or not control_config.torque_limit
-            else np.asarray(profile.torque_limits, float)
-        )
-        self._uses_explicit_pd = control_config.latency_seconds is not None
-        self._coulomb = np.asarray(profile.coulomb_friction, float)
-        self._integral_limit = control_config.i_limit_fraction * self._coulomb
-        self._integral = np.zeros(ARM_DOFS)
-        self._gripper_kp = control_config.gripper_kp
-        # The PD damping term is applied as MuJoCo joint damping (integrated implicitly), not as an explicit
-        # torque: the wrist links are so light that an explicit kd = 1.5 at a 2 ms step is unstable. The motor's
-        # reflected rotor inertia (armature) is a modelling assumption, not a measured value.
-        model.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
-        model.dof_damping[:ARM_DOFS] = 0.0 if self._uses_explicit_pd else self._kd
-        model.dof_armature[:ARM_DOFS] = control_config.armature
-        if control_config.joint_friction:
-            model.dof_frictionloss[:ARM_DOFS] = self._coulomb
-        for joint_name in profile.finger_joint_names:
-            model.dof_damping[model.joint(joint_name).dofadr[0]] = control_config.gripper_kd
+    @property
+    def profile(self) -> ArmProfile:
+        return self.stations[0].profile
 
-    def _init_position_actuators(self) -> None:
-        """The model's own gains, gravity compensation, armature and friction stay as the file declares them."""
-        model, profile = self.model, self.profile
-        self._arm_actuator_ids = [model.actuator(name).id for name in profile.arm_actuator_names]
-        assert profile.gripper_actuator_name is not None
-        self._gripper_actuator_id = model.actuator(profile.gripper_actuator_name).id
-        self._joint_torque_limits = model.actuator_forcerange[self._arm_actuator_ids, 1].copy()
+    def _contact_monitor(self, station_index: int) -> ContactMonitor:
+        other_stations = [station for index, station in enumerate(self.stations) if index != station_index]
+        return ContactMonitor(self.model, self.stations[station_index], other_stations)
 
-    def _finger_target(self, finger_index: int, gripper_command: float) -> float:
-        closed_end = self._finger_closed_ends[finger_index]
-        open_end = self._finger_open_ends[finger_index]
-        return closed_end + float(np.clip(gripper_command, 0.0, 1.0)) * (open_end - closed_end)
-
-    def _gift_rest(self) -> np.ndarray:
+    def _gift_rest(self, station: ArmStation) -> np.ndarray:
         return np.array(
-            [self._pick_xyz[0], self._pick_xyz[1], self.scene_config.table_z + self.scene_config.gift_size[2] / 2]
+            [station.pick_xyz[0], station.pick_xyz[1], self.scene_config.table_z + self.scene_config.gift_size[2] / 2]
         )
 
-    def _set_state(
-        self, data: mujoco.MjData, arm_joint_positions: np.ndarray, gripper: float, gift_xyz: np.ndarray
-    ) -> None:
-        data.qpos[:ARM_DOFS] = arm_joint_positions
-        for finger_index, finger in enumerate(self._fingers):
-            data.qpos[finger.qposadr[0]] = self._finger_target(finger_index, gripper)
-        gift_address = self._gift_qpos_address
-        data.qpos[gift_address : gift_address + 3] = gift_xyz
-        data.qpos[gift_address + 3 : gift_address + 7] = [1, 0, 0, 0]
-
-    def reset(self, arm_joint_positions: np.ndarray, gripper: float) -> None:
+    def reset(self, first_samples: Sequence[np.ndarray]) -> None:
+        """Pose every arm at the first row (six joints, then the gripper command) of its trajectory."""
         mujoco.mj_resetData(self.model, self.data)
-        self._set_state(self.data, arm_joint_positions, gripper, self._gift_rest())
-        if not self._uses_position_actuators:
-            self._integral[:] = 0.0
+        for controller, first_sample in zip(self.controllers, first_samples, strict=True):
+            controller.set_state(
+                self.data, first_sample[:ARM_DOFS], first_sample[ARM_DOFS], self._gift_rest(controller.station)
+            )
+            controller.reset_integral()
         mujoco.mj_forward(self.model, self.data)
-
-    def _gravity(self) -> np.ndarray:
-        arm_data = self._arm_data
-        arm_data.qpos[: self._arm_model.nq] = self.data.qpos[: self._arm_model.nq]
-        arm_data.qvel[:] = 0.0
-        mujoco.mj_forward(self._arm_model, arm_data)
-        return arm_data.qfrc_bias[:ARM_DOFS].copy()
-
-    def _site_of(self, arm_joint_positions: np.ndarray) -> np.ndarray:
-        arm_data = self._arm_data
-        arm_data.qpos[:ARM_DOFS] = arm_joint_positions
-        mujoco.mj_kinematics(self._arm_model, arm_data)
-        return arm_data.site_xpos[self._arm_site_id].copy()
-
-    def _apply_control(
-        self,
-        desired_joint_positions: np.ndarray,
-        desired_joint_velocities: np.ndarray,
-        desired_gripper_command: float,
-        physics_timestep_seconds: float,
-    ) -> None:
-        if self._uses_position_actuators:
-            self._apply_position_actuators(desired_joint_positions, desired_gripper_command)
-            return
-        data, control_config = self.data, self.control
-        position_error = desired_joint_positions - data.qpos[:ARM_DOFS]
-        if self._uses_explicit_pd:
-            joint_torques = (
-                self._kp * position_error
-                + self._kd * (desired_joint_velocities - data.qvel[:ARM_DOFS])
-                + self._gravity()
-            )
-        else:
-            # kd (q_dot* - q_dot) = kd q_dot* - kd q_dot; the -kd q_dot half is the joint damping set in __init__.
-            joint_torques = self._kp * position_error + self._kd * desired_joint_velocities + self._gravity()
-        if control_config.friction_ff:
-            joint_velocities = data.qvel[:ARM_DOFS]
-            joint_torques = joint_torques + self._coulomb * np.where(
-                np.abs(joint_velocities) > 0.01, np.sign(joint_velocities), 0.0
-            )
-        if control_config.ki > 0.0:
-            next_integral = self._integral + control_config.ki * self._kp * position_error * physics_timestep_seconds
-            within_limit = np.abs(next_integral) <= self._integral_limit  # anti-windup: stop integrating once clamped
-            self._integral = np.where(within_limit, next_integral, self._integral)
-            joint_torques = joint_torques + self._integral
-        self._peak_torque_utilisation = np.maximum(
-            self._peak_torque_utilisation, np.abs(joint_torques) / self._joint_torque_limits
-        )
-        saturated = np.abs(joint_torques) > self._joint_torque_limits
-        self._saturated_step_counts += saturated
-        joint_torques = np.clip(joint_torques, -self._joint_torque_limits, self._joint_torque_limits)
-        if (
-            self._torque_delay_queue is not None and len(self._torque_delay_queue) > 0
-        ):  # latency: apply the torque computed n steps ago
-            self._torque_delay_queue.append(joint_torques)
-            joint_torques = self._torque_delay_queue.popleft()
-        data.qfrc_applied[:ARM_DOFS] = joint_torques
-        # Both fingers are driven identically; pushing only joint7 and letting joint8 follow through the soft
-        # equality constraint pinches the gift off-centre and tips it.
-        for finger_index, finger in enumerate(self._fingers):
-            data.qfrc_applied[finger.dofadr[0]] = self._gripper_kp * (
-                self._finger_target(finger_index, desired_gripper_command) - data.qpos[finger.qposadr[0]]
-            )
-
-    def _apply_position_actuators(self, desired_joint_positions: np.ndarray, desired_gripper_command: float) -> None:
-        """Command the model's position actuators. The second finger follows the first through the model's own
-        equality constraint, as it does on the real gripper."""
-        data = self.data
-        data.ctrl[self._arm_actuator_ids] = desired_joint_positions
-        data.ctrl[self._gripper_actuator_id] = self._finger_target(0, desired_gripper_command)
-        arm_actuator_forces = data.actuator_force[self._arm_actuator_ids]
-        self._peak_torque_utilisation = np.maximum(
-            self._peak_torque_utilisation, np.abs(arm_actuator_forces) / self._joint_torque_limits
-        )
-        self._saturated_step_counts += np.abs(arm_actuator_forces) >= self._joint_torque_limits
 
     def check_plan(
         self,
-        trajectory_joint_positions: np.ndarray,
-        labels: List[str],
+        trajectories: Sequence[np.ndarray],
+        labels: Sequence[Sequence[str]],
         timestep_seconds: float,
         check_config: CheckConfig,
     ) -> List[str]:
         """Pose the scene at every planned sample (no dynamics) and report any collision.
 
-        Covers self-collision, arm/table, arm/gift, and fingertips against the table and the (still resting) gift
-        up to the moment the jaws start to close. After that the gift is taken out: fingertip-on-gift contact is
-        the grasp itself, and the dynamic run judges it.
+        Covers self-collision, arm/table, arm/gift, arm/arm, and fingertips against the table and the (still resting)
+        gift up to the moment the jaws start to close. After that the gift is taken out: fingertip-on-gift contact is
+        the grasp itself, and the dynamic run judges it. All arms start together; a shorter trajectory holds its last
+        pose.
         """
         data = mujoco.MjData(self.model)
-        contact_monitor = ContactMonitor(self.model, self.profile)
-        gripper_closing_index = next(
-            (sample_index for sample_index, label in enumerate(labels) if label.endswith(":gripper")), len(labels)
-        )
-        away = np.array([0.0, 0.0, -5.0])
-        for sample_index, sample_row in enumerate(trajectory_joint_positions):
-            self._set_state(
-                data,
-                sample_row[:ARM_DOFS],
-                sample_row[ARM_DOFS],
-                self._gift_rest() if sample_index < gripper_closing_index else away,
-            )
+        monitors = [self._contact_monitor(index) for index in range(len(self.stations))]
+        gripper_closing_indices = [
+            next((index for index, label in enumerate(arm_labels) if label.endswith(":gripper")), len(arm_labels))
+            for arm_labels in labels
+        ]
+        sample_count = max(len(trajectory) for trajectory in trajectories)
+        for sample_index in range(sample_count):
+            for station_index, (controller, trajectory, closing_index) in enumerate(
+                zip(self.controllers, trajectories, gripper_closing_indices, strict=True)
+            ):
+                away = np.array([0.0, 0.0, -5.0 - station_index])  # each gift out of the way, and of the others
+                sample_row = trajectory[min(sample_index, len(trajectory) - 1)]
+                controller.set_state(
+                    data,
+                    sample_row[:ARM_DOFS],
+                    sample_row[ARM_DOFS],
+                    self._gift_rest(controller.station) if sample_index < closing_index else away,
+                )
             mujoco.mj_forward(self.model, data)
-            contact_monitor.scan(data, sample_index * timestep_seconds)
-        failures = contact_monitor.failures(check_config, tcp_check=True)
-        self.plan_contact_monitor = contact_monitor
+            for monitor in monitors:
+                monitor.scan(data, sample_index * timestep_seconds)
+        failures: List[str] = []
+        for station, monitor in zip(self.stations, monitors, strict=True):
+            tag = f"{station.label}: " if len(self.stations) > 1 else ""
+            failures += [tag + failure for failure in monitor.failures(check_config, tcp_check=True)]
+        self.plan_contact_monitors = monitors
         return failures
 
-    def set_person_visible(self, visible: bool) -> None:
-        """Show or hide the stand-in person (alpha 0 = absent). The camera sees only what is drawn."""
-        for geom_id in self.person_geoms:
-            self.model.geom_rgba[geom_id, 3] = 1.0 if visible else 0.0
+    def set_person_visible(self, visible: bool, station_index: Optional[int] = None) -> None:
+        """Show or hide the stand-in person of one arm, or of all (alpha 0 = absent). The camera sees only what is
+        drawn."""
+        stations = self.stations if station_index is None else [self.stations[station_index]]
+        for station in stations:
+            for geom_id in self.person_geom_ids(station):
+                self.model.geom_rgba[geom_id, 3] = 1.0 if visible else 0.0
 
-    def _hold_until(
+    def person_geom_ids(self, station: ArmStation) -> List[int]:
+        person_prefix = station.name("person_")
+        return [
+            geom_id
+            for geom_id in range(self.model.ngeom)
+            if (self.model.geom(geom_id).name or "").startswith(person_prefix)
+        ]
+
+    def _desired_command(self, arm_run: _ArmRun, tick: int, blend: float) -> Tuple[np.ndarray, np.ndarray, float]:
+        """Joint positions, joint velocities and gripper command the arm should track at this instant."""
+        reference, velocities = arm_run.reference, arm_run.reference_velocities
+        if not arm_run.has_started():
+            return reference[0, :ARM_DOFS], np.zeros(ARM_DOFS), float(reference[0, ARM_DOFS])
+        sample_index = arm_run.sample_index(tick)
+        if sample_index >= len(reference) - 1:
+            return reference[-1, :ARM_DOFS], np.zeros(ARM_DOFS), float(reference[-1, ARM_DOFS])
+        positions = (1 - blend) * reference[sample_index, :ARM_DOFS] + blend * reference[sample_index + 1, :ARM_DOFS]
+        joint_velocities = (1 - blend) * velocities[sample_index, :ARM_DOFS] + blend * velocities[
+            sample_index + 1, :ARM_DOFS
+        ]
+        gripper = (1 - blend) * reference[sample_index, ARM_DOFS] + blend * reference[sample_index + 1, ARM_DOFS]
+        return positions, joint_velocities, float(gripper)
+
+    def _has_disturbance(self) -> bool:
+        disturbance = self.disturbance
+        return bool(
+            disturbance.force_std > 0
+            or disturbance.torque_std > 0
+            or any(disturbance.force_bias)
+            or any(disturbance.torque_bias)
+        )
+
+    def _prepare_arm_runs(
         self,
-        gate: Callable[[float], bool],
-        initial_joint_positions: np.ndarray,
+        trajectories: Sequence[np.ndarray],
+        labels: Sequence[Sequence[str]],
+        gates: Sequence[Optional[Callable[[float], bool]]],
         timestep_seconds: float,
-        substeps: int,
+        settle_seconds: float,
+        tail_seconds: float,
         physics_timestep_seconds: float,
-        timeout_seconds: float,
-        viewer: Optional[object],
-        real_time: bool,
-        on_frame: Optional[Callable[[mujoco.MjModel, mujoco.MjData], None]],
-        frame_period_seconds: float,
-    ) -> None:
-        """Hold the look pose under the same controller until ``gate`` opens."""
-        import time
-
-        zeros = np.zeros(ARM_DOFS)
-        elapsed_seconds, next_frame, wall_start_time = 0.0, 0.0, time.monotonic()
-        while not gate(elapsed_seconds):
-            if elapsed_seconds >= timeout_seconds:
-                raise TimeoutError(f"no person seen in {timeout_seconds:.0f} s")
-            for _ in range(substeps):
-                self._apply_control(
-                    initial_joint_positions[:ARM_DOFS],
-                    zeros,
-                    initial_joint_positions[ARM_DOFS],
-                    physics_timestep_seconds,
+    ) -> List[_ArmRun]:
+        settle_sample_count, tail_sample_count = (
+            round(settle_seconds / timestep_seconds),
+            round(tail_seconds / timestep_seconds),
+        )
+        arm_runs = []
+        for station_index, controller in enumerate(self.controllers):
+            trajectory = trajectories[station_index]
+            reference = np.vstack(
+                [
+                    np.repeat(trajectory[:1], settle_sample_count, 0),
+                    trajectory,
+                    np.repeat(trajectory[-1:], tail_sample_count, 0),
+                ]
+            )
+            contact_monitor = self._contact_monitor(station_index)
+            controller.reset_load_statistics(physics_timestep_seconds)
+            arm_runs.append(
+                _ArmRun(
+                    controller=controller,
+                    reference=reference,
+                    reference_velocities=np.gradient(reference, timestep_seconds, axis=0),
+                    reference_labels=["settle"] * settle_sample_count
+                    + list(labels[station_index])
+                    + ["tail"] * tail_sample_count,
+                    gate=gates[station_index],
+                    contact_monitor=contact_monitor,
+                    tracking_log=TrackingLog(
+                        trajectory_start_index=settle_sample_count,
+                        trajectory_end_index=settle_sample_count + len(trajectory),
+                        contact_monitor=contact_monitor,
+                    ),
+                    noise=WrenchNoise(self.disturbance, physics_timestep_seconds, station_index)
+                    if self._has_disturbance()
+                    else None,
                 )
-                mujoco.mj_step(self.model, self.data)
-            elapsed_seconds += timestep_seconds
-            if on_frame is not None and elapsed_seconds >= next_frame:
-                on_frame(self.model, self.data)
-                next_frame += frame_period_seconds
-            if viewer is not None:
-                if not viewer.is_running():  # type: ignore[attr-defined]
-                    raise TimeoutError("viewer closed while waiting for a person")
-                viewer.sync()  # type: ignore[attr-defined]
-            if real_time:
-                delay = wall_start_time + elapsed_seconds - time.monotonic()
-                if delay > 0:
-                    time.sleep(delay)
+            )
+        return arm_runs
 
     def run(
         self,
-        trajectory_joint_positions: np.ndarray,
-        labels: List[str],
+        trajectories: Sequence[np.ndarray],
+        labels: Sequence[Sequence[str]],
         timestep_seconds: float,
         settle_seconds: float = 1.0,
         tail_seconds: float = 2.0,
@@ -428,104 +327,70 @@ class HandoverPhysics:
         real_time: bool = False,
         on_frame: Optional[Callable[[mujoco.MjModel, mujoco.MjData], None]] = None,
         frame_period_seconds: float = 1 / 30,
-        gate: Optional[Callable[[float], bool]] = None,
+        gates: Optional[Sequence[Optional[Callable[[float], bool]]]] = None,
         gate_timeout_seconds: float = 60.0,
-    ) -> TrackingLog:
-        """Track ``traj_q`` (T x 7: six joints then the 0..1 gripper command) sampled every ``dt`` seconds.
+    ) -> List[Optional[TrackingLog]]:
+        """Track one trajectory per arm (T x 7: six joints then the 0..1 gripper command, one sample every
+        ``timestep_seconds``). Returns one log per arm, or None for an arm that never started.
 
-        With a ``gate``, the arm first holds ``traj_q[0]`` (the look pose) and the trajectory starts only once
-        ``gate(t)`` returns True; ``t`` is the simulated waiting time. Raises ``TimeoutError`` after
-        ``gate_timeout_s`` of simulated time without the gate opening."""
+        Each arm may have a ``gate``: it holds its first pose (the look pose) and starts its trajectory only once
+        ``gate(t)`` returns True; ``t`` is the simulated time since the run began. An arm whose gate has not opened
+        after ``gate_timeout_seconds`` never starts. Raises ``TimeoutError`` if no arm started.
+        """
         import time
 
-        settle_sample_count, tail_sample_count = (
-            round(settle_seconds / timestep_seconds),
-            round(tail_seconds / timestep_seconds),
-        )
-        reference = np.vstack(
-            [
-                np.repeat(trajectory_joint_positions[:1], settle_sample_count, 0),
-                trajectory_joint_positions,
-                np.repeat(trajectory_joint_positions[-1:], tail_sample_count, 0),
-            ]
-        )
-        reference_labels = ["settle"] * settle_sample_count + list(labels) + ["tail"] * tail_sample_count
-        reference_velocities = np.gradient(reference, timestep_seconds, axis=0)
-        self.reset(reference[0, :ARM_DOFS], reference[0, ARM_DOFS])
+        gates = gates if gates is not None else [None] * len(self.controllers)
+        self.reset([trajectory[0] for trajectory in trajectories])
         substeps = max(round(timestep_seconds / self.model.opt.timestep), 1)
         physics_timestep_seconds = timestep_seconds / substeps
         self.model.opt.timestep = physics_timestep_seconds
-        contact_monitor = ContactMonitor(self.model, self.profile)
-        tracking_log = TrackingLog(
-            trajectory_start_index=settle_sample_count,
-            trajectory_end_index=settle_sample_count + len(trajectory_joint_positions),
-            contact_monitor=contact_monitor,
+        arm_runs = self._prepare_arm_runs(
+            trajectories, labels, gates, timestep_seconds, settle_seconds, tail_seconds, physics_timestep_seconds
         )
-        delay_step_count = round((self.control.latency_seconds or 0.0) / physics_timestep_seconds)
-        self._torque_delay_queue = deque([np.zeros(ARM_DOFS)] * delay_step_count)
-        self._peak_torque_utilisation = np.zeros(ARM_DOFS)
-        self._saturated_step_counts = np.zeros(ARM_DOFS)
-        has_disturbance = (
-            self.disturbance.force_std > 0
-            or self.disturbance.torque_std > 0
-            or any(self.disturbance.force_bias)
-            or any(self.disturbance.torque_bias)
-        )
-        noise = WrenchNoise(self.disturbance, physics_timestep_seconds) if has_disturbance else None
-        body = self.model.body(self.disturbance.body or self.profile.mount_body_name).id
-        wrench_square_sum, step_count = np.zeros(6), 0
-        if gate is not None:
-            self._hold_until(
-                gate,
-                reference[0],
-                timestep_seconds,
-                substeps,
-                physics_timestep_seconds,
-                gate_timeout_seconds,
-                viewer,
-                real_time,
-                on_frame,
-                frame_period_seconds,
-            )
-        next_frame = 0.0
-        wall_start_time = time.monotonic()
-        for sample_index in range(len(reference) - 1):
+        wrench_square_sums = [np.zeros(6) for _ in arm_runs]
+        step_counts = [0] * len(arm_runs)
+        tick, elapsed_seconds, next_frame, wall_start_time = 0, 0.0, 0.0, time.monotonic()
+        while True:
+            for arm_run in arm_runs:
+                if arm_run.has_started() or arm_run.timed_out:
+                    continue
+                if arm_run.gate is None or arm_run.gate(elapsed_seconds):
+                    arm_run.start_tick = tick
+                elif elapsed_seconds >= gate_timeout_seconds:
+                    arm_run.timed_out = True
+            if all(arm_run.is_settled(tick) for arm_run in arm_runs):
+                break
             for substep_index in range(substeps):
                 blend = substep_index / substeps
-                desired_joint_positions = (1 - blend) * reference[sample_index, :ARM_DOFS] + blend * reference[
-                    sample_index + 1, :ARM_DOFS
-                ]
-                desired_joint_velocities = (1 - blend) * reference_velocities[
-                    sample_index, :ARM_DOFS
-                ] + blend * reference_velocities[sample_index + 1, :ARM_DOFS]
-                desired_gripper_command = (1 - blend) * reference[sample_index, ARM_DOFS] + blend * reference[
-                    sample_index + 1, ARM_DOFS
-                ]
-                self._apply_control(
-                    desired_joint_positions,
-                    desired_joint_velocities,
-                    desired_gripper_command,
-                    physics_timestep_seconds,
-                )
-                if noise is not None:
-                    wrench = noise.step()
-                    self.wrench = wrench.copy()
-                    self.data.xfrc_applied[body, :6] = wrench
-                    wrench_square_sum += wrench * wrench
-                step_count += 1
+                for station_index, arm_run in enumerate(arm_runs):
+                    desired_positions, desired_velocities, desired_gripper = self._desired_command(
+                        arm_run, tick, blend
+                    )
+                    arm_run.controller.apply_control(
+                        self.data, desired_positions, desired_velocities, desired_gripper, physics_timestep_seconds
+                    )
+                    if not arm_run.is_running(tick):
+                        continue
+                    step_counts[station_index] += 1
+                    if arm_run.noise is not None:
+                        wrench = arm_run.noise.step()
+                        if station_index == 0:
+                            self.wrench = wrench.copy()
+                        self.data.xfrc_applied[self._disturbance_body_id(arm_run.controller), :6] = wrench
+                        wrench_square_sums[station_index] += wrench * wrench
                 mujoco.mj_step(self.model, self.data)
-                contact_monitor.scan(
-                    self.data, sample_index * timestep_seconds + (substep_index + 1) * physics_timestep_seconds
-                )  # every step: a brief hit must not slip between ticks
-            elapsed_seconds = (sample_index + 1) * timestep_seconds
-            reference_row = reference[sample_index + 1]
-            tracking_log.time_seconds.append(elapsed_seconds)
-            tracking_log.desired_joint_positions.append(reference_row[:ARM_DOFS].copy())
-            tracking_log.actual_joint_positions.append(self.data.qpos[:ARM_DOFS].copy())
-            tracking_log.desired_site_positions.append(self._site_of(reference_row[:ARM_DOFS]))
-            tracking_log.actual_site_positions.append(self.data.site_xpos[self._site_id].copy())
-            tracking_log.gift.append(self.data.qpos[self._gift_qpos_address : self._gift_qpos_address + 3].copy())
-            tracking_log.label.append(reference_labels[sample_index + 1])
+                for arm_run in arm_runs:
+                    if arm_run.is_running(tick):
+                        arm_run.contact_monitor.scan(
+                            self.data,
+                            arm_run.sample_index(tick) * timestep_seconds
+                            + (substep_index + 1) * physics_timestep_seconds,
+                        )  # every step: a brief hit must not slip between ticks
+            elapsed_seconds += timestep_seconds
+            for arm_run in arm_runs:
+                if arm_run.is_running(tick):
+                    self._log_sample(arm_run, arm_run.sample_index(tick) + 1, timestep_seconds)
+            tick += 1
             if on_frame is not None and elapsed_seconds >= next_frame:
                 on_frame(self.model, self.data)
                 next_frame += frame_period_seconds
@@ -534,17 +399,48 @@ class HandoverPhysics:
                     break
                 with viewer.lock():  # type: ignore[attr-defined]
                     viewer.user_scn.ngeom = 0  # type: ignore[attr-defined]
-                    add_wrench_arrows(viewer.user_scn, self.data.xipos[body], self.wrench)  # type: ignore[attr-defined]
+                    add_wrench_arrows(
+                        viewer.user_scn,  # type: ignore[attr-defined]
+                        self.data.xipos[self._disturbance_body_id(self.controllers[0])],
+                        self.wrench,
+                    )
                 viewer.sync()  # type: ignore[attr-defined]
             if real_time:
                 delay = wall_start_time + elapsed_seconds - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
+        if not any(arm_run.has_started() for arm_run in arm_runs):
+            raise TimeoutError(f"no person seen in {gate_timeout_seconds:.0f} s")
         self.data.xfrc_applied[:] = 0.0
+        return [
+            self._finish_log(arm_run, wrench_square_sums[station_index], step_counts[station_index])
+            for station_index, arm_run in enumerate(arm_runs)
+        ]
+
+    def _disturbance_body_id(self, controller: ArmController) -> int:
+        if self.disturbance.body is None:
+            return controller.mount_body_id
+        return int(self.model.body(controller.station.name(self.disturbance.body)).id)
+
+    def _log_sample(self, arm_run: _ArmRun, row_index: int, timestep_seconds: float) -> None:
+        controller, tracking_log = arm_run.controller, arm_run.tracking_log
+        reference_row = arm_run.reference[row_index]
+        tracking_log.time_seconds.append(row_index * timestep_seconds)
+        tracking_log.desired_joint_positions.append(reference_row[:ARM_DOFS].copy())
+        tracking_log.actual_joint_positions.append(self.data.qpos[controller.arm_joint_addresses].copy())
+        tracking_log.desired_site_positions.append(controller.site_position(reference_row[:ARM_DOFS]))
+        tracking_log.actual_site_positions.append(self.data.site_xpos[controller.site_id].copy())
+        tracking_log.gift.append(controller.gift_position(self.data))
+        tracking_log.label.append(arm_run.reference_labels[row_index])
+
+    def _finish_log(self, arm_run: _ArmRun, wrench_square_sum: np.ndarray, step_count: int) -> Optional[TrackingLog]:
+        if not arm_run.has_started():
+            return None
+        controller, tracking_log = arm_run.controller, arm_run.tracking_log
         tracking_log.wrench_rms = np.sqrt(wrench_square_sum / max(step_count, 1))
-        tracking_log.peak_torque_utilisation = self._peak_torque_utilisation.copy()
-        tracking_log.torque_saturation_fraction = self._saturated_step_counts / max(step_count, 1)
-        tracking_log.gains_clipped = list(self.gains_clipped)
+        tracking_log.peak_torque_utilisation = controller.peak_torque_utilisation.copy()
+        tracking_log.torque_saturation_fraction = controller.saturated_step_counts / max(step_count, 1)
+        tracking_log.gains_clipped = list(controller.gains_clipped)
         return tracking_log
 
 

@@ -1,13 +1,13 @@
 """Contact classification: what touched what, how deep, and whether the run must fail."""
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 import mujoco
 import numpy as np
 
-from core.arm_profile import ArmProfile
 from core.constants import SITE, TCP_SITE
+from core.station import ArmStation
 
 
 @dataclass
@@ -21,7 +21,7 @@ class CheckConfig:
     """Minimum distance from the TCP (flange frame) to the gift box, metres."""
 
 
-ROLE_OTHER, ROLE_ARM, ROLE_FINGER, ROLE_TABLE, ROLE_GIFT = range(5)
+ROLE_OTHER, ROLE_ARM, ROLE_FINGER, ROLE_TABLE, ROLE_GIFT, ROLE_OTHER_STATION = range(6)
 
 
 @dataclass
@@ -35,12 +35,21 @@ class ContactStat:
 class ContactMonitor:
     """Classifies every contact in a step and keeps the worst of each kind, plus the TCP-to-gift distance."""
 
-    KINDS = ("self", "arm_table", "arm_gift", "finger_table", "finger_gift")
-
-    def __init__(self, model: mujoco.MjModel, profile: ArmProfile) -> None:
+    def __init__(self, model: mujoco.MjModel, station: ArmStation, other_stations: Sequence[ArmStation] = ()) -> None:
+        """Watches one arm and its gift. Every body of ``other_stations`` (arms and gifts) counts as the other
+        station's: touching it is an ``inter_arm`` hit."""
         self.model = model
-        arm_body_ids = {model.body(body_name).id for body_name in profile.arm_body_names}
-        finger_body_ids = {model.body(body_name).id for body_name in profile.finger_body_names}
+        profile = station.profile
+        arm_body_ids = {model.body(station.name(body_name)).id for body_name in profile.arm_body_names}
+        finger_body_ids = {model.body(station.name(body_name)).id for body_name in profile.finger_body_names}
+        other_station_body_ids = {
+            model.body(other.name(body_name)).id
+            for other in other_stations
+            for body_name in (*other.profile.arm_body_names, "gift")
+        }
+        self.kinds = ("self", "arm_table", "arm_gift", "finger_table", "finger_gift")
+        if other_stations:
+            self.kinds += ("inter_arm",)
         self.role = np.full(model.ngeom, ROLE_OTHER, dtype=int)
         for geom_id in range(model.ngeom):
             body_id, name = model.geom_bodyid[geom_id], model.geom(geom_id).name
@@ -48,9 +57,11 @@ class ContactMonitor:
                 self.role[geom_id] = ROLE_FINGER
             elif body_id in arm_body_ids:
                 self.role[geom_id] = ROLE_ARM
+            elif body_id in other_station_body_ids:
+                self.role[geom_id] = ROLE_OTHER_STATION
             elif name == "floor" or name.startswith("table"):
                 self.role[geom_id] = ROLE_TABLE
-            elif name == "gift_geom":
+            elif name == station.name("gift_geom"):
                 self.role[geom_id] = ROLE_GIFT
         self._kind = {
             (ROLE_ARM, ROLE_ARM): "self",
@@ -59,12 +70,15 @@ class ContactMonitor:
             (ROLE_ARM, ROLE_GIFT): "arm_gift",
             (ROLE_FINGER, ROLE_TABLE): "finger_table",
             (ROLE_FINGER, ROLE_GIFT): "finger_gift",
+            (ROLE_ARM, ROLE_OTHER_STATION): "inter_arm",
+            (ROLE_FINGER, ROLE_OTHER_STATION): "inter_arm",
+            (ROLE_GIFT, ROLE_OTHER_STATION): "inter_arm",
         }  # finger/finger (the two pads meeting when closed on nothing) and gift/table are not hits
-        self.stats = {kind_name: ContactStat() for kind_name in self.KINDS}
-        self.tcp_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, TCP_SITE)
-        self.grasp_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, SITE)
-        self.gift_body = model.body("gift").id
-        self.gift_half = np.asarray(model.geom("gift_geom").size, float)
+        self.stats = {kind_name: ContactStat() for kind_name in self.kinds}
+        self.tcp_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, station.name(TCP_SITE))
+        self.grasp_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, station.name(SITE))
+        self.gift_body = model.body(station.name("gift")).id
+        self.gift_half = np.asarray(model.geom(station.name("gift_geom")).size, float)
         self.tcp_min = np.inf
         self.grasp_min = np.inf
 
@@ -93,7 +107,7 @@ class ContactMonitor:
 
     def failures(self, check_config: CheckConfig, tcp_check: bool = True) -> List[str]:
         failure_messages = []
-        for kind in self.KINDS:
+        for kind in self.kinds:
             contact_stat = self.stats[kind]
             tolerance = (
                 check_config.penetration_tolerance if kind.startswith("finger") else check_config.touch_tolerance

@@ -61,14 +61,16 @@ class SimPersonOracle:
     rule as the hardware ``CameraPersonTrigger``.
     """
 
-    def __init__(self, camera: SimCamera, min_box_height_fraction: float = 0.35) -> None:
+    def __init__(
+        self, camera: SimCamera, min_box_height_fraction: float = 0.35, person_geom_prefix: str = "person_"
+    ) -> None:
         self._cam = camera
         self._min_box_height_fraction = min_box_height_fraction
         model = camera._sim.model  # type: ignore[attr-defined]
         self._person = [
             geom_index
             for geom_index in range(model.ngeom)
-            if (model.geom(geom_index).name or "").startswith("person_")
+            if (model.geom(geom_index).name or "").startswith(person_geom_prefix)
         ]
         self._model = model
 
@@ -96,8 +98,9 @@ class SimWaitForPerson:
         arrives_seconds: float,
         detect_hz: float = 5.0,
         confirm_count: int = 3,
+        station_index: int = 0,
     ) -> None:
-        self._sim, self._oracle = sim, oracle
+        self._sim, self._oracle, self._station_index = sim, oracle, station_index
         self._arrival_seconds, self._detection_period_seconds, self._confirm_count = (
             arrives_seconds,
             1.0 / detect_hz,
@@ -108,7 +111,7 @@ class SimWaitForPerson:
         self.detected_at: Optional[float] = None
 
     def __call__(self, elapsed_seconds: float) -> bool:
-        self._sim.set_person_visible(0.0 <= self._arrival_seconds <= elapsed_seconds)
+        self._sim.set_person_visible(0.0 <= self._arrival_seconds <= elapsed_seconds, self._station_index)
         if elapsed_seconds >= self._next_detection_seconds:
             self._next_detection_seconds = elapsed_seconds + self._detection_period_seconds
             self.box = self._oracle.detect()

@@ -37,6 +37,9 @@ class ArmProfile:
     finger_joint_names: Tuple[str, str]
     finger_open_at_upper_limit: Tuple[bool, bool]
     """For each finger, whether the open jaw is at the upper end of its joint range."""
+    mirror_joint_signs: np.ndarray
+    """Signs that turn a joint trajectory into its reflection about the arm's x-z plane (y -> -y): the joints whose
+    axes lie in that plane reverse, the others keep their sign. Measured against the model's forward kinematics."""
     needs_finger_pads: bool
     """True when the fingertip meshes are hollow wedges that grip a box badly; the scene then adds flat pads."""
     park_seed: np.ndarray
@@ -68,6 +71,7 @@ def yam_profile(gripper: GripperType) -> ArmProfile:
         finger_body_names=("tip_left", "tip_right"),
         finger_joint_names=("joint7", "joint8"),
         finger_open_at_upper_limit=(True, True),
+        mirror_joint_signs=np.array([-1.0, 1.0, 1.0, 1.0, -1.0, -1.0]),
         needs_finger_pads=True,
         park_seed=np.array([0.0, 0.2, 0.3, 0.1, 0.0, 0.0]),
         top_down_seed_tail=np.array([1.2, 1.0, -1.5, 0.0, 0.0]),
@@ -92,6 +96,7 @@ def piper_profile() -> ArmProfile:
         finger_body_names=("link7", "link8"),
         finger_joint_names=("joint7", "joint8"),
         finger_open_at_upper_limit=(True, False),
+        mirror_joint_signs=np.array([-1.0, 1.0, 1.0, -1.0, 1.0, 1.0]),
         needs_finger_pads=False,
         park_seed=np.array([0.0, 1.1, -0.15, 0.0, -1.0, 0.0]),
         top_down_seed_tail=np.array([1.5, -1.2, 0.0, 0.0, 0.0]),

@@ -1,7 +1,7 @@
 """Recording a physics run: an overview video and labelled wrist-camera snapshots."""
 
 import os
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Sequence, Tuple
 
 import cv2
 import imageio.v2 as imageio
@@ -28,9 +28,11 @@ def draw_outlined_text(
     cv2.putText(image, text, origin, cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1, cv2.LINE_AA)
 
 
-def point_overview_camera(camera: object) -> None:
-    camera.lookat[:] = OVERVIEW_LOOKAT  # type: ignore[attr-defined]
-    camera.distance = OVERVIEW_DISTANCE  # type: ignore[attr-defined]
+def point_overview_camera(
+    camera: object, lookat: Sequence[float] = OVERVIEW_LOOKAT, distance: float = OVERVIEW_DISTANCE
+) -> None:
+    camera.lookat[:] = lookat  # type: ignore[attr-defined]
+    camera.distance = distance  # type: ignore[attr-defined]
     camera.azimuth = OVERVIEW_AZIMUTH_DEGREES  # type: ignore[attr-defined]
     camera.elevation = OVERVIEW_ELEVATION_DEGREES  # type: ignore[attr-defined]
 
@@ -43,15 +45,17 @@ class VideoRecorder:
         simulation: HandoverPhysics,
         disturbance_body_name: str,
         shows_wrench: bool,
-        wrist_inset: Optional[Callable[[], np.ndarray]] = None,
+        wrist_insets: Sequence[Callable[[], np.ndarray]] = (),
+        overview_lookat: Sequence[float] = OVERVIEW_LOOKAT,
+        overview_distance: float = OVERVIEW_DISTANCE,
     ) -> None:
         self._simulation = simulation
         self._renderer = mujoco.Renderer(simulation.model, 480, 854)
         self._camera = mujoco.MjvCamera()
-        point_overview_camera(self._camera)
+        point_overview_camera(self._camera, overview_lookat, overview_distance)
         self._disturbance_body_id = simulation.model.body(disturbance_body_name).id
         self._shows_wrench = shows_wrench
-        self._wrist_inset = wrist_inset
+        self._wrist_insets = wrist_insets
         self.frames: List[np.ndarray] = []
 
     def on_frame(self, model: mujoco.MjModel, data: mujoco.MjData) -> None:
@@ -59,11 +63,13 @@ class VideoRecorder:
         if self._shows_wrench:
             add_wrench_arrows(self._renderer.scene, data.xipos[self._disturbance_body_id], self._simulation.wrench)
         image = self._renderer.render().copy()
-        if self._wrist_inset is not None:
-            inset = self._wrist_inset()
+        left = INSET_MARGIN
+        for wrist_inset in self._wrist_insets:
+            inset = wrist_inset()
             inset_height, inset_width = inset.shape[:2]
             bottom = image.shape[0] - INSET_MARGIN
-            image[bottom - inset_height : bottom, INSET_MARGIN : INSET_MARGIN + inset_width] = inset
+            image[bottom - inset_height : bottom, left : left + inset_width] = inset
+            left += inset_width + INSET_MARGIN
         if self._shows_wrench:
             self._draw_wrench_readout(image)
         self.frames.append(image)

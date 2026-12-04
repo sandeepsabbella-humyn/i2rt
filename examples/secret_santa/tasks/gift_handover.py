@@ -29,6 +29,7 @@ from core.planning import IKPlanner, PlannedTrajectory, PlannerConfig, Waypoint
 from core.recording import SnapshotRecorder, VideoRecorder, point_overview_camera
 from core.report import print_physics_report
 from core.scene import SceneConfig
+from core.station import ArmStation
 from perception.gopro import GoProStream
 from perception.person_trigger import CameraPersonTrigger, EnterTrigger
 from perception.sim_camera import SimCamera, SimPersonOracle, SimWaitForPerson, WristInset
@@ -278,22 +279,25 @@ class Args:
     """External wrench on the gripper (--disturbance.force-std N, --disturbance.torque-std N m, per axis); off by default."""
 
 
+def piper_task_config() -> TaskConfig:
+    """Task geometry sized to the Piper's shorter reach."""
+    return TaskConfig(
+        pick_radius=0.25,
+        drop_xyz=(0.32, 0.0, 0.06),
+        approach_height=0.06,
+        transit_height=0.10,
+        park_radius=0.30,
+        park_z=0.25,
+        observe_height=0.12,
+    )
+
+
 @dataclass
 class PiperArgs(Args):
     """The same handover on the AgileX Piper: a shorter-reach arm with its own gripper (``--gripper`` is ignored)."""
 
     arm_type: Literal["yam", "piper"] = "piper"
-    task: TaskConfig = field(
-        default_factory=lambda: TaskConfig(
-            pick_radius=0.25,
-            drop_xyz=(0.32, 0.0, 0.06),
-            approach_height=0.06,
-            transit_height=0.10,
-            park_radius=0.30,
-            park_z=0.25,
-            observe_height=0.12,
-        )
-    )
+    task: TaskConfig = field(default_factory=piper_task_config)
 
 
 def _report(trajectory: PlannedTrajectory, planner: IKPlanner) -> None:
@@ -317,14 +321,8 @@ def make_sim(args: Args, planner: IKPlanner) -> HandoverPhysics:
     scene_config = SceneConfig(
         table_z=task_config.table_z, gift_size=task_config.gift_size, gift_mass=task_config.gift_mass
     )
-    return HandoverPhysics(
-        planner.profile,
-        scene_config,
-        pick_xyz(task_config),
-        np.array(task_config.drop_xyz),
-        control=args.control,
-        disturbance=args.disturbance,
-    )
+    station = ArmStation(planner.profile, pick_xyz(task_config), np.array(task_config.drop_xyz))
+    return HandoverPhysics([station], scene_config, control=args.control, disturbance=args.disturbance)
 
 
 def _plan_label_at(
@@ -374,9 +372,9 @@ def run_physics(
         disturbance = args.disturbance
         video_recorder = VideoRecorder(
             simulation,
-            disturbance.body,
+            disturbance.body or simulation.profile.mount_body_name,
             shows_wrench=disturbance.force_std > 0 or disturbance.torque_std > 0,
-            wrist_inset=wrist_inset,
+            wrist_insets=[wrist_inset] if wrist_inset is not None else [],
         )
         frame_callbacks.append(video_recorder.on_frame)
     if args.snaps:
@@ -395,15 +393,15 @@ def run_physics(
         viewer = mujoco.viewer.launch_passive(simulation.model, simulation.data)
         point_overview_camera(viewer.cam)
     try:
-        tracking_log = simulation.run(
-            trajectory.joint_positions,
-            trajectory.labels,
+        [tracking_log] = simulation.run(
+            [trajectory.joint_positions],
+            [trajectory.labels],
             trajectory.timestep_seconds,
             settle_seconds=SETTLE_SECONDS,
             viewer=viewer,
             real_time=args.viewer,
             on_frame=_compose_frame_callbacks(frame_callbacks),
-            gate=person_gate,
+            gates=[person_gate],
             gate_timeout_seconds=args.wait_timeout_seconds,
         )
     except TimeoutError as timeout:
@@ -593,9 +591,9 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
 
     simulation = make_sim(args, planner)
     failures = simulation.check_plan(
-        trajectory.joint_positions, trajectory.labels, trajectory.timestep_seconds, args.checks
+        [trajectory.joint_positions], [trajectory.labels], trajectory.timestep_seconds, args.checks
     )
-    _print_plan_check(simulation.plan_contact_monitor)
+    _print_plan_check(simulation.plan_contact_monitors[0])
     if failures:
         for failure in failures:
             print("  PLAN REJECTED:", failure)

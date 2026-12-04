@@ -53,7 +53,7 @@ def test_trajectory_matches_the_pinned_plan(planned_case: PlannedCase) -> None:
 def test_plan_has_no_collisions(planned_case: PlannedCase) -> None:
     trajectory = planned_case.trajectory
     failures = make_sim(planned_case.args, planned_case.planner).check_plan(
-        trajectory.joint_positions, trajectory.labels, trajectory.timestep_seconds, planned_case.args.checks
+        [trajectory.joint_positions], [trajectory.labels], trajectory.timestep_seconds, planned_case.args.checks
     )
     assert failures == []
 
