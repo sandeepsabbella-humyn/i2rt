@@ -22,6 +22,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import mujoco
 import numpy as np
 
+from core.arm_profile import ArmProfile, ControlMode
 from core.constants import ARM_DOFS, MIT_KD_MAX, MIT_KP_MAX, SITE
 from core.contact_checks import CheckConfig, ContactMonitor
 from core.scene import SceneConfig, build_scene
@@ -73,7 +74,8 @@ class DisturbanceConfig:
     """Correlation time of the noise. Each axis is an Ornstein-Uhlenbeck (low-passed Gaussian) process, so the
     spectrum is band-limited like a real bump or cable drag; white noise at 500 Hz is not a physical wrench."""
     seed: int = 0
-    body: str = "gripper"
+    body: Optional[str] = None
+    """Body the wrench acts on; None means the arm's gripper mount body."""
     force_bias: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     """Constant force added to the random one, N (a dragging cable, a mis-modelled payload)."""
     torque_bias: Tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -144,25 +146,20 @@ class TrackingLog:
 class HandoverPhysics:
     """Dynamic plant: scene + PD/gravity-comp torque control tracking a planned joint trajectory."""
 
-    ARM_BODIES = ["base", "link1", "link2", "link3", "link4", "link5", "gripper", "tip_left", "tip_right"]
-
     def __init__(
         self,
-        xml_path: str,
+        profile: ArmProfile,
         scene: SceneConfig,
         pick_xyz: np.ndarray,
         drop_xyz: np.ndarray,
-        kp: np.ndarray,
-        kd: np.ndarray,
-        coulomb_friction: np.ndarray,
         control: Optional[ControlConfig] = None,
-        torque_limits: Optional[np.ndarray] = None,
         disturbance: Optional[DisturbanceConfig] = None,
     ) -> None:
+        self.profile = profile
         self.scene_config = scene
         self.control = control or ControlConfig()
         self.disturbance = disturbance or DisturbanceConfig()
-        self.model = build_scene(xml_path, scene, pick_xyz, drop_xyz)
+        self.model = build_scene(profile, scene, pick_xyz, drop_xyz)
         self.data = mujoco.MjData(self.model)
         self.person_geoms = [
             joint_index
@@ -170,16 +167,39 @@ class HandoverPhysics:
             if (self.model.geom(joint_index).name or "").startswith("person_")
         ]
         # Gravity-comp model = the robot without the gift, like the real controller's.
-        self._arm_model = mujoco.MjModel.from_xml_path(xml_path)
+        self._arm_model = mujoco.MjModel.from_xml_path(profile.xml_path)
         self._arm_data = mujoco.MjData(self._arm_model)
-        wrist = (
-            np.array([1.0] * 3 + [self.control.wrist_kp_scale] * 3),
-            np.array([1.0] * 3 + [self.control.wrist_kd_scale] * 3),
-        )
-        scaled_kp = np.asarray(kp, float) * self.control.kp_scale * wrist[0]
-        scaled_kd = np.asarray(kd, float) * self.control.kd_scale * wrist[1]
+        self._uses_position_actuators = profile.control_mode is ControlMode.POSITION_ACTUATORS
         self.gains_clipped: List[str] = []
-        if self.control.clamp_to_mit:
+        self._torque_delay_queue: deque = deque()
+        self.wrench = np.zeros(6)
+        """The disturbance applied on the latest physics step (world frame), for drawing."""
+        self.wrench_origin = np.zeros(3)
+        self._peak_torque_utilisation = np.zeros(ARM_DOFS)
+        self._saturated_step_counts = np.zeros(ARM_DOFS)
+        if self._uses_position_actuators:
+            self._init_position_actuators()
+        else:
+            self._init_torque_pd()
+        model = self.model
+        self._fingers = [model.joint(joint_name) for joint_name in profile.finger_joint_names]
+        self._finger_open_ends, self._finger_closed_ends = [], []
+        for finger, is_open_at_upper_limit in zip(self._fingers, profile.finger_open_at_upper_limit, strict=True):
+            lower_limit, upper_limit = finger.range
+            self._finger_open_ends.append(float(upper_limit if is_open_at_upper_limit else lower_limit))
+            self._finger_closed_ends.append(float(lower_limit if is_open_at_upper_limit else upper_limit))
+        self._gift_qpos_address = model.joint("gift_free").qposadr[0]
+        self._site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, SITE)
+        self._arm_site_id = mujoco.mj_name2id(self._arm_model, mujoco.mjtObj.mjOBJ_SITE, SITE)
+        self._pick_xyz = np.asarray(pick_xyz, float)
+
+    def _init_torque_pd(self) -> None:
+        profile, control_config, model = self.profile, self.control, self.model
+        wrist_kp_scales = np.array([1.0] * 3 + [control_config.wrist_kp_scale] * 3)
+        wrist_kd_scales = np.array([1.0] * 3 + [control_config.wrist_kd_scale] * 3)
+        scaled_kp = np.asarray(profile.kp, float) * control_config.kp_scale * wrist_kp_scales
+        scaled_kd = np.asarray(profile.kd, float) * control_config.kd_scale * wrist_kd_scales
+        if control_config.clamp_to_mit:
             for joint_index in range(ARM_DOFS):
                 if scaled_kp[joint_index] > MIT_KP_MAX:
                     self.gains_clipped.append(f"kp[{joint_index + 1}] {scaled_kp[joint_index]:.0f}->{MIT_KP_MAX:.0f}")
@@ -189,39 +209,37 @@ class HandoverPhysics:
         self._kp, self._kd = scaled_kp, scaled_kd
         self._joint_torque_limits = (
             np.full(ARM_DOFS, np.inf)
-            if torque_limits is None or not self.control.torque_limit
-            else np.asarray(torque_limits, float)
+            if profile.torque_limits is None or not control_config.torque_limit
+            else np.asarray(profile.torque_limits, float)
         )
-        self._uses_explicit_pd = self.control.latency_seconds is not None
-        self._torque_delay_queue: deque = deque()
-        self.wrench = np.zeros(6)
-        """The disturbance applied on the latest physics step (world frame), for drawing."""
-        self.wrench_origin = np.zeros(3)
-        self._coulomb = np.asarray(coulomb_friction, float)
-        self._integral_limit = self.control.i_limit_fraction * self._coulomb
+        self._uses_explicit_pd = control_config.latency_seconds is not None
+        self._coulomb = np.asarray(profile.coulomb_friction, float)
+        self._integral_limit = control_config.i_limit_fraction * self._coulomb
         self._integral = np.zeros(ARM_DOFS)
-        self._gripper_kp = self.control.gripper_kp
-        model = self.model
+        self._gripper_kp = control_config.gripper_kp
         # The PD damping term is applied as MuJoCo joint damping (integrated implicitly), not as an explicit
         # torque: the wrist links are so light that an explicit kd = 1.5 at a 2 ms step is unstable. The motor's
         # reflected rotor inertia (armature) is a modelling assumption, not a measured value.
         model.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
         model.dof_damping[:ARM_DOFS] = 0.0 if self._uses_explicit_pd else self._kd
-        model.dof_armature[:ARM_DOFS] = self.control.armature
-        if self.control.joint_friction:
+        model.dof_armature[:ARM_DOFS] = control_config.armature
+        if control_config.joint_friction:
             model.dof_frictionloss[:ARM_DOFS] = self._coulomb
-        for name in ("joint7", "joint8"):
-            model.dof_damping[model.joint(name).dofadr[0]] = self.control.gripper_kd
-        self._fingers = [model.joint("joint7"), model.joint("joint8")]
-        self._finger_range = self._fingers[0].range.copy()
-        self._gift_qpos_address = model.joint("gift_free").qposadr[0]
-        self._site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, SITE)
-        self._arm_site_id = mujoco.mj_name2id(self._arm_model, mujoco.mjtObj.mjOBJ_SITE, SITE)
-        self._pick_xyz = np.asarray(pick_xyz, float)
+        for joint_name in profile.finger_joint_names:
+            model.dof_damping[model.joint(joint_name).dofadr[0]] = control_config.gripper_kd
 
-    def _finger_target(self, gripper_command: float) -> float:
-        finger_range_min, finger_range_max = self._finger_range
-        return float(finger_range_min + np.clip(gripper_command, 0.0, 1.0) * (finger_range_max - finger_range_min))
+    def _init_position_actuators(self) -> None:
+        """The model's own gains, gravity compensation, armature and friction stay as the file declares them."""
+        model, profile = self.model, self.profile
+        self._arm_actuator_ids = [model.actuator(name).id for name in profile.arm_actuator_names]
+        assert profile.gripper_actuator_name is not None
+        self._gripper_actuator_id = model.actuator(profile.gripper_actuator_name).id
+        self._joint_torque_limits = model.actuator_forcerange[self._arm_actuator_ids, 1].copy()
+
+    def _finger_target(self, finger_index: int, gripper_command: float) -> float:
+        closed_end = self._finger_closed_ends[finger_index]
+        open_end = self._finger_open_ends[finger_index]
+        return closed_end + float(np.clip(gripper_command, 0.0, 1.0)) * (open_end - closed_end)
 
     def _gift_rest(self) -> np.ndarray:
         return np.array(
@@ -232,8 +250,8 @@ class HandoverPhysics:
         self, data: mujoco.MjData, arm_joint_positions: np.ndarray, gripper: float, gift_xyz: np.ndarray
     ) -> None:
         data.qpos[:ARM_DOFS] = arm_joint_positions
-        for finger in self._fingers:
-            data.qpos[finger.qposadr[0]] = self._finger_target(gripper)
+        for finger_index, finger in enumerate(self._fingers):
+            data.qpos[finger.qposadr[0]] = self._finger_target(finger_index, gripper)
         gift_address = self._gift_qpos_address
         data.qpos[gift_address : gift_address + 3] = gift_xyz
         data.qpos[gift_address + 3 : gift_address + 7] = [1, 0, 0, 0]
@@ -241,7 +259,8 @@ class HandoverPhysics:
     def reset(self, arm_joint_positions: np.ndarray, gripper: float) -> None:
         mujoco.mj_resetData(self.model, self.data)
         self._set_state(self.data, arm_joint_positions, gripper, self._gift_rest())
-        self._integral[:] = 0.0
+        if not self._uses_position_actuators:
+            self._integral[:] = 0.0
         mujoco.mj_forward(self.model, self.data)
 
     def _gravity(self) -> np.ndarray:
@@ -264,6 +283,9 @@ class HandoverPhysics:
         desired_gripper_command: float,
         physics_timestep_seconds: float,
     ) -> None:
+        if self._uses_position_actuators:
+            self._apply_position_actuators(desired_joint_positions, desired_gripper_command)
+            return
         data, control_config = self.data, self.control
         position_error = desired_joint_positions - data.qpos[:ARM_DOFS]
         if self._uses_explicit_pd:
@@ -299,10 +321,22 @@ class HandoverPhysics:
         data.qfrc_applied[:ARM_DOFS] = joint_torques
         # Both fingers are driven identically; pushing only joint7 and letting joint8 follow through the soft
         # equality constraint pinches the gift off-centre and tips it.
-        for finger in self._fingers:
+        for finger_index, finger in enumerate(self._fingers):
             data.qfrc_applied[finger.dofadr[0]] = self._gripper_kp * (
-                self._finger_target(desired_gripper_command) - data.qpos[finger.qposadr[0]]
+                self._finger_target(finger_index, desired_gripper_command) - data.qpos[finger.qposadr[0]]
             )
+
+    def _apply_position_actuators(self, desired_joint_positions: np.ndarray, desired_gripper_command: float) -> None:
+        """Command the model's position actuators. The second finger follows the first through the model's own
+        equality constraint, as it does on the real gripper."""
+        data = self.data
+        data.ctrl[self._arm_actuator_ids] = desired_joint_positions
+        data.ctrl[self._gripper_actuator_id] = self._finger_target(0, desired_gripper_command)
+        arm_actuator_forces = data.actuator_force[self._arm_actuator_ids]
+        self._peak_torque_utilisation = np.maximum(
+            self._peak_torque_utilisation, np.abs(arm_actuator_forces) / self._joint_torque_limits
+        )
+        self._saturated_step_counts += np.abs(arm_actuator_forces) >= self._joint_torque_limits
 
     def check_plan(
         self,
@@ -318,7 +352,7 @@ class HandoverPhysics:
         the grasp itself, and the dynamic run judges it.
         """
         data = mujoco.MjData(self.model)
-        contact_monitor = ContactMonitor(self.model, self.ARM_BODIES)
+        contact_monitor = ContactMonitor(self.model, self.profile)
         gripper_closing_index = next(
             (sample_index for sample_index, label in enumerate(labels) if label.endswith(":gripper")), len(labels)
         )
@@ -421,7 +455,7 @@ class HandoverPhysics:
         substeps = max(round(timestep_seconds / self.model.opt.timestep), 1)
         physics_timestep_seconds = timestep_seconds / substeps
         self.model.opt.timestep = physics_timestep_seconds
-        contact_monitor = ContactMonitor(self.model, self.ARM_BODIES)
+        contact_monitor = ContactMonitor(self.model, self.profile)
         tracking_log = TrackingLog(
             trajectory_start_index=settle_sample_count,
             trajectory_end_index=settle_sample_count + len(trajectory_joint_positions),
@@ -431,14 +465,14 @@ class HandoverPhysics:
         self._torque_delay_queue = deque([np.zeros(ARM_DOFS)] * delay_step_count)
         self._peak_torque_utilisation = np.zeros(ARM_DOFS)
         self._saturated_step_counts = np.zeros(ARM_DOFS)
-        has_dist = (
+        has_disturbance = (
             self.disturbance.force_std > 0
             or self.disturbance.torque_std > 0
             or any(self.disturbance.force_bias)
             or any(self.disturbance.torque_bias)
         )
-        noise = WrenchNoise(self.disturbance, physics_timestep_seconds) if has_dist else None
-        body = self.model.body(self.disturbance.body).id
+        noise = WrenchNoise(self.disturbance, physics_timestep_seconds) if has_disturbance else None
+        body = self.model.body(self.disturbance.body or self.profile.mount_body_name).id
         wrench_square_sum, step_count = np.zeros(6), 0
         if gate is not None:
             self._hold_until(

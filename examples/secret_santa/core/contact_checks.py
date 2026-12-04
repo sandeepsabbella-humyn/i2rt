@@ -6,6 +6,7 @@ from typing import List, Optional
 import mujoco
 import numpy as np
 
+from core.arm_profile import ArmProfile
 from core.constants import SITE, TCP_SITE
 
 
@@ -36,10 +37,10 @@ class ContactMonitor:
 
     KINDS = ("self", "arm_table", "arm_gift", "finger_table", "finger_gift")
 
-    def __init__(self, model: mujoco.MjModel, arm_bodies: List[str]) -> None:
+    def __init__(self, model: mujoco.MjModel, profile: ArmProfile) -> None:
         self.model = model
-        arm_body_ids = {model.body(body_name).id for body_name in arm_bodies}
-        finger_body_ids = {model.body(body_name).id for body_name in ("tip_left", "tip_right")}
+        arm_body_ids = {model.body(body_name).id for body_name in profile.arm_body_names}
+        finger_body_ids = {model.body(body_name).id for body_name in profile.finger_body_names}
         self.role = np.full(model.ngeom, ROLE_OTHER, dtype=int)
         for geom_id in range(model.ngeom):
             body_id, name = model.geom_bodyid[geom_id], model.geom(geom_id).name

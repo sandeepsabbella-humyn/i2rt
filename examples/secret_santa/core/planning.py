@@ -7,8 +7,9 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
+from core.arm_profile import ArmProfile
+from core.constants import SITE
 from i2rt.robots.kinematics import Kinematics
-from i2rt.robots.utils import ArmType, GripperType, combine_arm_and_gripper_xml
 
 
 @dataclass
@@ -59,10 +60,9 @@ def min_jerk(s: np.ndarray) -> np.ndarray:
 
 
 class IKPlanner:
-    def __init__(
-        self, arm_type: ArmType, gripper: GripperType, config: PlannerConfig, site: str = "grasp_site"
-    ) -> None:
-        self.xml_path = combine_arm_and_gripper_xml(arm_type, gripper)
+    def __init__(self, profile: ArmProfile, config: PlannerConfig, site: str = SITE) -> None:
+        self.profile = profile
+        self.xml_path = profile.xml_path
         self.site = site
         self.planner_config = config
         self.kin = Kinematics(self.xml_path, site)
@@ -123,7 +123,7 @@ class IKPlanner:
                     )
                 )
                 if end_joint_positions is None:
-                    raise ValueError(f"{waypoint.name}: IK failed at {np.round(waypoint.pos, 3)} (unreachable)")
+                    raise ValueError(f"{waypoint.name}: IK failed at {np.round(waypoint.position, 3)} (unreachable)")
                 if np.any(end_joint_positions < self.limits[:, 0] - 1e-3) or np.any(
                     end_joint_positions > self.limits[:, 1] + 1e-3
                 ):

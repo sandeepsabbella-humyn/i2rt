@@ -6,7 +6,11 @@ from typing import NamedTuple
 import numpy as np
 import pytest
 from core.planning import IKPlanner, PlannedTrajectory
-from tasks.gift_handover import Args, make_sim, plan_handover
+from tasks.gift_handover import Args, PiperArgs, make_sim, plan_handover
+
+PIPER_SHAPE = (724, 7)
+PIPER_LABELS_MD5 = "ad9f6c0ca23bd57125be365392ddbc55"
+PIPER_SUM = 480.692389
 
 EXPECTED_PLANS = {
     "fixed": {
@@ -19,6 +23,7 @@ EXPECTED_PLANS = {
         "labels_md5": "f910f5780b19e970c2e93c00cf011a8e",
         "joint_position_sum": 746.65177,
     },
+    "piper": {"shape": PIPER_SHAPE, "labels_md5": PIPER_LABELS_MD5, "joint_position_sum": PIPER_SUM},
 }
 
 
@@ -30,9 +35,9 @@ class PlannedCase(NamedTuple):
     trajectory: PlannedTrajectory
 
 
-@pytest.fixture(scope="module", params=["fixed", "observe"])
+@pytest.fixture(scope="module", params=["fixed", "observe", "piper"])
 def planned_case(request: pytest.FixtureRequest) -> PlannedCase:
-    args = Args(observe=request.param == "observe")
+    args = PiperArgs() if request.param == "piper" else Args(observe=request.param == "observe")
     planner, park_joint_positions, trajectory = plan_handover(args)
     return PlannedCase(request.param, args, planner, park_joint_positions, trajectory)
 
@@ -66,3 +71,17 @@ def test_observe_pose_is_top_down_over_the_pick_spot() -> None:
     assert observe_pose[2, 3] == pytest.approx(args.task.table_z + args.task.observe_height, abs=2e-3)
     approach_axis = observe_pose[:3, 2]
     assert np.allclose(approach_axis, [0.0, 0.0, -1.0], atol=2e-2)
+
+
+def test_piper_tool_sites_share_the_flange_axes_and_grasp_site_is_at_the_finger_ends() -> None:
+    import mujoco
+
+    planner, _, _ = plan_handover(PiperArgs())
+    model = mujoco.MjModel.from_xml_path(planner.xml_path)
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    grasp_site, tcp_site = model.site("grasp_site"), model.site("tcp_site")
+    grasp_rotation = data.site_xmat[grasp_site.id].reshape(3, 3)
+    assert np.allclose(grasp_rotation, data.site_xmat[tcp_site.id].reshape(3, 3), atol=1e-6)
+    grasp_in_tool_frame = grasp_rotation.T @ (data.site_xpos[grasp_site.id] - data.site_xpos[tcp_site.id])
+    assert np.allclose(grasp_in_tool_frame, [0.0, 0.0, 0.135], atol=1e-6)

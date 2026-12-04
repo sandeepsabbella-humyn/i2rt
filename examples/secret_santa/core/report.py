@@ -4,15 +4,21 @@ from typing import Dict
 
 import numpy as np
 
+from core.arm_profile import ArmProfile, ControlMode
 from core.physics import ControlConfig
 
 
-def print_physics_report(result: Dict[str, object], drop_xyz: np.ndarray, control: ControlConfig) -> None:
+def print_physics_report(
+    result: Dict[str, object], drop_xyz: np.ndarray, control: ControlConfig, profile: ArmProfile
+) -> None:
     np.set_printoptions(precision=2, suppress=True)
-    print(
-        f"\n=== tracking (PD + gravity comp; joint friction {'on' if control.joint_friction else 'off'}, "
-        f"friction FF {'on' if control.friction_ff else 'off'}, ki {control.ki}) ==="
-    )
+    if profile.control_mode is ControlMode.POSITION_ACTUATORS:
+        print(f"\n=== tracking ({profile.name}: the model's position actuators and gravity compensation) ===")
+    else:
+        print(
+            f"\n=== tracking (PD + gravity comp; joint friction {'on' if control.joint_friction else 'off'}, "
+            f"friction FF {'on' if control.friction_ff else 'off'}, ki {control.ki}) ==="
+        )
     print("joint error RMS [deg]:", result["joint_err_deg_rms"])
     print("joint error max [deg]:", result["joint_err_deg_max"])
     print(f"tool-tip error: RMS {result['ee_err_mm_rms']:.1f} mm, max {result['ee_err_mm_max']:.1f} mm")

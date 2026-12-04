@@ -21,6 +21,7 @@ from typing import Annotated, Callable, List, Literal, Optional, Tuple, Union
 
 import numpy as np
 import tyro
+from core.arm_profile import ArmProfile, get_arm_profile
 from core.contact_checks import CheckConfig, ContactMonitor
 from core.execution import play, ramp_to
 from core.physics import ControlConfig, DisturbanceConfig, HandoverPhysics, summarize
@@ -33,9 +34,8 @@ from perception.person_trigger import CameraPersonTrigger, EnterTrigger
 from perception.sim_camera import SimCamera, SimPersonOracle, SimWaitForPerson, WristInset
 from scipy.spatial.transform import Rotation
 
-from i2rt.motor_drivers.utils import MotorType
 from i2rt.robots.get_robot import get_yam_robot
-from i2rt.robots.utils import ArmType, GripperType, _load_arm_config
+from i2rt.robots.utils import ArmType, GripperType
 
 logger = logging.getLogger(__name__)
 
@@ -147,7 +147,7 @@ def observe_xyz(task_config: TaskConfig) -> np.ndarray:
     return np.array([pick_position[0], pick_position[1], task_config.table_z + task_config.observe_height])
 
 
-def build_observe_waypoints(task_config: TaskConfig, park_pose: np.ndarray) -> List[Waypoint]:
+def build_observe_waypoints(task_config: TaskConfig, profile: ArmProfile, park_pose: np.ndarray) -> List[Waypoint]:
     """park -> observe pose, by a joint-space sweep."""
     return [
         Waypoint("park", park_pose[:3, 3], park_pose[:3, :3], task_config.open_gripper),
@@ -157,13 +157,14 @@ def build_observe_waypoints(task_config: TaskConfig, park_pose: np.ndarray) -> L
             top_down_rotation(task_config.pick_yaw_deg),
             task_config.open_gripper,
             joint_space=True,
-            ik_seed=top_down_seed(task_config),
+            ik_seed=top_down_seed(task_config, profile),
         ),
     ]
 
 
 def build_waypoints(
     task_config: TaskConfig,
+    profile: ArmProfile,
     park_joint_positions: np.ndarray,
     park_pose: np.ndarray,
     start_pose: Optional[np.ndarray] = None,
@@ -191,7 +192,7 @@ def build_waypoints(
                 pick_rotation,
                 open_command,
                 joint_space=True,
-                ik_seed=top_down_seed(task_config),
+                ik_seed=top_down_seed(task_config, profile),
             ),
         ]
     else:
@@ -216,19 +217,15 @@ def build_waypoints(
     ]
 
 
-PARK_SEED = np.array([0.0, 0.2, 0.3, 0.1, 0.0, 0.0])
-"""IK seed for the look pose: the arm nearly stretched out toward the person."""
-
-
-def top_down_seed(task_config: TaskConfig) -> np.ndarray:
+def top_down_seed(task_config: TaskConfig, profile: ArmProfile) -> np.ndarray:
     """IK seed on the top-down branch (joint4 ~ -1.5; the other branch cannot hold the gripper pointing down),
     with joint1 already turned toward the gift so IK does not have to find the quarter turn."""
-    return np.array([np.radians(task_config.pick_bearing_deg), 1.2, 1.0, -1.5, 0.0, 0.0])
+    return np.concatenate([[np.radians(task_config.pick_bearing_deg)], profile.top_down_seed_tail])
 
 
 @dataclass
 class Args:
-    arm_type: Literal["yam"] = "yam"
+    arm_type: Literal["yam", "piper"] = "yam"
     gripper: Literal["linear_4310", "linear_3507", "crank_4310"] = "linear_4310"
     channel: str = "can0"
     """CAN channel (ignored with --sim)."""
@@ -281,6 +278,24 @@ class Args:
     """External wrench on the gripper (--disturbance.force-std N, --disturbance.torque-std N m, per axis); off by default."""
 
 
+@dataclass
+class PiperArgs(Args):
+    """The same handover on the AgileX Piper: a shorter-reach arm with its own gripper (``--gripper`` is ignored)."""
+
+    arm_type: Literal["yam", "piper"] = "piper"
+    task: TaskConfig = field(
+        default_factory=lambda: TaskConfig(
+            pick_radius=0.25,
+            drop_xyz=(0.32, 0.0, 0.06),
+            approach_height=0.06,
+            transit_height=0.10,
+            park_radius=0.30,
+            park_z=0.25,
+            observe_height=0.12,
+        )
+    )
+
+
 def _report(trajectory: PlannedTrajectory, planner: IKPlanner) -> None:
     duration_seconds = len(trajectory.joint_positions) * trajectory.timestep_seconds
     peak_joint_speeds = (
@@ -302,20 +317,12 @@ def make_sim(args: Args, planner: IKPlanner) -> HandoverPhysics:
     scene_config = SceneConfig(
         table_z=task_config.table_z, gift_size=task_config.gift_size, gift_mass=task_config.gift_mass
     )
-    arm_hardware_config = _load_arm_config(ArmType.YAM)
-    torque_limits = np.array(
-        [MotorType.get_motor_constants(motor_type).TORQUE_MAX for _, motor_type in arm_hardware_config.motor_list]
-    )
     return HandoverPhysics(
-        planner.xml_path,
+        planner.profile,
         scene_config,
         pick_xyz(task_config),
         np.array(task_config.drop_xyz),
-        kp=arm_hardware_config.kp,
-        kd=arm_hardware_config.kd,
-        coulomb_friction=arm_hardware_config.coulomb_friction,
         control=args.control,
-        torque_limits=torque_limits,
         disturbance=args.disturbance,
     )
 
@@ -413,7 +420,7 @@ def run_physics(
     if person_gate is not None:
         print(f"person confirmed by the wrist camera {person_gate.detected_at:.1f} s after start -> handover")
     result = summarize(tracking_log, drop_xyz, simulation.scene_config, args.checks)
-    print_physics_report(result, drop_xyz, args.control)
+    print_physics_report(result, drop_xyz, args.control, simulation.profile)
     if snapshot_recorder is not None and snapshot_recorder.snapshots:
         snapshot_recorder.write(args.snaps)
     if video_recorder is not None:
@@ -455,10 +462,14 @@ def _plan_via_observe_pose(
 ) -> PlannedTrajectory:
     """park -> observe pose -> a pause -> the pick, carry, drop and return."""
     park_pose = planner.fk(park_joint_positions)
-    to_observe = planner.plan(build_observe_waypoints(args.task, park_pose), park_joint_positions, floor_z)
+    to_observe = planner.plan(
+        build_observe_waypoints(args.task, planner.profile, park_pose), park_joint_positions, floor_z
+    )
     observe_joint_positions = to_observe.joint_positions[-1, :6]
     pick_leg = planner.plan(
-        build_waypoints(args.task, park_joint_positions, park_pose, start_pose=planner.fk(observe_joint_positions)),
+        build_waypoints(
+            args.task, planner.profile, park_joint_positions, park_pose, start_pose=planner.fk(observe_joint_positions)
+        ),
         observe_joint_positions,
         floor_z,
     )
@@ -473,14 +484,15 @@ def _plan_via_observe_pose(
 
 def plan_handover(args: Args) -> Tuple[IKPlanner, np.ndarray, PlannedTrajectory]:
     """Plan once up front: the trajectory is identical every handover."""
-    planner = IKPlanner(ArmType.YAM, GripperType(args.gripper), args.planner)
-    park_joint_positions = planner.solve(park_xyz(args.task), park_rotation(args.task), PARK_SEED)
+    profile = get_arm_profile(args.arm_type, GripperType(args.gripper))
+    planner = IKPlanner(profile, args.planner)
+    park_joint_positions = planner.solve(park_xyz(args.task), park_rotation(args.task), profile.park_seed)
     if park_joint_positions is None:
         raise SystemExit(f"parked pose {np.round(park_xyz(args.task), 3)} is unreachable pointing at the person")
     floor_z = args.task.table_z + args.task.table_clearance
     if args.observe:
         return planner, park_joint_positions, _plan_via_observe_pose(args, planner, park_joint_positions, floor_z)
-    waypoints = build_waypoints(args.task, park_joint_positions, planner.fk(park_joint_positions))
+    waypoints = build_waypoints(args.task, planner.profile, park_joint_positions, planner.fk(park_joint_positions))
     return planner, park_joint_positions, planner.plan(waypoints, park_joint_positions, floor_z)
 
 
@@ -592,6 +604,8 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
         return
     if (args.viewer or args.video) and not args.physics:
         raise SystemExit("--viewer and --video need --physics")
+    if args.arm_type == "piper" and not args.physics:
+        raise SystemExit("the Piper has no hardware driver yet: run it with --physics")
 
     gopro = None
     try:
@@ -605,3 +619,7 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
         if gopro is not None:
             gopro.stop()
             print("GoPro stream stopped")
+
+
+def run_piper(args: Annotated[PiperArgs, tyro.conf.arg(name="")]) -> None:
+    run(args)
