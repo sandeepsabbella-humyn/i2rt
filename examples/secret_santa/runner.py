@@ -7,13 +7,15 @@ python runner.py --help
 """
 
 import tyro
-from tasks import dual_gift_handover, gift_handover
+from tasks import dance, dual_gift_handover, gift_handover
 
 SCENARIOS = {
     "gift-handover": gift_handover.run,
     "gift-handover-piper": gift_handover.run_piper,
     "dual-gift-handover": dual_gift_handover.run,
     "dual-gift-handover-piper": dual_gift_handover.run_piper,
+    "dance": dance.run,
+    "dance-piper": dance.run_piper,
 }
 
 if __name__ == "__main__":

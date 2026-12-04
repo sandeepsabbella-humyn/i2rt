@@ -29,12 +29,16 @@ def draw_outlined_text(
 
 
 def point_overview_camera(
-    camera: object, lookat: Sequence[float] = OVERVIEW_LOOKAT, distance: float = OVERVIEW_DISTANCE
+    camera: object,
+    lookat: Sequence[float] = OVERVIEW_LOOKAT,
+    distance: float = OVERVIEW_DISTANCE,
+    azimuth_degrees: float = OVERVIEW_AZIMUTH_DEGREES,
+    elevation_degrees: float = OVERVIEW_ELEVATION_DEGREES,
 ) -> None:
     camera.lookat[:] = lookat  # type: ignore[attr-defined]
     camera.distance = distance  # type: ignore[attr-defined]
-    camera.azimuth = OVERVIEW_AZIMUTH_DEGREES  # type: ignore[attr-defined]
-    camera.elevation = OVERVIEW_ELEVATION_DEGREES  # type: ignore[attr-defined]
+    camera.azimuth = azimuth_degrees  # type: ignore[attr-defined]
+    camera.elevation = elevation_degrees  # type: ignore[attr-defined]
 
 
 class VideoRecorder:
@@ -48,11 +52,15 @@ class VideoRecorder:
         wrist_insets: Sequence[Callable[[], np.ndarray]] = (),
         overview_lookat: Sequence[float] = OVERVIEW_LOOKAT,
         overview_distance: float = OVERVIEW_DISTANCE,
+        overview_azimuth_degrees: float = OVERVIEW_AZIMUTH_DEGREES,
+        overview_elevation_degrees: float = OVERVIEW_ELEVATION_DEGREES,
     ) -> None:
         self._simulation = simulation
         self._renderer = mujoco.Renderer(simulation.model, 480, 854)
         self._camera = mujoco.MjvCamera()
-        point_overview_camera(self._camera, overview_lookat, overview_distance)
+        point_overview_camera(
+            self._camera, overview_lookat, overview_distance, overview_azimuth_degrees, overview_elevation_degrees
+        )
         self._disturbance_body_id = simulation.model.body(disturbance_body_name).id
         self._shows_wrench = shows_wrench
         self._wrist_insets = wrist_insets

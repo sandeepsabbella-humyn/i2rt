@@ -97,10 +97,16 @@ def plan_pair(args: DualArgs) -> PlannedPair:
         list(trajectory_a.labels),
         trajectory_a.timestep_seconds,
     )
-    pick_in_base_frame = pick_xyz(args.task)
-    drop_in_base_frame = np.array(args.task.drop_xyz)
+    stations = make_stations(profile, args.task, args.base_spacing)
+    return PlannedPair(stations, [trajectory_a, trajectory_b])
+
+
+def make_stations(profile: ArmProfile, task: TaskConfig, base_spacing: float) -> List[ArmStation]:
+    """Arm A at +y and arm B at -y; B's gift and drop are the reflection of A's."""
+    pick_in_base_frame = pick_xyz(task)
+    drop_in_base_frame = np.array(task.drop_xyz)
     stations = []
-    for index, base_y in enumerate((args.base_spacing / 2, -args.base_spacing / 2)):
+    for index, base_y in enumerate((base_spacing / 2, -base_spacing / 2)):
         sign = MIRROR_SIGNS_OF_POSITION if index == 1 else np.ones(3)
         base_position = (0.0, base_y, 0.0)
         stations.append(
@@ -113,17 +119,23 @@ def plan_pair(args: DualArgs) -> PlannedPair:
                 label=ARM_LABELS[index],
             )
         )
-    return PlannedPair(stations, [trajectory_a, trajectory_b])
+    return stations
+
+
+def make_simulation(
+    stations: List[ArmStation], task: TaskConfig, base_spacing: float, control: ControlConfig
+) -> HandoverPhysics:
+    scene_config = SceneConfig(
+        table_z=task.table_z,
+        table_y_half=base_spacing / 2 + TABLE_MARGIN_BESIDE_ARMS,
+        gift_size=task.gift_size,
+        gift_mass=task.gift_mass,
+    )
+    return HandoverPhysics(stations, scene_config, control=control)
 
 
 def build_simulation(args: DualArgs, pair: PlannedPair) -> HandoverPhysics:
-    scene_config = SceneConfig(
-        table_z=args.task.table_z,
-        table_y_half=args.base_spacing / 2 + TABLE_MARGIN_BESIDE_ARMS,
-        gift_size=args.task.gift_size,
-        gift_mass=args.task.gift_mass,
-    )
-    return HandoverPhysics(pair.stations, scene_config, control=args.control)
+    return make_simulation(pair.stations, args.task, args.base_spacing, args.control)
 
 
 def _print_plan_check(simulation: HandoverPhysics) -> None:

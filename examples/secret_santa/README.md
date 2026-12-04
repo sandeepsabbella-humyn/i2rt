@@ -44,6 +44,18 @@ Two arms of the same type, 0.80 m apart (`--base-spacing`), each with its own gi
 frame is on the table between them; arm A (at +y) picks toward the table centre and arm B mirrors it. Each arm
 starts when its own camera sees the person in front of it. See the changelog for how the mirror is built.
 
+### Choreographed dance for two arms (simulation only)
+
+```bash
+python examples/secret_santa/runner.py dance --dry-run
+python examples/secret_santa/runner.py dance --viewer
+python examples/secret_santa/runner.py dance-piper --video dance.gif --beat-seconds 0.5
+```
+
+Both arms perform a short choreography in joint space (so no singularities): mirrored moves, an identical sway,
+a solo each, then back to their look poses. Edit `SEGMENTS` in `tasks/dance.py` to change it; poses are role
+fractions of each arm's measured safe swing, so the same sequence runs on the YAM and the Piper.
+
 ## Quick start: reproduce the reference run
 
 No hardware, camera or GPU needed.

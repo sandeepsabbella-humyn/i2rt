@@ -6,6 +6,25 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **Choreographed dance for two arms: `dance` and `dance-piper`** (`tasks/dance.py`, `core/choreography.py`).
+  About 14 s, simulation only: two mirrored moves in sync (arms open outward, then swing in), an identical sway
+  with a gripper clap, one solo for each arm, then each arm back to its look pose.
+  - **Joint space only**: no inverse kinematics runs, so no pose can sit on a singularity. A pose is given in
+    *roles* (yaw, lower, raise, tilt up, wrist yaw, roll), each a fraction of how far that joint can swing from the
+    look pose, measured per arm as the largest angle that causes no self-collision, no table contact and keeps the
+    tool above 5 cm (`ROLE_BINDINGS`). One choreography therefore serves both arm types even though the Piper's
+    joints 3, 4 and 5 play different roles from the YAM's.
+  - **Segments** pair what each arm does for the same number of beats, and how arm B relates to arm A:
+    `mirrored` (B reflects A, using `ArmProfile.mirror_joint_signs`), `identical` (same joint motion) or
+    `individual`. Motions are `Move` (min-jerk to a pose) and `Wave` (whole oscillations that come back to rest,
+    zero velocity at both ends). Every motion is timed in beats (`--beat-seconds`, 0.6).
+  - The plan is checked for joint limits, speed (2.5 rad/s for the dance, against the handover's 1.5), tool height
+    and, with `check_plan`, contacts between the arms and with the table. The two gifts stay on the table as props.
+  - `--viewer` and `--video` use a camera behind the arms looking toward the people, so the two arms appear side by
+    side; `VideoRecorder` and `point_overview_camera` take the camera's azimuth and elevation.
+  - Nothing from `examples/bimanual_lead_follower` is reused: it is a hardware launcher for teleoperation (four
+    `minimum_gello` processes over named CAN channels). `examples/record_replay_trajectory` could later supply
+    recorded segments through `read_joint_positions`.
 - **Two arms, one scene: `dual-gift-handover` and `dual-gift-handover-piper`** (`tasks/dual_gift_handover.py`).
   Two arms of the same type stand side by side, `--base-spacing` (0.80 m) apart, and both hand a gift to the
   person in front of them at the same time. Simulation only.
@@ -57,6 +76,7 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   kinematic collision check, the park pose and the observe pose. They run in the repo's pytest.
 
 ### Changed
+- `tasks/dual_gift_handover.py` exposes `make_stations` and `make_simulation`, which the dance shares.
 - **`HandoverPhysics(stations, scene, control, disturbance)` drives any number of arms.** `build_scene` attaches
   the first arm as the root model and the others under a name prefix (`b_`), and builds one gift, person stand-in,
   pair of markers and wrist camera per arm. `ContactMonitor(model, station, other_stations)`, `check_plan` and
