@@ -6,51 +6,36 @@ segment is sampled at the control rate, solved with ``Kinematics.ik`` (warm-star
 sample so the solution stays on one branch), and checked offline against joint limits, joint speed and a
 table-height floor. Only then is it played through ``robot.command_joint_pos``.
 
-    python gift_handover.py --dry-run                 # plan + validate only, nothing moves
-    python gift_handover.py --sim --trigger enter     # sim robot, press Enter to simulate a person
-    python gift_handover.py --physics --viewer        # dynamic MuJoCo run with table + gift, live window
-    python gift_handover.py --physics --video out.gif # same, headless, writes a GIF + tracking report
-    python gift_handover.py --channel can0 --trigger camera --camera-source 0   # hardware
+    python runner.py gift-handover --dry-run                 # plan + validate only, nothing moves
+    python runner.py gift-handover --sim --trigger enter     # sim robot, press Enter to simulate a person
+    python runner.py gift-handover --physics --viewer        # dynamic MuJoCo run with table + gift, live window
+    python runner.py gift-handover --physics --video out.gif # same, headless, writes a GIF + tracking report
+    python runner.py gift-handover --channel can0 --trigger camera --camera-source 0   # hardware
 """
 
-import json
 import logging
 import os
-import re
-import shutil
-import subprocess
-import threading
 import time
-import urllib.request
 from dataclasses import dataclass, field, replace
-from typing import List, Literal, Optional, Tuple, Union
+from typing import Annotated, List, Literal, Optional, Tuple, Union
 
-import mujoco
 import numpy as np
 import tyro
-from handover_scene import (
-    CheckConfig,
-    ControlConfig,
-    DisturbanceConfig,
-    HandoverPhysics,
-    SceneConfig,
-    add_wrench_arrows,
-    summarize,
-)
-from scipy.spatial.transform import Rotation, Slerp
-from sim_camera import SimCamera, SimPersonOracle
+from core.contact_checks import CheckConfig
+from core.execution import play, ramp_to
+from core.physics import ControlConfig, DisturbanceConfig, HandoverPhysics, add_wrench_arrows, summarize
+from core.planning import IKPlanner, PlannedTrajectory, PlannerConfig, Waypoint
+from core.scene import SceneConfig
+from perception.gopro import GoProStream
+from perception.person_trigger import CameraPersonTrigger, EnterTrigger
+from perception.sim_camera import SimCamera, SimPersonOracle, SimWaitForPerson
+from scipy.spatial.transform import Rotation
 
 from i2rt.motor_drivers.utils import MotorType
 from i2rt.robots.get_robot import get_yam_robot
-from i2rt.robots.kinematics import Kinematics
-from i2rt.robots.robot import Robot
-from i2rt.robots.utils import ArmType, GripperType, _load_arm_config, combine_arm_and_gripper_xml
+from i2rt.robots.utils import ArmType, GripperType, _load_arm_config
 
 logger = logging.getLogger(__name__)
-
-# --------------------------------------------------------------------------------------
-# Task definition
-# --------------------------------------------------------------------------------------
 
 
 @dataclass
@@ -131,24 +116,6 @@ def park_rotation(cfg: TaskConfig) -> np.ndarray:
     return Rotation.from_euler("z", cfg.park_bearing_deg, degrees=True).as_matrix() @ tip @ forward
 
 
-@dataclass
-class Waypoint:
-    name: str
-    pos: np.ndarray
-    rot: np.ndarray
-    """3x3 orientation of ``grasp_site`` in the base frame."""
-    gripper_after: float
-    """Gripper command applied during the dwell at this waypoint (and held after)."""
-    dwell_s: float = 0.0
-    joint_space: bool = False
-    """Reach this waypoint by a joint-space move (IK only at the end point) instead of a straight Cartesian line.
-    Used for the big sweeps to and from the parked pose, which would pass near the shoulder singularity."""
-    ik_seed: Optional[np.ndarray] = None
-    """Seed for that end-point IK, to land on the right branch."""
-    q: Optional[np.ndarray] = None
-    """Exact joint target, when known (skips IK)."""
-
-
 def top_down_rotation(yaw_deg: float) -> np.ndarray:
     """grasp_site orientation pointing the approach axis (+Z of the tool) straight down.
 
@@ -217,487 +184,6 @@ def build_waypoints(
         Waypoint("retreat", np.array([drop[0], drop[1], transit]), r_drop, o),
         Waypoint("park_return", park_pose[:3, 3], park_pose[:3, :3], o, joint_space=True, q=park_q),
     ]
-
-
-# --------------------------------------------------------------------------------------
-# Planning: Cartesian waypoints -> joint-space trajectory
-# --------------------------------------------------------------------------------------
-
-
-@dataclass
-class PlannerConfig:
-    control_hz: float = 50.0
-    lin_speed: float = 0.12
-    """Peak-ish Cartesian speed, m/s. Kept slow: a person is within reach."""
-    ang_speed: float = 0.8
-    """Peak-ish angular speed, rad/s."""
-    min_segment_s: float = 0.8
-    joint_move_speed: float = 0.7
-    """Peak-ish joint speed for the joint-space sweeps to and from the parked pose, rad/s."""
-    max_joint_speed: float = 1.5
-    """Hard limit on commanded joint speed, rad/s. Planning fails rather than exceeding it."""
-    ik_pos_tol: float = 1e-3
-    ik_ori_tol: float = 1e-2
-
-
-@dataclass
-class PlannedTrajectory:
-    q: np.ndarray
-    """(T, n_dofs) joint commands including the gripper as the last column."""
-    labels: List[str]
-    """Waypoint name each sample is heading towards, for logging and viewing."""
-    dt: float
-
-
-def _min_jerk(s: np.ndarray) -> np.ndarray:
-    return 10 * s**3 - 15 * s**4 + 6 * s**5
-
-
-class IKPlanner:
-    def __init__(self, arm: ArmType, gripper: GripperType, cfg: PlannerConfig, site: str = "grasp_site") -> None:
-        self.xml_path = combine_arm_and_gripper_xml(arm, gripper)
-        self.site = site
-        self.cfg = cfg
-        self.kin = Kinematics(self.xml_path, site)
-        model = mujoco.MjModel.from_xml_path(self.xml_path)
-        self.nq = int(model.nq)
-        self.n_arm = 6
-        self.limits = model.jnt_range[: self.n_arm].copy()
-
-    def fk(self, q_arm: np.ndarray) -> np.ndarray:
-        return self.kin.fk(self._pad(q_arm), self.site)
-
-    def _pad(self, q_arm: np.ndarray) -> np.ndarray:
-        """Kinematics wants a full model qpos; the finger slides do not move grasp_site."""
-        q = np.zeros(self.nq)
-        q[: self.n_arm] = q_arm[: self.n_arm]
-        return q
-
-    def solve(self, pos: np.ndarray, rot: np.ndarray, seed: np.ndarray) -> Optional[np.ndarray]:
-        target = np.eye(4)
-        target[:3, :3] = rot
-        target[:3, 3] = pos
-        ok, q = self.kin.ik(
-            target,
-            self.site,
-            init_q=self._pad(seed),
-            pos_threshold=self.cfg.ik_pos_tol,
-            ori_threshold=self.cfg.ik_ori_tol,
-            max_iters=400,
-        )
-        return np.array(q[: self.n_arm]) if ok else None
-
-    def plan(self, waypoints: List[Waypoint], q_start: np.ndarray, table_floor_z: float) -> PlannedTrajectory:
-        """Interpolate between waypoints (straight line + slerp, min-jerk timing) and solve IK on every sample."""
-        c = self.cfg
-        dt = 1.0 / c.control_hz
-        gripper = waypoints[0].gripper_after
-        q_prev = np.array(q_start[: self.n_arm], dtype=float)
-        pose0 = self.fk(q_prev)
-        cur_pos, cur_rot = pose0[:3, 3], pose0[:3, :3]
-        rows: List[np.ndarray] = []
-        labels: List[str] = []
-
-        def emit(q_arm: np.ndarray, g: float, label: str) -> None:
-            rows.append(np.append(q_arm, g))
-            labels.append(label)
-
-        for wp in waypoints:
-            if wp.joint_space:
-                q_end = (
-                    wp.q
-                    if wp.q is not None
-                    else self.solve(wp.pos, wp.rot, wp.ik_seed if wp.ik_seed is not None else q_prev)
-                )
-                if q_end is None:
-                    raise ValueError(f"{wp.name}: IK failed at {np.round(wp.pos, 3)} (unreachable)")
-                if np.any(q_end < self.limits[:, 0] - 1e-3) or np.any(q_end > self.limits[:, 1] + 1e-3):
-                    raise ValueError(f"{wp.name}: joint-space target outside joint limits")
-                dur = max(float(np.max(np.abs(q_end - q_prev))) / c.joint_move_speed, c.min_segment_s)
-                n = max(int(np.ceil(dur / dt)), 2)
-                q_start_seg = q_prev.copy()
-                for si in _min_jerk(np.linspace(0.0, 1.0, n + 1)[1:]):
-                    q = q_start_seg + si * (q_end - q_start_seg)
-                    if self.fk(q)[2, 3] < table_floor_z:
-                        raise ValueError(f"{wp.name}: joint-space path dips below the table floor {table_floor_z:.3f}")
-                    if np.max(np.abs(q - q_prev)) / dt > c.max_joint_speed:
-                        raise ValueError(f"{wp.name}: joint-space move exceeds max_joint_speed")
-                    emit(q, gripper, wp.name)
-                    q_prev = q
-                end_pose = self.fk(q_prev)
-                cur_pos, cur_rot = end_pose[:3, 3], end_pose[:3, :3]
-                gripper = wp.gripper_after
-                continue
-            dist = float(np.linalg.norm(wp.pos - cur_pos))
-            ang = float((Rotation.from_matrix(cur_rot).inv() * Rotation.from_matrix(wp.rot)).magnitude())
-            if dist > 1e-6 or ang > 1e-6:
-                dur = max(dist / c.lin_speed, ang / c.ang_speed, c.min_segment_s)
-                n = max(int(np.ceil(dur / dt)), 2)
-                s = _min_jerk(np.linspace(0.0, 1.0, n + 1)[1:])
-                slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([cur_rot, wp.rot])))
-                for si in s:
-                    pos = cur_pos + si * (wp.pos - cur_pos)
-                    if pos[2] < table_floor_z:
-                        raise ValueError(
-                            f"{wp.name}: path dips to z={pos[2]:.3f} m, below the table floor {table_floor_z:.3f}"
-                        )
-                    q = self.solve(pos, slerp([si]).as_matrix()[0], q_prev)
-                    if q is None:
-                        raise ValueError(
-                            f"{wp.name}: IK failed at {np.round(pos, 3)} (unreachable or near a singularity)"
-                        )
-                    if np.any(q < self.limits[:, 0] - 1e-3) or np.any(q > self.limits[:, 1] + 1e-3):
-                        raise ValueError(f"{wp.name}: IK solution outside joint limits at {np.round(pos, 3)}")
-                    if np.max(np.abs(q - q_prev)) / dt > c.max_joint_speed:
-                        raise ValueError(
-                            f"{wp.name}: needs {np.max(np.abs(q - q_prev)) / dt:.2f} rad/s on a joint at {np.round(pos, 3)}; "
-                            "slow the segment (lower lin_speed) or move the waypoint away from a singularity"
-                        )
-                    emit(q, gripper, wp.name)
-                    q_prev = q
-            cur_pos, cur_rot = wp.pos, wp.rot
-            if wp.dwell_s > 0.0:
-                n = max(int(np.ceil(wp.dwell_s / dt)), 1)
-                for g in np.linspace(gripper, wp.gripper_after, n + 1)[1:]:
-                    emit(q_prev, float(g), f"{wp.name}:gripper")
-            gripper = wp.gripper_after
-        return PlannedTrajectory(np.array(rows), labels, dt)
-
-
-# --------------------------------------------------------------------------------------
-# Triggers: what starts a handover
-# --------------------------------------------------------------------------------------
-
-
-class EnterTrigger:
-    """Press Enter to pretend a person arrived. For bring-up and sim."""
-
-    def wait(self) -> bool:
-        try:
-            input("Press Enter to simulate a person arriving (Ctrl-C to quit)... ")
-        except EOFError:
-            return False
-        return True
-
-
-class SimWaitForPerson:
-    """Gate for ``HandoverPhysics.run``: the wrist camera watches until a person has been seen ``confirm`` checks
-    in a row. The stand-in person appears ``arrives_s`` seconds in (negative = never). ``box`` and ``seen`` hold the
-    latest detection for the GIF overlay."""
-
-    def __init__(
-        self,
-        sim: HandoverPhysics,
-        oracle: SimPersonOracle,
-        arrives_s: float,
-        detect_hz: float = 5.0,
-        confirm: int = 3,
-    ) -> None:
-        self._sim, self._oracle = sim, oracle
-        self._arrives, self._period, self._confirm = arrives_s, 1.0 / detect_hz, confirm
-        self._next, self._streak = 0.0, 0
-        self.box: Optional[Tuple[int, int, int, int]] = None
-        self.detected_at: Optional[float] = None
-
-    def __call__(self, t: float) -> bool:
-        self._sim.set_person_visible(0.0 <= self._arrives <= t)
-        if t >= self._next:
-            self._next = t + self._period
-            self.box = self._oracle.detect()
-            self._streak = self._streak + 1 if self.box else 0
-        if self._streak >= self._confirm:
-            self.detected_at = t
-            return True
-        return False
-
-
-def find_gopro_ip() -> str:
-    """The GoPro's address on its USB network link. The host gets 172.2X.1YZ.n and the camera is 172.2X.1YZ.51."""
-    out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, check=True).stdout
-    m = re.search(r"inet (172\.2\d\.1\d\d)\.\d+/", out)
-    if m is None:
-        raise RuntimeError("no GoPro USB network interface (172.2X.1YZ.x) found: plugged in, and in USB mode?")
-    return f"{m.group(1)}.51"
-
-
-class GoProStream:
-    """Starts and stops the GoPro's USB webcam stream through its HTTP API (Open GoPro). The video then arrives as
-    MPEG-TS over UDP on this host, at ``url``. Hero 12 Black: 720p (res 7), Linear lens (fov 4).
-
-    ``start`` waits for the camera to be idle first and retries, because a start sent right after an exit has been
-    seen to go unanswered for more than 8 s. Webcam status: 0 off, 1 idle, 2 / 3 streaming."""
-
-    PORT = 8554
-    FRAME_SIZES = {4: (854, 480), 7: (1280, 720), 12: (1920, 1080)}
-
-    def __init__(self, ip: Optional[str] = None, res: int = 7, fov: int = 4) -> None:
-        self.ip = ip or find_gopro_ip()
-        self._res, self._fov = res, fov
-        self.url = f"udp://@0.0.0.0:{self.PORT}"
-        self.frame_size = self.FRAME_SIZES[res]
-
-    def _get(self, path: str, timeout: float = 8.0) -> dict:
-        with urllib.request.urlopen(f"http://{self.ip}:8080{path}", timeout=timeout) as r:
-            return json.loads(r.read().decode() or "{}")
-
-    def _status(self) -> Optional[int]:
-        try:
-            return int(self._get("/gopro/webcam/status", timeout=3.0)["status"])
-        except (OSError, ValueError, KeyError):
-            return None
-
-    def _wait_status(self, wanted: Tuple[int, ...], seconds: float) -> bool:
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            if self._status() in wanted:
-                return True
-            time.sleep(0.5)
-        return False
-
-    def start(self) -> None:
-        self.stop()  # a clean slate if an earlier run left the camera streaming
-        if not self._wait_status((0, 1), 15.0):
-            raise RuntimeError("the GoPro did not go idle (is it plugged in, and in USB mode?)")
-        path = f"/gopro/webcam/start?res={self._res}&fov={self._fov}&port={self.PORT}&protocol=TS"
-        for attempt in range(1, 4):
-            try:
-                resp = self._get(path)
-            except (OSError, ValueError) as e:
-                resp = {"error": repr(e)}
-            if resp.get("error", 1) == 0:
-                break
-            print(f"GoPro start attempt {attempt} failed ({resp}); retrying")
-            self.stop()
-            self._wait_status((0, 1), 10.0)
-        else:
-            raise RuntimeError("the GoPro would not start the webcam stream after 3 attempts")
-        if not self._wait_status((2, 3), 10.0):
-            raise RuntimeError("the GoPro accepted the start request but is not streaming")
-
-    def stop(self) -> None:
-        for path in ("/gopro/webcam/stop", "/gopro/webcam/exit"):
-            try:
-                self._get(path)
-            except (OSError, ValueError):
-                pass  # unplugged or already idle: nothing to stop
-
-
-class CameraPersonTrigger:
-    """Fires once a person has been seen in ``confirm_frames`` consecutive frames.
-
-    ``source`` is a device index (webcam, HDMI capture card) read with cv2.VideoCapture, or a ``udp://`` / ``rtsp://``
-    URL (a GoPro). A URL is read through an ``ffmpeg`` subprocess, which allows a short stream probe (first frame in
-    about 1.6 s, against 6.7 s through OpenCV) and, unlike OpenCV, can be killed and restarted when the stream
-    freezes. Frames are scaled to ``frame_size``. Without ``ffmpeg`` on PATH it falls back to OpenCV.
-
-    ``detector`` is ``"yolo"`` (Ultralytics, COCO class 0 = person; install ``ultralytics`` yourself, it is AGPL-3.0
-    and not a repo dependency) or ``"hog"`` (OpenCV's built-in full-body detector, no extra dependency, weak). With
-    ``preview`` a window shows the boxes (needs a display).
-
-    A background thread keeps only the newest frame, so a slow detector skips frames instead of falling behind. If no
-    new frame arrives for ``stall_timeout_s`` a warning is printed, nothing fires, and (ffmpeg mode) the reader is
-    restarted every ``stall_timeout_s`` until frames return.
-    """
-
-    def __init__(
-        self,
-        source: Union[int, str],
-        detector: str = "hog",
-        confirm_frames: int = 5,
-        min_box_height_frac: float = 0.35,
-        yolo_model: str = "yolov8n.pt",
-        yolo_conf: float = 0.5,
-        preview: bool = False,
-        stall_timeout_s: float = 3.0,
-        clear_s: float = 2.0,
-        frame_size: Tuple[int, int] = (1280, 720),
-    ) -> None:
-        import cv2
-
-        self._cv2 = cv2
-        self._source, self._size = source, frame_size
-        self._ffmpeg = (
-            isinstance(source, str) and source.startswith(("udp://", "rtsp://")) and shutil.which("ffmpeg") is not None
-        )
-        self._proc: Optional[subprocess.Popen] = None
-        self._cap = None
-        if self._ffmpeg:
-            self._spawn()
-        else:
-            if isinstance(source, str) and source.startswith(("udp://", "rtsp://")):
-                print("WARNING: ffmpeg not found; reading the stream through OpenCV (slow start, no reconnect)")
-                os.environ.setdefault(
-                    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-                    "fflags;nobuffer|flags;low_delay|fifo_size;5000000|overrun_nonfatal;1",
-                )
-            self._cap = (
-                cv2.VideoCapture(source, cv2.CAP_FFMPEG) if isinstance(source, str) else cv2.VideoCapture(source)
-            )
-            if not self._cap.isOpened():
-                raise RuntimeError(f"cannot open camera source {source!r}")
-        self._confirm = confirm_frames
-        self._min_h = min_box_height_frac
-        self._preview = preview
-        self._stall_s, self._clear_s = stall_timeout_s, clear_s
-        self._yolo = None
-        self._hog = None
-        if detector == "yolo":
-            from ultralytics import YOLO
-
-            self._yolo = YOLO(yolo_model)  # downloads the weights on first use
-            self._conf = yolo_conf
-            self._yolo.predict(np.zeros((480, 640, 3), np.uint8), verbose=False)  # warm-up: the first call is slow
-        else:
-            self._hog = cv2.HOGDescriptor()
-            self._hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
-        self._frame: Optional[np.ndarray] = None
-        self._count, self._seen = 0, 0
-        self._last_frame_t = self._last_restart = time.monotonic()
-        self._stalled = False
-        self._stop = False
-        self._reader = threading.Thread(target=self._read_loop, daemon=True)
-        self._reader.start()
-
-    # -- frame source ----------------------------------------------------------------------
-
-    def _spawn(self) -> None:
-        url = str(self._source)
-        if "?" not in url and url.startswith("udp://"):
-            url += "?fifo_size=5000000&overrun_nonfatal=1"
-        w, h = self._size
-        cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "fatal",  # fatal: hides the harmless mid-GOP "non-existing PPS"
-            "-fflags", "nobuffer", "-flags", "low_delay",
-            "-probesize", "100000", "-analyzeduration", "500000",
-            "-i", url, "-vf", f"scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
-        ]  # fmt: skip
-        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-
-    def _restart(self) -> None:
-        self._last_restart = time.monotonic()
-        old = self._proc
-        if old is not None:
-            old.kill()  # the reader's blocked read then returns short and it picks up the new process
-            old.wait()
-        self._spawn()
-
-    def _read_loop(self) -> None:
-        w, h = self._size
-        n = w * h * 3
-        while not self._stop:
-            if self._ffmpeg:
-                proc = self._proc
-                data = proc.stdout.read(n) if proc is not None and proc.stdout is not None else b""
-                if len(data) == n:
-                    self._frame = np.frombuffer(data, np.uint8).reshape(h, w, 3).copy()
-                    self._last_frame_t, self._count = time.monotonic(), self._count + 1
-                else:
-                    time.sleep(0.05)  # EOF: ffmpeg exited or is being restarted
-            else:
-                ok, frame = self._cap.read()  # type: ignore[union-attr]
-                if ok:
-                    self._frame, self._last_frame_t, self._count = frame, time.monotonic(), self._count + 1
-                else:
-                    time.sleep(0.01)
-
-    def _next_frame(self) -> np.ndarray:
-        """The newest frame not yet processed. Blocks (warning once) while the camera is silent."""
-        while True:
-            if self._count != self._seen and self._frame is not None:
-                self._seen = self._count
-                if self._stalled:
-                    print("camera frames resumed")
-                    self._stalled = False
-                return self._frame
-            now = time.monotonic()
-            if now - self._last_frame_t > self._stall_s:
-                if not self._stalled:
-                    print(f"WARNING: no camera frame for {self._stall_s:.0f} s; not triggering until it recovers")
-                    self._stalled = True
-                if self._ffmpeg and now - self._last_restart > self._stall_s:
-                    print("restarting the video reader")
-                    self._restart()
-            time.sleep(0.005)
-
-    # -- detection -------------------------------------------------------------------------
-
-    def _boxes(self, frame: np.ndarray) -> List[Tuple[int, int, int, int]]:
-        """Person boxes (x0, y0, x1, y1) in pixels."""
-        if self._yolo is not None:
-            res = self._yolo.predict(frame, classes=[0], conf=self._conf, verbose=False)[0]
-            return [tuple(int(v) for v in b) for b in res.boxes.xyxy.cpu().numpy()]  # type: ignore[misc]
-        scale = 480.0 / frame.shape[0]
-        small = self._cv2.resize(frame, None, fx=scale, fy=scale)
-        found, _ = self._hog.detectMultiScale(small, winStride=(8, 8), padding=(8, 8), scale=1.05)  # type: ignore[union-attr]
-        return [(int(x / scale), int(y / scale), int((x + w) / scale), int((y + h) / scale)) for x, y, w, h in found]
-
-    def _person_present(self, frame: np.ndarray) -> bool:
-        boxes = self._boxes(frame)
-        # A tall box means the person is close to the camera, i.e. actually at the table.
-        ok = [b for b in boxes if (b[3] - b[1]) / frame.shape[0] >= self._min_h]
-        if self._preview:
-            frame = frame.copy()
-            for x0, y0, x1, y1 in boxes:
-                good = (x0, y0, x1, y1) in ok
-                self._cv2.rectangle(frame, (x0, y0), (x1, y1), (0, 255, 0) if good else (0, 165, 255), 2)
-            self._cv2.imshow("person trigger", frame)
-            self._cv2.waitKey(1)
-        return bool(ok)
-
-    def wait(self) -> bool:
-        seen = 0
-        while True:
-            seen = seen + 1 if self._person_present(self._next_frame()) else 0
-            if seen >= self._confirm:
-                return True
-
-    def wait_clear(self) -> None:
-        """Return once no person has been in view for ``clear_s`` seconds, so one person cannot trigger twice."""
-        clear_since: Optional[float] = None
-        while True:
-            if self._person_present(self._next_frame()):
-                clear_since = None
-            else:
-                clear_since = clear_since if clear_since is not None else time.monotonic()
-                if time.monotonic() - clear_since >= self._clear_s:
-                    return
-
-    def close(self) -> None:
-        self._stop = True
-        if self._proc is not None:
-            self._proc.kill()
-            self._proc.wait()
-        self._reader.join(timeout=1.0)
-        if self._cap is not None and not self._reader.is_alive():  # releasing under a blocked read() can crash
-            self._cap.release()
-        if self._preview:
-            self._cv2.destroyAllWindows()
-
-
-# --------------------------------------------------------------------------------------
-# Execution
-# --------------------------------------------------------------------------------------
-
-
-def play(robot: Robot, traj: PlannedTrajectory, on_step=None) -> None:  # noqa: ANN001
-    """Stream the trajectory at its own rate. Absolute-time pacing so a slow tick does not stretch the motion."""
-    t0 = time.monotonic()
-    for i, cmd in enumerate(traj.q):
-        robot.command_joint_pos(cmd)
-        if on_step is not None:
-            on_step(i, cmd)
-        delay = t0 + (i + 1) * traj.dt - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
-
-
-def ramp_to(robot: Robot, target: np.ndarray, seconds: float, hz: float = 50.0) -> None:
-    """Joint-space min-jerk move from wherever the robot is to ``target`` (arm + gripper)."""
-    start = np.array(robot.get_joint_pos(), dtype=float)
-    n = max(int(seconds * hz), 2)
-    for si in _min_jerk(np.linspace(0.0, 1.0, n + 1)[1:]):
-        robot.command_joint_pos(start + si * (target - start))
-        time.sleep(1.0 / hz)
 
 
 PARK_SEED = np.array([0.0, 0.2, 0.3, 0.1, 0.0, 0.0])
@@ -1097,7 +583,7 @@ def _serve(
             robot.close()
 
 
-def main(args: Args) -> None:
+def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
     logging.basicConfig(level=logging.WARNING)
     arm = ArmType.YAM
     gripper = GripperType(args.gripper)
@@ -1139,7 +625,3 @@ def main(args: Args) -> None:
         if gopro is not None:
             gopro.stop()
             print("GoPro stream stopped")
-
-
-if __name__ == "__main__":
-    main(tyro.cli(Args))

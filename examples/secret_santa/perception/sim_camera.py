@@ -16,6 +16,7 @@ from typing import Optional, Tuple
 
 import mujoco
 import numpy as np
+from core.physics import HandoverPhysics
 
 from i2rt.camera.camera import CameraFrame
 
@@ -72,3 +73,34 @@ class SimPersonOracle:
             return None
         box = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
         return box if (box[3] - box[1]) / ids.shape[0] >= self._min_h else None
+
+
+class SimWaitForPerson:
+    """Gate for ``HandoverPhysics.run``: the wrist camera watches until a person has been seen ``confirm`` checks
+    in a row. The stand-in person appears ``arrives_s`` seconds in (negative = never). ``box`` and ``seen`` hold the
+    latest detection for the GIF overlay."""
+
+    def __init__(
+        self,
+        sim: HandoverPhysics,
+        oracle: SimPersonOracle,
+        arrives_s: float,
+        detect_hz: float = 5.0,
+        confirm: int = 3,
+    ) -> None:
+        self._sim, self._oracle = sim, oracle
+        self._arrives, self._period, self._confirm = arrives_s, 1.0 / detect_hz, confirm
+        self._next, self._streak = 0.0, 0
+        self.box: Optional[Tuple[int, int, int, int]] = None
+        self.detected_at: Optional[float] = None
+
+    def __call__(self, t: float) -> bool:
+        self._sim.set_person_visible(0.0 <= self._arrives <= t)
+        if t >= self._next:
+            self._next = t + self._period
+            self.box = self._oracle.detect()
+            self._streak = self._streak + 1 if self.box else 0
+        if self._streak >= self._confirm:
+            self.detected_at = t
+            return True
+        return False

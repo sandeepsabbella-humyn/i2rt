@@ -6,11 +6,11 @@ segment is sampled at 50 Hz, solved with `Kinematics.ik` (warm-started, so one I
 offline, then streamed through `robot.command_joint_pos`.
 
 ```bash
-python examples/secret_santa/gift_handover.py --dry-run                           # plan + validate, nothing moves
-python examples/secret_santa/gift_handover.py --physics --trigger now --video out.gif   # dynamic sim, headless
-python examples/secret_santa/gift_handover.py --physics --viewer --trigger now    # same, live MuJoCo window
-python examples/secret_santa/gift_handover.py --sim --trigger enter               # kinematic SimRobot (no scene)
-python examples/secret_santa/gift_handover.py --channel can0 --trigger camera --camera-source 0   # hardware
+python examples/secret_santa/runner.py gift-handover --dry-run                           # plan + validate, nothing moves
+python examples/secret_santa/runner.py gift-handover --physics --trigger now --video out.gif   # dynamic sim, headless
+python examples/secret_santa/runner.py gift-handover --physics --viewer --trigger now    # same, live MuJoCo window
+python examples/secret_santa/runner.py gift-handover --sim --trigger enter               # kinematic SimRobot (no scene)
+python examples/secret_santa/runner.py gift-handover --channel can0 --trigger camera --camera-source 0   # hardware
 ```
 
 ## Quick start: reproduce the reference run
@@ -23,11 +23,11 @@ uv venv --python 3.11 && source .venv/bin/activate
 uv pip install -e .                       # pure Python install is enough (no compiler)
 
 # 1. plan and validate only (about 10 s); prints the plan check and exits 0
-python examples/secret_santa/gift_handover.py --dry-run
+python examples/secret_santa/runner.py gift-handover --dry-run
 
 # 2. the full dynamic run with the simulated wrist camera as the trigger (about 1 min); writes a GIF and the
 #    wrist-camera frames. Headless machines need MUJOCO_GL=egl.
-MUJOCO_GL=egl python examples/secret_santa/gift_handover.py --physics --trigger sim \
+MUJOCO_GL=egl python examples/secret_santa/runner.py gift-handover --physics --trigger sim \
     --video run.gif --snaps run_frames
 ```
 
@@ -42,7 +42,7 @@ the run exits 0.
 To start from your own webcam instead (needs `pip install ultralytics`, see the trigger section below):
 
 ```bash
-MUJOCO_GL=egl python examples/secret_santa/gift_handover.py --physics --trigger camera --detector yolo --video run.gif
+MUJOCO_GL=egl python examples/secret_santa/runner.py gift-handover --physics --trigger camera --detector yolo --video run.gif
 ```
 
 Headless rendering needs `MUJOCO_GL=egl`.
@@ -71,7 +71,7 @@ gift's centre of mass.
 ## Physics demo (`--physics`)
 
 `SimRobot` only sets joint angles, so `--physics` runs a real dynamic MuJoCo simulation
-([handover_scene.py](handover_scene.py)): a table with legs and floor, a stand-in person (visual only), blue/green
+([core/physics.py](core/physics.py)): a table with legs and floor, a stand-in person (visual only), blue/green
 markers for pick and drop, and a physical 4x4x6 cm, 60 g gift. The arm is driven like the hardware: per joint
 `tau = kp (q* - q) + kd (dq* - dq) + gravity`, with the YAM's own kp/kd and gravity from the model *without* the
 gift, so the payload is an unmodelled disturbance. It then prints tracking error and a delivery verdict
@@ -181,12 +181,12 @@ One camera: a GoPro on the **wrist**, looking along the approach axis. The arm w
 no motion, a person means the handover.
 
 **In sim** (`--physics --trigger sim`): MuJoCo has a `wrist_cam` on the gripper (70 degree pinhole, 10 cm behind the
-fingertips). [sim_camera.py](sim_camera.py)'s `SimCamera` renders it behind the repo's `Camera` protocol, like
+fingertips). [perception/sim_camera.py](perception/sim_camera.py)'s `SimCamera` renders it behind the repo's `Camera` protocol, like
 `MFCamera`. The stand-in person is hidden until `--person-arrives-s` (negative = never); the wait gives up after
 `--wait-timeout-s` with no handover. The GIF shows the wrist view with the detection box in a corner.
 
 ```bash
-MUJOCO_GL=egl python examples/secret_santa/gift_handover.py --physics --trigger sim --video out.gif
+MUJOCO_GL=egl python examples/secret_santa/runner.py gift-handover --physics --trigger sim --video out.gif
 ```
 
 Limit: the person is a capsule figure that real detectors will not recognise, so `SimPersonOracle` finds them in
@@ -209,7 +209,7 @@ height, a proxy for "at the table". `--preview` shows the camera with the boxes 
 
 ```bash
 # camera on USB-C (data cable), USB mode = "GoPro Connect" (the default); needs ffmpeg on PATH
-MUJOCO_GL=egl python examples/secret_santa/gift_handover.py --gopro --detector yolo --physics
+MUJOCO_GL=egl python examples/secret_santa/runner.py gift-handover --gopro --detector yolo --physics
 ```
 
 `--gopro` finds the camera on its USB network link (it shows up as `172.2X.1YZ.51`; override with `--gopro-ip`), asks it

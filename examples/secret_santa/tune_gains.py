@@ -26,8 +26,9 @@ from typing import Dict, List, Literal, Tuple
 import mujoco
 import numpy as np
 import tyro
-from gift_handover import Args, make_sim, plan_handover
-from handover_scene import ARM_DOFS, MIT_KD_MAX, MIT_KP_MAX, summarize
+from core.constants import ARM_DOFS, MIT_KD_MAX, MIT_KP_MAX
+from core.physics import summarize
+from tasks.gift_handover import Args, make_sim, plan_handover
 
 from i2rt.motor_drivers.utils import MotorType
 from i2rt.robots.utils import ArmType, _load_arm_config
