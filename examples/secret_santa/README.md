@@ -21,7 +21,9 @@ python examples/secret_santa/runner.py gift-handover-piper --physics --trigger n
 ```
 
 The same task on the Piper (`i2rt/robot_models/arm/agileX_piper/`), with defaults sized to its shorter reach. It is
-driven by the model's own position actuators, so the `--control.*` gains do not apply, and it needs `--physics`
+driven by the model's own position actuators (with the target led ahead by `kv/kp` times the planned joint velocity, so
+it tracks like the YAM's PD law instead of lagging: about 5 mm tool-tip RMS), so the `--control.*` gains do not apply,
+and it needs `--physics`
 until a hardware driver exists.
 
 **Assumption:** the Piper's joint limits (and actuator gains and force ranges) are taken from the Menagerie XML as

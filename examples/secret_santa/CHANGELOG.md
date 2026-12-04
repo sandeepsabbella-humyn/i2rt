@@ -48,7 +48,7 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   because the file is the vendor's reference and the real arm will be commanded in position mode. The demo's own
   torque PD (`ControlMode.TORQUE_PD`, the YAM's MIT mode) is not used for it, so `--control.*` gains, `--control.ki`
   and torque clipping do not apply to the Piper. The report's torque column is the actuator force over its
-  `forcerange`. Expect looser tracking than the YAM (about 20 mm tool-tip RMS with the soft wrist gains).
+  `forcerange`. The demo adds one term to the commanded target, see **Fixed**.
 - `runner.py`: one entry point, `python runner.py <scenario> [options]`. A scenario is a module in `tasks/` that
   exposes `run(args)`; it is registered in `SCENARIOS`. `gift-handover` is the first.
 - `core/recording.py` (`VideoRecorder`, `SnapshotRecorder`) and `core/report.py` replace the 180-line
@@ -96,6 +96,15 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 - `HandoverPhysics.plan_contact_monitor` is now public (it was reached through a private attribute).
 
 ### Fixed
+- **Piper tracking lagged the plan by `kv/kp` times each joint's speed.** A MuJoCo position actuator applies
+  `kp (target - q) - kv q_dot`: it damps motion but does not know the target is moving. The YAM's controller does
+  (`kp (q* - q) + kd (q_dot* - q_dot)`). The Piper's commands now carry the missing term,
+  `target = q* + (kv / kp) q_dot*`, with `kp` and `kv` read from the model's actuators, so the XML gains are
+  unchanged and the law matches the YAM's. Tool-tip tracking went from 20.4 mm RMS (46.6 mm max) to 5.1 mm
+  (7.9 mm max), the wrist joints from about 6 and 4.4 degrees RMS to 1.35 and 1.1, and the gift now lands 7-8 mm
+  from the drop point on both arms of the dual scenario (before: 6 and 14 mm, the second being a lag effect). The
+  YAM, and its 2.6 mm, are untouched. A 2.7 mm difference in where the gift sits in the gripper after the grasp
+  between the two mirrored arms remains unexplained; it is not tracking and not tool tilt.
 - `IKPlanner` named `waypoint.pos` in an error message (a field renamed in the clean-code pass); it now reports
   `waypoint.position`.
 - `--checks.*` flags did not exist after the package split: `CheckConfig` lost its `@dataclass` decorator in the move.

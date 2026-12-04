@@ -133,6 +133,9 @@ class ArmController:
         assert profile.gripper_actuator_name is not None
         self._gripper_actuator_id = model.actuator(self.station.name(profile.gripper_actuator_name)).id
         self.joint_torque_limits = model.actuator_forcerange[self._arm_actuator_ids, 1].copy()
+        stiffness = model.actuator_gainprm[self._arm_actuator_ids, 0]
+        damping = -model.actuator_biasprm[self._arm_actuator_ids, 2]
+        self._velocity_lead_seconds = damping / stiffness
 
     def reset_load_statistics(self, physics_timestep_seconds: float) -> None:
         delay_step_count = round((self.control.latency_seconds or 0.0) / physics_timestep_seconds)
@@ -184,7 +187,9 @@ class ArmController:
         physics_timestep_seconds: float,
     ) -> None:
         if self.uses_position_actuators:
-            self._apply_position_actuators(data, desired_joint_positions, desired_gripper_command)
+            self._apply_position_actuators(
+                data, desired_joint_positions, desired_joint_velocities, desired_gripper_command
+            )
         else:
             self._apply_torque_pd(
                 data,
@@ -240,11 +245,21 @@ class ArmController:
             )
 
     def _apply_position_actuators(
-        self, data: mujoco.MjData, desired_joint_positions: np.ndarray, desired_gripper_command: float
+        self,
+        data: mujoco.MjData,
+        desired_joint_positions: np.ndarray,
+        desired_joint_velocities: np.ndarray,
+        desired_gripper_command: float,
     ) -> None:
         """Command the model's position actuators. The second finger follows the first through the model's own
-        equality constraint, as it does on the real gripper."""
-        data.ctrl[self._arm_actuator_ids] = desired_joint_positions
+        equality constraint, as it does on the real gripper.
+
+        A MuJoCo position actuator applies ``kp (target - q) - kv q_dot``: it damps motion but does not know the
+        target is moving, so a joint lags by ``kv / kp`` times its speed. Shifting the target ahead by that lead gives
+        ``kp (q* - q) + kv (q_dot* - q_dot)``, the same law the YAM's controller runs."""
+        data.ctrl[self._arm_actuator_ids] = (
+            desired_joint_positions + self._velocity_lead_seconds * desired_joint_velocities
+        )
         data.ctrl[self._gripper_actuator_id] = self.finger_target(0, desired_gripper_command)
         arm_actuator_forces = data.actuator_force[self._arm_actuator_ids]
         self.peak_torque_utilisation = np.maximum(
