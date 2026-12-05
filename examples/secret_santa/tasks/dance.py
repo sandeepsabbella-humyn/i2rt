@@ -20,6 +20,7 @@ import tyro
 from core.arm_profile import ArmProfile, get_arm_profile
 from core.choreography import POSE_SIZE, ROLE_COUNT, Move, Segment, Wave, assemble
 from core.contact_checks import CheckConfig
+from core.dual_hardware import HardwareOptions, require_yam, run_on_hardware
 from core.physics import ControlConfig, HandoverPhysics, TrackingLog
 from core.planning import IKPlanner, PlannedTrajectory, PlannerConfig
 from core.recording import VideoRecorder, point_overview_camera
@@ -165,6 +166,8 @@ class DanceArgs:
     """Only the control rate and the joint-speed limit are used. Looser than the handover's 1.5 rad/s: it is a show."""
     control: ControlConfig = field(default_factory=ControlConfig)
     checks: CheckConfig = field(default_factory=CheckConfig)
+    hardware: HardwareOptions = field(default_factory=HardwareOptions)
+    """Real arms (--hardware.enabled): both start together when you press Enter."""
 
 
 @dataclass
@@ -325,6 +328,15 @@ def run(args: Annotated[DanceArgs, tyro.conf.arg(name="")]) -> None:
     print("plan check: no self, table, arm-to-arm or prop contacts")
     if args.dry_run:
         return
+    if args.hardware.enabled:
+        require_yam(args.arm_type)
+        completed = run_on_hardware(
+            args.hardware,
+            GripperType(args.gripper),
+            [trajectory.joint_positions for trajectory in pair.trajectories],
+            pair.trajectories[0].timestep_seconds,
+        )
+        raise SystemExit(0 if completed else 1)
     raise SystemExit(0 if run_physics(args, simulation, pair) else 1)
 
 

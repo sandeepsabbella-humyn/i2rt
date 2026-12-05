@@ -1,0 +1,207 @@
+"""Two real YAMs, each on its own CAN bus, driven through planned trajectories on one clock.
+
+Arm A (at +y) is the first channel and arm B (at -y) the second. Every scenario that runs on hardware goes through
+``run_on_hardware``: open both robots, ramp both to the first pose of their plan, wait for the operator's Enter, play
+both plans in lock-step, and return both to that pose before closing (``close()`` zeroes torque and the arm sags).
+"""
+
+import time
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Callable, Deque, Iterator, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from core.planning import min_jerk
+from i2rt.robots.get_robot import get_yam_robot
+from i2rt.robots.robot import Robot
+from i2rt.robots.utils import ArmType, GripperType
+
+PARK_RAMP_SECONDS = 3.0
+RETREAT_GRIPPER_OPEN_SECONDS = 1.0
+RAMP_RATE_HZ = 50.0
+
+
+class GripNotConfirmed(RuntimeError):
+    """The arms reached the grip barrier and the grippers never settled on the object."""
+
+
+@dataclass
+class GripCheck:
+    """What 'closed on the object' means for a real gripper, which reports one position per arm.
+
+    The jaws must have stopped short of fully closed (something is between them) and stayed still. Unlike the
+    simulation, a real gripper cannot say that both fingers touch, only that the jaws have stalled.
+    """
+
+    closed_margin: float = 0.05
+    """The gripper position (0 = fully closed, 1 = open) must stay above this: at 0 the jaws closed on nothing."""
+    settle_seconds: float = 0.3
+    motion_tolerance: float = 0.005
+    """The gripper position may move at most this much over ``settle_seconds``."""
+
+
+@dataclass
+class HardwareOptions:
+    enabled: bool = False
+    """Drive real arms over CAN instead of simulating. Arm A is the first channel, arm B the second."""
+    channels: Tuple[str, str] = ("can0", "can1")
+    sim_robots: bool = False
+    """With --hardware.enabled: use kinematic SimRobots instead of the CAN bus, to rehearse this code path."""
+    playback_slowdown: float = 1.0
+    """Play the plan this many times slower (2 = half speed). Use 2 or more for the first run."""
+    grip_check: GripCheck = field(default_factory=GripCheck)
+
+
+@dataclass
+class GripBarrier:
+    trajectory_index: int
+    """Row at which both arms wait."""
+    condition: Callable[[], bool]
+    timeout_seconds: float = 5.0
+
+
+def require_yam(arm_type: str) -> None:
+    if arm_type != "yam":
+        raise SystemExit(f"--hardware.enabled drives YAM arms only; there is no {arm_type} driver in this demo")
+
+
+def ramp_together(robots: Sequence[Robot], targets: Sequence[np.ndarray], seconds: float) -> None:
+    """Joint-space min-jerk move of every robot, on one clock, from wherever each is to its target."""
+    starts = [np.array(robot.get_joint_pos(), dtype=float) for robot in robots]
+    sample_count = max(int(seconds * RAMP_RATE_HZ), 2)
+    for progress in min_jerk(np.linspace(0.0, 1.0, sample_count + 1)[1:]):
+        for robot, start, target in zip(robots, starts, targets, strict=True):
+            robot.command_joint_pos(start + progress * (np.asarray(target, dtype=float) - start))
+        time.sleep(1.0 / RAMP_RATE_HZ)
+
+
+def play_together(
+    robots: Sequence[Robot],
+    trajectories: Sequence[np.ndarray],
+    timestep_seconds: float,
+    playback_slowdown: float = 1.0,
+    barrier: Optional[GripBarrier] = None,
+) -> None:
+    """Stream every trajectory (T x 7) at the same instant, one row per ``timestep_seconds * playback_slowdown``.
+
+    With a ``barrier``, both arms hold the barrier row until its condition is true, then carry on from that row, so
+    nothing is skipped. Raises ``GripNotConfirmed`` if the condition stays false for the barrier's timeout. The
+    schedule is absolute, so a slow tick does not stretch the motion.
+    """
+    row_count = len(trajectories[0])
+    assert all(len(trajectory) == row_count for trajectory in trajectories), "the arms' plans must be the same length"
+    pace_seconds = timestep_seconds * playback_slowdown
+    start_time, held_seconds, barrier_passed = time.monotonic(), 0.0, barrier is None
+    row = 0
+    while row < row_count:
+        for robot, trajectory in zip(robots, trajectories, strict=True):
+            robot.command_joint_pos(trajectory[row])
+        if barrier is not None and not barrier_passed and row == barrier.trajectory_index:
+            if barrier.condition():
+                barrier_passed = True
+            elif held_seconds >= barrier.timeout_seconds:
+                raise GripNotConfirmed(f"grip not confirmed after {barrier.timeout_seconds:.1f} s")
+            else:
+                held_seconds += pace_seconds
+                time.sleep(max(start_time + held_seconds + row * pace_seconds - time.monotonic(), 0.0))
+                continue
+        row += 1
+        delay = start_time + held_seconds + row * pace_seconds - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+
+
+def retreat_along_plan(
+    robots: Sequence[Robot],
+    trajectories: Sequence[np.ndarray],
+    from_row: int,
+    timestep_seconds: float,
+    playback_slowdown: float = 1.0,
+) -> None:
+    """Open the grippers where they are, then walk each arm back along its own checked path to the first row."""
+    open_commands = [np.append(trajectory[from_row][:-1], 1.0) for trajectory in trajectories]
+    ramp_together(robots, open_commands, RETREAT_GRIPPER_OPEN_SECONDS)
+    reversed_trajectories = [trajectory[from_row::-1].copy() for trajectory in trajectories]
+    for reversed_trajectory in reversed_trajectories:
+        reversed_trajectory[:, -1] = 1.0
+    play_together(robots, reversed_trajectories, timestep_seconds, playback_slowdown)
+
+
+class GripMonitor:
+    """Decides, from each gripper's recent positions, whether every jaw set has stopped on the object."""
+
+    def __init__(self, robots: Sequence[Robot], grip_check: GripCheck) -> None:
+        self.robots = robots
+        self.grip_check = grip_check
+        self._history: List[Deque[Tuple[float, float]]] = [deque() for _ in robots]
+
+    def __call__(self) -> bool:
+        now = time.monotonic()
+        settled = []
+        for robot, history in zip(self.robots, self._history, strict=True):
+            history.append((now, float(np.asarray(robot.get_joint_pos())[-1])))
+            while len(history) > 1 and history[1][0] <= now - self.grip_check.settle_seconds:
+                history.popleft()  # keeps the newest sample at least one window old as the anchor
+            positions = [position for _, position in history]
+            has_seen_long_enough = now - history[0][0] >= self.grip_check.settle_seconds
+            is_still = max(positions) - min(positions) <= self.grip_check.motion_tolerance
+            settled.append(has_seen_long_enough and is_still and positions[-1] > self.grip_check.closed_margin)
+        return all(settled)
+
+
+@contextmanager
+def open_robots(options: HardwareOptions, gripper: GripperType) -> Iterator[List[Robot]]:
+    robots: List[Robot] = []
+    try:
+        for channel in options.channels:
+            robots.append(
+                get_yam_robot(
+                    channel=channel,
+                    arm_type=ArmType.YAM,
+                    gripper_type=gripper,
+                    sim=options.sim_robots,
+                    zero_gravity_mode=False,
+                )
+            )
+        yield robots
+    finally:
+        for robot in robots:
+            robot.close()
+
+
+def run_on_hardware(
+    options: HardwareOptions,
+    gripper: GripperType,
+    trajectories: Sequence[np.ndarray],
+    timestep_seconds: float,
+    needs_grip_confirmation: bool = False,
+    barrier_row: Optional[int] = None,
+) -> bool:
+    """Run both plans on the arms; True if the run completed. Every plan starts and ends at the same pose, which is
+    where the arms are ramped to first and returned to last."""
+    rest_commands = [trajectory[0] for trajectory in trajectories]
+    with open_robots(options, gripper) as robots:
+        barrier = None
+        if needs_grip_confirmation:
+            assert barrier_row is not None
+            condition = (lambda: True) if options.sim_robots else GripMonitor(robots, options.grip_check)
+            barrier = GripBarrier(barrier_row, condition)
+        completed = False
+        try:
+            ramp_together(robots, rest_commands, PARK_RAMP_SECONDS)
+            input(
+                f"Both arms are at their first pose on {options.channels}. Clear the workspace, hand on the power "
+                "switch. Press Enter to start (Ctrl-C stops and parks): "
+            )
+            play_together(robots, trajectories, timestep_seconds, options.playback_slowdown, barrier)
+            completed = True
+        except GripNotConfirmed as failure:
+            print(f"FAIL: {failure}; opening the grippers and backing out along the plan")
+            retreat_along_plan(robots, trajectories, barrier_row or 0, timestep_seconds, options.playback_slowdown)
+        except KeyboardInterrupt:
+            print("interrupted; returning to the first pose")
+        finally:
+            ramp_together(robots, rest_commands, PARK_RAMP_SECONDS)
+    return completed

@@ -17,6 +17,7 @@ import numpy as np
 import tyro
 from core.arm_profile import ArmProfile
 from core.contact_checks import CheckConfig
+from core.dual_hardware import HardwareOptions, require_yam, run_on_hardware
 from core.physics import ControlConfig, HandoverPhysics, TrackingLog, summarize
 from core.planning import PlannedTrajectory, PlannerConfig
 from core.recording import VideoRecorder, point_overview_camera
@@ -64,6 +65,8 @@ class DualArgs:
     planner: PlannerConfig = field(default_factory=PlannerConfig)
     control: ControlConfig = field(default_factory=ControlConfig)
     checks: CheckConfig = field(default_factory=CheckConfig)
+    hardware: HardwareOptions = field(default_factory=HardwareOptions)
+    """Real arms (--hardware.enabled): both start together when you press Enter; the cameras are not used."""
 
 
 @dataclass
@@ -260,6 +263,15 @@ def run(args: Annotated[DualArgs, tyro.conf.arg(name="")]) -> None:
         raise SystemExit(1)
     if args.dry_run:
         return
+    if args.hardware.enabled:
+        require_yam(args.arm_type)
+        completed = run_on_hardware(
+            args.hardware,
+            GripperType(args.gripper),
+            [trajectory.joint_positions for trajectory in pair.trajectories],
+            pair.trajectories[0].timestep_seconds,
+        )
+        raise SystemExit(0 if completed else 1)
     raise SystemExit(0 if run_physics(args, simulation, pair) else 1)
 
 

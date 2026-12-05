@@ -6,6 +6,22 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **Real YAMs for the dual handover, the dance and the cooperative lift** (`core/dual_hardware.py`, `--hardware.enabled`
+  on `dual-gift-handover`, `dance` and `cooperative-lift`). Two arms on two CAN buses (`--hardware.channels can0 can1`:
+  arm A at +y first, arm B at -y second), one process, one clock.
+  - `run_on_hardware`: open both robots (`get_yam_robot`, which runs the startup motor checks), ramp both to the first
+    pose of their plan, wait for **Enter** (one keypress starts both arms; the cameras are not used), play both plans
+    row by row on an absolute schedule, then ramp both back to that pose before `close()`. Ctrl-C does the same.
+  - `--hardware.playback-slowdown` plays the same plan N times slower (use 2 or more on the first run).
+  - **Grip barrier on hardware** (cooperative lift): both arms hold the last close-step row until each gripper has
+    stopped short of fully closed (`GripCheck`: position above 0.05, moving less than 0.005 over 0.3 s). A real
+    gripper reports one position, so "both fingers touch" from the simulation becomes "the jaws stalled on something".
+    If it never settles (5 s), both grippers open and both arms walk back along the plan's own checked path.
+  - `--hardware.sim-robots` rehearses the same code path with kinematic `SimRobot`s (no CAN bus, grip check skipped).
+  - YAM only: `--hardware.enabled` with a Piper variant exits with a message. Not tested on real arms yet; the
+    first ramp to the first pose is joint-space and not collision-checked.
+
+### Added
 - **Two arms lift one packet together: `cooperative-lift` and `cooperative-lift-piper`**
   (`tasks/cooperative_lift.py`). Simulation only. Both grippers point down and grip opposite ends of one
   30 x 6 x 3 cm rigid packet (150 g, a stand-in for a zippered pouch) lying across the arms (long axis along Y,

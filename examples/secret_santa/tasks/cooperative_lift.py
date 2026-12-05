@@ -24,6 +24,7 @@ import tyro
 from core.arm_profile import ArmProfile
 from core.constants import ARM_DOFS
 from core.contact_checks import CheckConfig
+from core.dual_hardware import HardwareOptions, require_yam, run_on_hardware
 from core.physics import ControlConfig, GripBarrierTimeout, HandoverPhysics, TrackingLog, summarize
 from core.planning import IKPlanner, PlannedTrajectory, PlannerConfig
 from core.recording import VideoRecorder, point_overview_camera
@@ -31,6 +32,7 @@ from core.scene import SceneConfig
 from core.station import ArmStation
 from scipy.spatial.transform import Rotation
 
+from i2rt.robots.utils import GripperType
 from tasks.dual_gift_handover import (
     ARM_LABELS,
     ARM_PREFIXES,
@@ -75,6 +77,8 @@ class CooperativeArgs:
     planner: PlannerConfig = field(default_factory=PlannerConfig)
     control: ControlConfig = field(default_factory=ControlConfig)
     checks: CheckConfig = field(default_factory=CheckConfig)
+    hardware: HardwareOptions = field(default_factory=HardwareOptions)
+    """Real arms (--hardware.enabled): lift-off waits until both grippers have stopped short of fully closed."""
 
 
 @dataclass
@@ -288,6 +292,17 @@ def run(args: Annotated[CooperativeArgs, tyro.conf.arg(name="")]) -> None:
         raise SystemExit(1)
     if args.dry_run:
         return
+    if args.hardware.enabled:
+        require_yam(args.arm_type)
+        completed = run_on_hardware(
+            args.hardware,
+            GripperType(args.gripper),
+            [trajectory.joint_positions for trajectory in plan.trajectories],
+            plan.trajectories[0].timestep_seconds,
+            needs_grip_confirmation=True,
+            barrier_row=plan.barrier_index,
+        )
+        raise SystemExit(0 if completed else 1)
     raise SystemExit(0 if run_physics(args, simulation, plan) else 1)
 
 

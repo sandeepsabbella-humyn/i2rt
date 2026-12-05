@@ -70,6 +70,25 @@ along X and put it down unturned. The run passes when the packet arrives within 
 collisions. `--packet.pick-x`, `--packet.drop-x`, `--packet.size` and `--base-spacing` set the layout; the Piper's
 defaults are closer in because its top-down reach is shorter.
 
+### Real YAMs for the two-arm scenarios (not yet tested on hardware)
+
+Arm A stands at `y = +d`, arm B at `y = -d`, both at `x = 0` on the table surface, both facing +X, with `d` = half the
+`--base-spacing` (0.30 m for the cooperative lift, 0.40 m for the dual handover and the dance). Measure between the two
+joint-1 axes. Arm A on `can0`, arm B on `can1`.
+
+```bash
+# rehearse the code path with kinematic robots first (no CAN bus); press Enter when asked
+python examples/secret_santa/runner.py cooperative-lift --hardware.enabled --hardware.sim-robots
+# real arms, first run at half speed
+python examples/secret_santa/runner.py cooperative-lift --hardware.enabled --hardware.playback-slowdown 2
+python examples/secret_santa/runner.py dual-gift-handover --hardware.enabled --hardware.playback-slowdown 2
+python examples/secret_santa/runner.py dance --hardware.enabled --hardware.playback-slowdown 2
+```
+
+Each run plans and collision-checks first and refuses on a failure. Then both arms ramp over 3 s to the plan's first pose
+(joint-space, **not** collision-checked: start both from a clear pose), and wait for Enter. Hand on the power switch.
+The default positions are the simulation's: place the packet or gifts exactly where the run prints them.
+
 ## Quick start: reproduce the reference run
 
 No hardware, camera or GPU needed.
