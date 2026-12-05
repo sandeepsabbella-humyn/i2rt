@@ -126,6 +126,9 @@ class _ArmRun:
     noise: Optional[WrenchNoise]
     start_tick: Optional[int] = None
     timed_out: bool = False
+    hold_index: Optional[int] = None
+    """Row of the reference at which the arm waits for the grip barrier."""
+    is_holding: bool = False
 
     def has_started(self) -> bool:
         return self.start_tick is not None
@@ -139,6 +142,10 @@ class _ArmRun:
 
     def is_settled(self, tick: int) -> bool:
         return self.timed_out or (self.has_started() and not self.is_running(tick))
+
+
+class GripBarrierTimeout(RuntimeError):
+    """The arms reached the barrier but the grip was not confirmed in time."""
 
 
 class HandoverPhysics:
@@ -161,6 +168,8 @@ class HandoverPhysics:
         self.wrench = np.zeros(6)
         """The disturbance applied on the latest physics step to the first arm (world frame), for drawing."""
         self.plan_contact_monitors: List[ContactMonitor] = []
+        self.barrier_wait_seconds = 0.0
+        """How long the last run held every arm at the grip barrier."""
 
     @property
     def profile(self) -> ArmProfile:
@@ -329,6 +338,9 @@ class HandoverPhysics:
         frame_period_seconds: float = 1 / 30,
         gates: Optional[Sequence[Optional[Callable[[float], bool]]]] = None,
         gate_timeout_seconds: float = 60.0,
+        barrier_trajectory_indices: Optional[Sequence[int]] = None,
+        barrier_condition: Optional[Callable[[], bool]] = None,
+        barrier_timeout_seconds: float = 5.0,
     ) -> List[Optional[TrackingLog]]:
         """Track one trajectory per arm (T x 7: six joints then the 0..1 gripper command, one sample every
         ``timestep_seconds``). Returns one log per arm, or None for an arm that never started.
@@ -336,6 +348,11 @@ class HandoverPhysics:
         Each arm may have a ``gate``: it holds its first pose (the look pose) and starts its trajectory only once
         ``gate(t)`` returns True; ``t`` is the simulated time since the run began. An arm whose gate has not opened
         after ``gate_timeout_seconds`` never starts. Raises ``TimeoutError`` if no arm started.
+
+        A grip barrier makes arms wait for each other: each arm stops advancing at its
+        ``barrier_trajectory_indices`` row (every arm at once, in the trajectory's own indexing) and resumes only once
+        every arm has reached it and ``barrier_condition()`` holds. The hold is not logged, so the logs stay in plan
+        time. Raises ``GripBarrierTimeout`` if the condition is still false after ``barrier_timeout_seconds``.
         """
         import time
 
@@ -350,6 +367,9 @@ class HandoverPhysics:
         wrench_square_sums = [np.zeros(6) for _ in arm_runs]
         step_counts = [0] * len(arm_runs)
         tick, elapsed_seconds, next_frame, wall_start_time = 0, 0.0, 0.0, time.monotonic()
+        barrier_open, held_seconds = False, 0.0
+        self.barrier_wait_seconds = 0.0
+        settle_sample_count = round(settle_seconds / timestep_seconds)
         while True:
             for arm_run in arm_runs:
                 if arm_run.has_started() or arm_run.timed_out:
@@ -360,9 +380,27 @@ class HandoverPhysics:
                     arm_run.timed_out = True
             if all(arm_run.is_settled(tick) for arm_run in arm_runs):
                 break
+            if barrier_trajectory_indices is not None and not barrier_open:
+                for arm_run, trajectory_index in zip(arm_runs, barrier_trajectory_indices, strict=True):
+                    arm_run.is_holding = arm_run.has_started() and arm_run.sample_index(tick) >= (
+                        settle_sample_count + trajectory_index
+                    )
+                if all(arm_run.is_holding for arm_run in arm_runs):
+                    if barrier_condition is None or barrier_condition():
+                        barrier_open = True
+                        self.barrier_wait_seconds = held_seconds
+                        for arm_run in arm_runs:
+                            arm_run.is_holding = False
+                    elif held_seconds >= barrier_timeout_seconds:
+                        raise GripBarrierTimeout(f"grip not confirmed after {barrier_timeout_seconds:.1f} s")
+                    else:
+                        held_seconds += timestep_seconds
+                else:
+                    for arm_run in arm_runs:
+                        arm_run.is_holding = False
             for substep_index in range(substeps):
-                blend = substep_index / substeps
                 for station_index, arm_run in enumerate(arm_runs):
+                    blend = 0.0 if arm_run.is_holding else substep_index / substeps
                     desired_positions, desired_velocities, desired_gripper = self._desired_command(
                         arm_run, tick, blend
                     )
@@ -388,7 +426,9 @@ class HandoverPhysics:
                         )  # every step: a brief hit must not slip between ticks
             elapsed_seconds += timestep_seconds
             for arm_run in arm_runs:
-                if arm_run.is_running(tick):
+                if arm_run.is_holding:
+                    arm_run.start_tick += 1  # type: ignore[operator]
+                elif arm_run.is_running(tick):
                     self._log_sample(arm_run, arm_run.sample_index(tick) + 1, timestep_seconds)
             tick += 1
             if on_frame is not None and elapsed_seconds >= next_frame:

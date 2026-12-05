@@ -74,6 +74,8 @@ class TaskConfig:
     (top-down stops being reachable ~0.45 m out)."""
     pick_yaw_deg: float = 0.0
     """Rotation of the top-down grasp about vertical; 0 puts the jaws along the base Y axis."""
+    drop_yaw_deg: float = 0.0
+    """The same for the release. Set it equal to ``pick_yaw_deg`` to put the gift down as it was picked up."""
     park_radius: float = 0.26
     park_z: float = 0.27
     park_bearing_deg: float = 0.0
@@ -180,7 +182,7 @@ def build_waypoints(
     pick_rotation = top_down_rotation(task_config.pick_yaw_deg)
     # Release with the jaws pointing down (or tipped forward by drop_tilt_deg) so the gift falls onto the table.
     drop_rotation = Rotation.from_euler("y", -task_config.drop_tilt_deg, degrees=True).as_matrix() @ top_down_rotation(
-        0.0
+        task_config.drop_yaw_deg
     )
     transit = task_config.transit_height
     open_command = task_config.open_gripper

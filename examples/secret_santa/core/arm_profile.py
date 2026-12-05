@@ -96,7 +96,7 @@ def piper_profile() -> ArmProfile:
         finger_body_names=("link7", "link8"),
         finger_joint_names=("joint7", "joint8"),
         finger_open_at_upper_limit=(True, False),
-        mirror_joint_signs=np.array([-1.0, 1.0, 1.0, -1.0, 1.0, 1.0]),
+        mirror_joint_signs=np.array([-1.0, 1.0, 1.0, -1.0, 1.0, -1.0]),
         needs_finger_pads=False,
         park_seed=np.array([0.0, 1.1, -0.15, 0.0, -1.0, 0.0]),
         top_down_seed_tail=np.array([1.5, -1.2, 0.0, 0.0, 0.0]),

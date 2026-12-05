@@ -59,7 +59,10 @@ class ArmController:
         self.arm_joint_addresses = np.array([joint.qposadr[0] for joint in arm_joints])
         self.arm_dof_addresses = np.array([joint.dofadr[0] for joint in arm_joints])
         self.fingers = [model.joint(station.name(joint_name)) for joint_name in self.profile.finger_joint_names]
-        self.gift_qpos_address = model.joint(station.name("gift_free")).qposadr[0]
+        self.gift_qpos_address = model.joint(station.gift_name("gift_free")).qposadr[0]
+        self._model = model
+        self._finger_body_ids = {model.body(station.name(name)).id for name in self.profile.finger_body_names}
+        self._gift_geom_id = model.geom(station.gift_name("gift_geom")).id
         self.site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, station.name(SITE))
         self.mount_body_id = model.body(station.name(self.profile.mount_body_name)).id
         self._init_gravity_model(model)
@@ -156,6 +159,19 @@ class ArmController:
             data.qpos[finger.qposadr[0]] = self.finger_target(finger_index, gripper)
         data.qpos[self.gift_qpos_address : self.gift_qpos_address + 3] = gift_xyz
         data.qpos[self.gift_qpos_address + 3 : self.gift_qpos_address + 7] = [1, 0, 0, 0]
+
+    def is_gripping_gift(self, data: mujoco.MjData, finger_speed_limit: float = 0.01) -> bool:
+        """Both fingers touch the gift and neither is still moving (m/s): the jaws have stalled on it."""
+        touching_finger_bodies = set()
+        for contact in data.contact[: data.ncon]:
+            if contact.dist > 1e-4 or self._gift_geom_id not in (contact.geom1, contact.geom2):
+                continue
+            other_geom_id = contact.geom2 if contact.geom1 == self._gift_geom_id else contact.geom1
+            body_id = int(self._model.geom_bodyid[other_geom_id])
+            if body_id in self._finger_body_ids:
+                touching_finger_bodies.add(body_id)
+        finger_speeds = [abs(data.qvel[finger.dofadr[0]]) for finger in self.fingers]
+        return touching_finger_bodies == self._finger_body_ids and max(finger_speeds) < finger_speed_limit
 
     def reset_integral(self) -> None:
         if not self.uses_position_actuators:

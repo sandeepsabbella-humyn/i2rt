@@ -21,7 +21,9 @@ class CheckConfig:
     """Minimum distance from the TCP (flange frame) to the gift box, metres."""
 
 
-ROLE_OTHER, ROLE_ARM, ROLE_FINGER, ROLE_TABLE, ROLE_GIFT, ROLE_OTHER_STATION = range(6)
+ROLE_OTHER, ROLE_ARM, ROLE_FINGER, ROLE_TABLE, ROLE_GIFT, ROLE_OTHER_STATION, ROLE_PARTNER_ARM, ROLE_PARTNER_FINGER = (
+    range(8)
+)
 
 
 @dataclass
@@ -42,18 +44,26 @@ class ContactMonitor:
         profile = station.profile
         arm_body_ids = {model.body(station.name(body_name)).id for body_name in profile.arm_body_names}
         finger_body_ids = {model.body(station.name(body_name)).id for body_name in profile.finger_body_names}
+        own_gift_body_id = model.body(station.gift_name("gift")).id
+        partners = [other for other in other_stations if other.gift_name("gift") == station.gift_name("gift")]
+        partner_arm_body_ids = {model.body(p.name(n)).id for p in partners for n in p.profile.arm_body_names}
+        partner_finger_body_ids = {model.body(p.name(n)).id for p in partners for n in p.profile.finger_body_names}
         other_station_body_ids = {
             model.body(other.name(body_name)).id
             for other in other_stations
-            for body_name in (*other.profile.arm_body_names, "gift")
-        }
+            for body_name in (*other.profile.arm_body_names,)
+        } | {model.body(other.gift_name("gift")).id for other in other_stations} - {own_gift_body_id}
         self.kinds = ("self", "arm_table", "arm_gift", "finger_table", "finger_gift")
         if other_stations:
             self.kinds += ("inter_arm",)
         self.role = np.full(model.ngeom, ROLE_OTHER, dtype=int)
         for geom_id in range(model.ngeom):
             body_id, name = model.geom_bodyid[geom_id], model.geom(geom_id).name
-            if body_id in finger_body_ids:
+            if body_id in partner_finger_body_ids:
+                self.role[geom_id] = ROLE_PARTNER_FINGER
+            elif body_id in partner_arm_body_ids:
+                self.role[geom_id] = ROLE_PARTNER_ARM
+            elif body_id in finger_body_ids:
                 self.role[geom_id] = ROLE_FINGER
             elif body_id in arm_body_ids:
                 self.role[geom_id] = ROLE_ARM
@@ -61,7 +71,7 @@ class ContactMonitor:
                 self.role[geom_id] = ROLE_OTHER_STATION
             elif name == "floor" or name.startswith("table"):
                 self.role[geom_id] = ROLE_TABLE
-            elif name == station.name("gift_geom"):
+            elif name == station.gift_name("gift_geom"):
                 self.role[geom_id] = ROLE_GIFT
         self._kind = {
             (ROLE_ARM, ROLE_ARM): "self",
@@ -73,12 +83,18 @@ class ContactMonitor:
             (ROLE_ARM, ROLE_OTHER_STATION): "inter_arm",
             (ROLE_FINGER, ROLE_OTHER_STATION): "inter_arm",
             (ROLE_GIFT, ROLE_OTHER_STATION): "inter_arm",
-        }  # finger/finger (the two pads meeting when closed on nothing) and gift/table are not hits
+            (ROLE_GIFT, ROLE_PARTNER_ARM): "arm_gift",
+            (ROLE_GIFT, ROLE_PARTNER_FINGER): "finger_gift",
+            (ROLE_ARM, ROLE_PARTNER_ARM): "inter_arm",
+            (ROLE_ARM, ROLE_PARTNER_FINGER): "inter_arm",
+            (ROLE_FINGER, ROLE_PARTNER_ARM): "inter_arm",
+            (ROLE_FINGER, ROLE_PARTNER_FINGER): "inter_arm",
+        }  # a partner arm shares this arm's gift: its touching the gift is judged like this arm's own  # finger/finger (the two pads meeting when closed on nothing) and gift/table are not hits
         self.stats = {kind_name: ContactStat() for kind_name in self.kinds}
         self.tcp_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, station.name(TCP_SITE))
         self.grasp_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, station.name(SITE))
-        self.gift_body = model.body(station.name("gift")).id
-        self.gift_half = np.asarray(model.geom(station.name("gift_geom")).size, float)
+        self.gift_body = own_gift_body_id
+        self.gift_half = np.asarray(model.geom(station.gift_name("gift_geom")).size, float)
         self.tcp_min = np.inf
         self.grasp_min = np.inf
 

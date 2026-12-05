@@ -6,6 +6,39 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **Two arms lift one packet together: `cooperative-lift` and `cooperative-lift-piper`**
+  (`tasks/cooperative_lift.py`). Simulation only. Both grippers point down and grip opposite ends of one
+  30 x 6 x 3 cm rigid packet (150 g, a stand-in for a zippered pouch) lying across the arms (long axis along Y,
+  `--base-spacing` 0.60 m), lift it together, carry it along X and set it down without turning it.
+  - **Grip barrier** (`HandoverPhysics.run(barrier_trajectory_indices=, barrier_condition=)`): every arm stops at the
+    last sample of its close step and resumes only once both arms are there and
+    `ArmController.is_gripping_gift` holds for each: both fingers in contact with the packet and neither moving.
+    The hold is not logged, so logs stay in plan time; `GripBarrierTimeout` (`--barrier-timeout-seconds`) aborts the
+    run if the grip is never confirmed. The wait is `HandoverPhysics.barrier_wait_seconds`.
+  - **One packet, two stations**: `ArmStation.owns_gift` / `gift_prefix` let arm B's station use the packet arm A's
+    station added. `ContactMonitor` treats a partner's arm and fingers touching the shared packet like its own
+    (`arm_gift`, `finger_gift`) and only their contact with this arm as `inter_arm`.
+  - **Planning**: arm A is the single-arm waypoint plan for its end of the packet (jaws along world X: top-down yaw
+    -90 degrees, because +90 is the same grasp but unreachable for the YAM at this offset); arm B is its mirror with
+    the tool positions refined by IK to A's reflected positions. New `TaskConfig.drop_yaw_deg` (default 0: existing
+    plans unchanged) puts the packet down as it was picked up.
+  - **Why B is refined**: the Piper's two fingers are coupled, so each gripper centres the packet, and the
+    arm model's 2.8 mm asymmetry put the two centres about 2 mm apart: one finger of B never touched. Refining
+    brings the reflection to the IK tolerance (about 1 mm).
+  - Results (headless): YAM lifts 5.9 cm, level to 0.5 degrees, ends 1 mm from the target; Piper lifts 4.7 cm
+    (its top-down ceiling is low, so the target is closer: pick x 0.15 m, drop x 0.30 m), 0.8 degrees, 3 mm.
+    In both the grips were already confirmed when the arms reached the barrier, so it did not hold them.
+  - Closed kinematic chain: a rigid packet held by two arms is stiff, so a few millimetres of disagreement between
+    the arms would squeeze or pull it. The simulation shows it is tolerated at this tracking accuracy; the real
+    pouch is softer.
+
+### Fixed
+- **Piper `mirror_joint_signs` had joint 6 wrong** (`+1`, now `-1`), found by trying all 64 sign vectors against
+  forward kinematics. A wrist roll of 0 or 180 degrees hides it, which is why the dual handover (yaw 0) never
+  showed it; any other roll mirrored the wrong way (arm B's jaws ended up along Y while A's lay along X). The dual
+  handover (YAM plans identical to before; Piper still PASS, 6-8 mm from target) and the Piper dance still pass.
+
+### Added
 - **Choreographed dance for two arms: `dance` and `dance-piper`** (`tasks/dance.py`, `core/choreography.py`).
   About 14 s, simulation only: two mirrored moves in sync (arms open outward, then swing in), an identical sway
   with a gripper clap, one solo for each arm, then each arm back to its look pose.
@@ -32,7 +65,7 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
     Arm A (at +y) picks from its right (bearing -90 degrees), so its gift lies toward the table centre; arm B is
     the mirror image about the x-z plane (gift, drop and base positions reflect).
   - **Arm B's trajectory is arm A's, reflected**: planned once, then the joints whose axes lie in the x-z plane
-    are negated (`ArmProfile.mirror_joint_signs`: YAM `-1 +1 +1 +1 -1 -1`, Piper `-1 +1 +1 -1 +1 +1`, measured
+    are negated (`ArmProfile.mirror_joint_signs`: YAM `-1 +1 +1 +1 -1 -1`, Piper `-1 +1 +1 -1 +1 -1` since the cooperative lift, measured
     against forward kinematics). The YAM's mirror is exact to 0.08 mm; the Piper's model is slightly asymmetric
     (2.8 mm). A reflected tool pose is the same pose turned 180 degrees about vertical, which a symmetric gripper
     cannot tell apart, so planning B separately would only re-find the same path (and failed on the first try

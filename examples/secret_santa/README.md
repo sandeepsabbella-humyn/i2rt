@@ -56,6 +56,20 @@ Both arms perform a short choreography in joint space (so no singularities): mir
 a solo each, then back to their look poses. Edit `SEGMENTS` in `tasks/dance.py` to change it; poses are role
 fractions of each arm's measured safe swing, so the same sequence runs on the YAM and the Piper.
 
+### Two arms lift one packet (simulation only)
+
+```bash
+python examples/secret_santa/runner.py cooperative-lift --dry-run
+python examples/secret_santa/runner.py cooperative-lift --viewer
+python examples/secret_santa/runner.py cooperative-lift-piper --video lift.gif
+```
+
+Both arms, grippers pointing down, grip the two ends of a 30 x 6 x 3 cm packet lying across them, lift it together
+(only after both grips are confirmed: both fingers of both grippers touching the packet and stopped), carry it
+along X and put it down unturned. The run passes when the packet arrives within 5 cm of the target, level, with no
+collisions. `--packet.pick-x`, `--packet.drop-x`, `--packet.size` and `--base-spacing` set the layout; the Piper's
+defaults are closer in because its top-down reach is shorter.
+
 ## Quick start: reproduce the reference run
 
 No hardware, camera or GPU needed.

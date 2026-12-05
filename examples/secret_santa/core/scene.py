@@ -50,9 +50,11 @@ def build_scene(stations: List[ArmStation], config: SceneConfig) -> mujoco.MjMod
     for station in stations:
         _add_person_stand_in(spec, config, station)
     for station in stations:
-        _add_target_markers(spec, config, station)
+        if station.owns_gift:
+            _add_target_markers(spec, config, station)
     for station in stations:
-        _add_gift(spec, config, station)
+        if station.owns_gift:
+            _add_gift(spec, config, station)
     for station in stations:
         if station.profile.needs_finger_pads:
             _add_finger_pads(spec, station)
@@ -169,7 +171,7 @@ def _add_target_markers(spec: mujoco.MjSpec, config: SceneConfig, station: ArmSt
         ("drop_marker", station.drop_xyz, [0.2, 0.9, 0.3, 0.5]),
     ]:
         spec.worldbody.add_geom(
-            name=station.name(name),
+            name=station.gift_name(name),
             type=mujoco.mjtGeom.mjGEOM_CYLINDER,
             size=[0.05, 0.0008, 0],
             pos=[xyz[0], xyz[1], config.table_z + 0.0008],
@@ -182,11 +184,11 @@ def _add_target_markers(spec: mujoco.MjSpec, config: SceneConfig, station: ArmSt
 def _add_gift(spec: mujoco.MjSpec, config: SceneConfig, station: ArmStation) -> None:
     pick_xyz = station.pick_xyz
     gift = spec.worldbody.add_body(
-        name=station.name("gift"), pos=[pick_xyz[0], pick_xyz[1], config.table_z + config.gift_size[2] / 2]
+        name=station.gift_name("gift"), pos=[pick_xyz[0], pick_xyz[1], config.table_z + config.gift_size[2] / 2]
     )
-    gift.add_freejoint().name = station.name("gift_free")
+    gift.add_freejoint().name = station.gift_name("gift_free")
     gift.add_geom(
-        name=station.name("gift_geom"),
+        name=station.gift_name("gift_geom"),
         type=mujoco.mjtGeom.mjGEOM_BOX,
         size=[side_length / 2 for side_length in config.gift_size],
         mass=config.gift_mass,
