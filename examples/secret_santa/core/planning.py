@@ -16,7 +16,7 @@ from i2rt.robots.kinematics import Kinematics
 class Waypoint:
     name: str
     position: np.ndarray
-    rotation: np.ndarray  # 3x3 orientation of ``grasp_site`` in the base frame
+    rotation: np.ndarray  # 3x3 orientation of grasp_site in the base frame
     gripper_after: float  # Gripper command applied during the dwell at this waypoint (and held after)
     dwell_seconds: float = 0.0
     joint_space: bool = False
