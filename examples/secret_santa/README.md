@@ -7,31 +7,31 @@ offline, then streamed through `robot.command_joint_pos`.
 
 ```bash
 python examples/secret_santa/runner.py gift-handover --dry-run                           # plan + validate, nothing moves
-python examples/secret_santa/runner.py gift-handover --physics --trigger now --video out.gif   # dynamic sim, headless
-python examples/secret_santa/runner.py gift-handover --physics --viewer --trigger now    # same, live MuJoCo window
-python examples/secret_santa/runner.py gift-handover --sim --trigger enter               # kinematic SimRobot (no scene)
-python examples/secret_santa/runner.py gift-handover --channel can0 --trigger camera --camera-source 0   # hardware
+python examples/secret_santa/runner.py gift-handover --video out.gif                                # dynamic sim (the default), headless, writes a GIF
+python examples/secret_santa/runner.py gift-handover --viewer                                       # same, live MuJoCo window
+python examples/secret_santa/runner.py gift-handover --hardware.enabled --hardware.sim-robots --trigger enter   # rehearse the real-arm path (kinematic SimRobot, no scene)
+python examples/secret_santa/runner.py gift-handover --hardware.enabled --hardware.channels can0 --trigger camera --camera-source 0   # the real arm
 ```
 
 **Two scenes.** Everything runs in `scene_1` (the original layout) unless you add **`--scene scene_2`** to the command,
 which puts the arms on the table's front edge with a chair in front of it (see [Two scenes](#two-scenes-scene_1-and-scene_2)):
 
 ```bash
-python examples/secret_santa/runner.py gift-handover --scene scene_2 --physics --viewer --trigger now
+python examples/secret_santa/runner.py gift-handover --scene scene_2 --viewer
 ```
 
 ### The AgileX Piper (simulation only)
 
 ```bash
 python examples/secret_santa/runner.py gift-handover-piper --dry-run
-python examples/secret_santa/runner.py gift-handover-piper --physics --trigger now --viewer
+python examples/secret_santa/runner.py gift-handover-piper --viewer
 ```
 
 The same task on the Piper (`i2rt/robot_models/arm/agileX_piper/`), with defaults sized to its shorter reach. It is
 driven by the model's own position actuators (with the target led ahead by `kv/kp` times the planned joint velocity, so
 it tracks like the YAM's PD law instead of lagging: about 5 mm tool-tip RMS), so the `--control.*` gains do not apply,
-and it needs `--physics`
-until a hardware driver exists.
+so it runs in the simulation only (`--hardware.enabled`
+refuses it) until a hardware driver exists.
 
 **Assumption:** the Piper's joint limits (and actuator gains and force ranges) are taken from the Menagerie XML as
 correct; they have not been checked against the real arm. The planner rejects anything outside those limits.
@@ -84,11 +84,29 @@ defaults are closer in because its top-down reach is shorter.
 Piper variants run in `scene_1` only. For example:
 
 ```bash
-python examples/secret_santa/runner.py gift-handover --scene scene_2 --physics --viewer --trigger now   # one arm, at y = -0.33
+python examples/secret_santa/runner.py gift-handover --scene scene_2 --viewer                      # one arm, at y = -0.33
 python examples/secret_santa/runner.py dual-gift-handover --scene scene_2 --dry-run
 python examples/secret_santa/runner.py cooperative-lift --scene scene_2 --video lift.gif
 python examples/secret_santa/runner.py dance --scene scene_2 --viewer
 ```
+
+**The flags are the same for every scenario** (`gift-handover`, `dual-gift-handover`, `dance`, `cooperative-lift`). They all
+inherit one set, defined in [tasks/common_args.py](tasks/common_args.py):
+
+| I want to | Flag |
+|---|---|
+| simulate | nothing: **the simulation is the default** |
+| plan and check only | `--dry-run` |
+| watch it live | `--viewer` |
+| write a GIF | `--video out.gif` |
+| use the second scene | `--scene scene_2` |
+| drive the real arm(s) | `--hardware.enabled`, with `--hardware.channels` (one CAN channel per arm, left arm first), `--hardware.playback-slowdown`, ... |
+| rehearse the real-arm code path with no CAN bus | `--hardware.enabled --hardware.sim-robots` |
+
+Nothing moves a real arm unless `--hardware.enabled` is given. `--viewer` and `--video` are refused with it, and
+`--hardware.sim-robots` and `--hardware.channels` are refused without it. `--planner.*`, `--control.*` and `--checks.*` are
+shared too. Scenario-specific flags (`--trigger`, `--beat-seconds`, `--packet.*`, `--task.*`, the camera flags) are listed by
+`runner.py <scenario> --help`.
 
 In **`scene_2`** the two YAMs stand on the table's **front** edge, 66 cm apart (`y = +-0.33`), with their bases' front
 faces flush with the edge. World x = 0 is that edge, +X points toward a chair standing 12 cm from the table: a 50 x 50 cm
@@ -164,7 +182,7 @@ python examples/secret_santa/runner.py gift-handover --dry-run
 
 # 2. the full dynamic run with the simulated wrist camera as the trigger (about 1 min); writes a GIF and the
 #    wrist-camera frames. Headless machines need MUJOCO_GL=egl.
-MUJOCO_GL=egl python examples/secret_santa/runner.py gift-handover --physics --trigger sim \
+MUJOCO_GL=egl python examples/secret_santa/runner.py gift-handover --trigger sim \
     --video run.gif --snaps run_frames
 ```
 
@@ -173,18 +191,18 @@ Expected from step 2: `person confirmed by the wrist camera 3.4 s after start ->
 pass-through depth about 0.2 mm (limit 2 mm), and a final `PASS: delivered, no collisions` with exit code 0. Any failed
 collision or pass-through check prints `FAIL` and exits 1. `run_frames/` should look like the committed
 [wrist_frames/](wrist_frames/) (21 frames plus `contact_sheet.jpg`). Small numeric differences across machines and
-MuJoCo versions are normal. With nobody arriving (`--person-arrives-seconds -1 --wait-timeout-seconds 5`) the arm just waits and
+MuJoCo versions are normal. With nobody arriving (`--person-arrival-seconds -1 --wait-timeout-seconds 5`) the arm just waits and
 the run exits 0.
 
 To start from your own webcam instead (needs `pip install ultralytics`, see the trigger section below):
 
 ```bash
-MUJOCO_GL=egl python examples/secret_santa/runner.py gift-handover --physics --trigger camera --detector yolo --video run.gif
+MUJOCO_GL=egl python examples/secret_santa/runner.py gift-handover --trigger camera --detector yolo --video run.gif
 ```
 
 Headless rendering needs `MUJOCO_GL=egl`.
 
-Triggers: `enter` (keypress), `camera` (webcam or GoPro + detector), `sim` (simulated wrist camera, `--physics` only),
+Triggers: `enter` (keypress), `camera` (webcam or GoPro + detector), `sim` (simulated wrist camera, simulation only),
 `now`.
 
 ## Layout (base frame)
@@ -205,9 +223,9 @@ Sequence: `park -> above_pick -> grasp (close) -> lift -> above_drop -> release 
 The grasp point is 0.4 x the gift height above the table, so the pads (which run 5 cm up from `grasp_site`) span the
 gift's centre of mass.
 
-## Physics demo (`--physics`)
+## Physics demo (the default run)
 
-`SimRobot` only sets joint angles, so `--physics` runs a real dynamic MuJoCo simulation
+`SimRobot` only sets joint angles, so the default run is a real dynamic MuJoCo simulation
 ([core/physics.py](core/physics.py)): a table with legs and floor, a stand-in person (visual only), blue/green
 markers for pick and drop, and a physical 4x4x6 cm, 60 g gift. The arm is driven like the hardware: per joint
 `tau = kp (q* - q) + kd (dq* - dq) + gravity`, with the YAM's own kp/kd and gravity from the model *without* the
@@ -284,7 +302,7 @@ as a fraction of kp per second (`--control.ki`), `i_limit_fraction` its clamp as
 ### Collision and pass-through checks (a failing run exits 1)
 
 Checked at every planned sample before anything runs (kinematically, so also in `--dry-run` and before hardware),
-and again at **every physics step** in `--physics`:
+and again at **every physics step** in the simulation:
 
 - **self-collision** between non-adjacent arm bodies, **arm vs table**, **arm vs gift**: fail on any penetration
   deeper than 0.1 mm;
@@ -317,13 +335,13 @@ joint limits, below the table floor, or faster than `--planner.max-joint-speed`.
 One camera: a GoPro on the **wrist**, looking along the approach axis. The arm waits at the look pose; no person means
 no motion, a person means the handover.
 
-**In sim** (`--physics --trigger sim`): MuJoCo has a `wrist_cam` on the gripper (70 degree pinhole, 10 cm behind the
+**In sim** (`--trigger sim`): MuJoCo has a `wrist_cam` on the gripper (70 degree pinhole, 10 cm behind the
 fingertips). [perception/sim_camera.py](perception/sim_camera.py)'s `SimCamera` renders it behind the repo's `Camera` protocol, like
-`MFCamera`. The stand-in person is hidden until `--person-arrives-seconds` (negative = never); the wait gives up after
+`MFCamera`. The stand-in person is hidden until `--person-arrival-seconds` (negative = never); the wait gives up after
 `--wait-timeout-seconds` with no handover. The GIF shows the wrist view with the detection box in a corner.
 
 ```bash
-MUJOCO_GL=egl python examples/secret_santa/runner.py gift-handover --physics --trigger sim --video out.gif
+MUJOCO_GL=egl python examples/secret_santa/runner.py gift-handover --trigger sim --video out.gif
 ```
 
 Limit: the person is a capsule figure that real detectors will not recognise, so `SimPersonOracle` finds them in
@@ -331,7 +349,7 @@ MuJoCo's segmentation render (box height >= 35% of the frame). That tests the wa
 sees, **not detector accuracy**. Real detection needs real footage or a textured human.
 
 **With a real camera** (`--trigger camera`): `--camera-source` is a device index (webcam, HDMI capture card) or a
-`udp://` / `rtsp://` URL. Works with `--physics` too, so a webcam or GoPro can start the sim handover. `--detector`
+`udp://` / `rtsp://` URL. Works in the simulation too, so a webcam or GoPro can start the sim handover. `--detector`
 picks the person detector:
 
 - `yolo`: Ultralytics YOLO, person class only (`--yolo-model yolov8n.pt`, `--yolo-confidence 0.5`). About 60 ms a frame on
@@ -346,7 +364,7 @@ height, a proxy for "at the table". `--preview` shows the camera with the boxes 
 
 ```bash
 # camera on USB-C (data cable), USB mode = "GoPro Connect" (the default); needs ffmpeg on PATH
-MUJOCO_GL=egl python examples/secret_santa/runner.py gift-handover --gopro --detector yolo --physics
+MUJOCO_GL=egl python examples/secret_santa/runner.py gift-handover --gopro --detector yolo
 ```
 
 `--gopro` finds the camera on its USB network link (it shows up as `172.2X.1YZ.51`; override with `--gopro-ip`), asks it
@@ -369,9 +387,9 @@ Notes from bring-up:
 
 ### Wrist-camera frames of a run
 
-`--snaps DIR` (with `--physics`; `--snap-period-seconds`, default 1 s) saves what the wrist camera sees during the run,
+`--snaps DIR` (in the simulation; `--snap-period-seconds`, default 1 s) saves what the wrist camera sees during the run,
 each frame stamped with the simulated time and the plan segment, plus `contact_sheet.jpg`. A committed run is in
-[wrist_frames/](wrist_frames/) (`--physics --trigger sim --snaps examples/secret_santa/wrist_frames`, 21 frames):
+[wrist_frames/](wrist_frames/) (`--trigger sim --snaps examples/secret_santa/wrist_frames`, 21 frames):
 
 - 0-3 s `waiting`: the look pose, empty table; the person steps in at 3 s and is confirmed at 3.4 s.
 - 5-7 s `above_pick` -> `grasp`: the arm swings to the gift (blue marker) and closes on it.
@@ -384,7 +402,7 @@ whole arm. The frames are from one nominal run (no disturbances).
 
 ## First-run checklist on hardware
 
-1. `--dry-run`, then `--physics`, then `--sim`, with your measured coordinates.
+1. `--dry-run`, then the simulation (the default), then `--hardware.enabled --hardware.sim-robots`, with your measured coordinates.
 2. Hand on the power switch; clear the workspace. The first motion is a 3 s joint-space ramp from wherever the
    arm is to the parked pose, which is **not** collision-checked. Start from a pose where that is safe.
 3. The linear gripper auto-calibrates at startup (it moves).

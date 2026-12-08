@@ -7,10 +7,10 @@ sample so the solution stays on one branch), and checked offline against joint l
 table-height floor. Only then is it played through ``robot.command_joint_pos``.
 
     python runner.py gift-handover --dry-run                 # plan + validate only, nothing moves
-    python runner.py gift-handover --sim --trigger enter     # sim robot, press Enter to simulate a person
-    python runner.py gift-handover --physics --viewer        # dynamic MuJoCo run with table + gift, live window
-    python runner.py gift-handover --physics --video out.gif # same, headless, writes a GIF + tracking report
-    python runner.py gift-handover --channel can0 --trigger camera --camera-source 0   # hardware
+    python runner.py gift-handover --viewer                  # dynamic MuJoCo run with table + gift, live window
+    python runner.py gift-handover --video out.gif           # same, headless, writes a GIF + tracking report
+    python runner.py gift-handover --hardware.enabled --hardware.sim-robots --trigger enter   # rehearse the real-arm path
+    python runner.py gift-handover --hardware.enabled --hardware.channels can0 --trigger camera --camera-source 0
 """
 
 import logging
@@ -22,10 +22,11 @@ from typing import Annotated, Callable, List, Literal, Optional, Tuple, Union
 import numpy as np
 import tyro
 from core.arm_profile import ArmProfile, get_arm_profile
-from core.contact_checks import CheckConfig, ContactMonitor
+from core.contact_checks import ContactMonitor
+from core.dual_hardware import require_yam, resolve_channels
 from core.execution import play, ramp_to
-from core.physics import ControlConfig, DisturbanceConfig, HandoverPhysics, summarize
-from core.planning import IKPlanner, PlannedTrajectory, PlannerConfig, Waypoint
+from core.physics import DisturbanceConfig, HandoverPhysics, summarize
+from core.planning import IKPlanner, PlannedTrajectory, Waypoint
 from core.recording import (
     OVERVIEW_AZIMUTH_DEGREES,
     OVERVIEW_DISTANCE,
@@ -45,6 +46,7 @@ from scipy.spatial.transform import Rotation
 
 from i2rt.robots.get_robot import get_yam_robot
 from i2rt.robots.utils import ArmType, GripperType
+from tasks.common_args import CommonArgs, check_flag_combinations
 from tasks.layouts import CameraView, SceneLayout, camera_view, get_layout, require_yam_for_scene, scene_config_for
 
 logger = logging.getLogger(__name__)
@@ -292,29 +294,12 @@ def top_down_seed(task_config: TaskConfig, profile: ArmProfile) -> np.ndarray:
 
 
 @dataclass
-class Args:
-    scene: Literal["scene_1", "scene_2"] = "scene_1"
-    """Which scene to run in (see ``tasks/layouts.py``). ``scene_2`` takes its geometry from the layout and ignores
-    ``--task.*``; edit ``scene_2_layout`` to change it."""
-    arm_type: Literal["yam", "piper"] = "yam"
-    gripper: Literal["linear_4310", "linear_3507", "crank_4310"] = "linear_4310"
-    channel: str = "can0"
-    """CAN channel (ignored with --sim)."""
-    sim: bool = False
-    """Kinematic sim robot (SimRobot): joint angles are set directly, no dynamics, no scene."""
-    dry_run: bool = False
-    """Plan and validate only; connect to nothing and move nothing."""
-    physics: bool = False
-    """Dynamic MuJoCo run: table, person stand-in and a physical gift; the arm tracks the plan under PD +
-    gravity-comp torque control and a tracking/delivery report is printed. Needs no hardware."""
-    viewer: bool = False
-    """With --physics: watch it live in a MuJoCo window, in real time."""
-    video: Optional[str] = None
-    """With --physics: also write a GIF of the run here (works headless)."""
-    trigger: Literal["enter", "camera", "now", "sim"] = "enter"
-    """What starts a handover. ``sim`` (with --physics): the sim wrist camera watches the look pose until the stand-in
-    person appears (--person-arrives-seconds)."""
-    person_arrives_seconds: float = 3.0
+class Args(CommonArgs):
+    trigger: Literal["enter", "camera", "now", "sim"] = "now"
+    """What starts a handover. ``enter``: a keypress. ``camera``: a webcam or GoPro and a person detector. ``sim`` (in
+    the simulation): the sim wrist camera watches the look pose until the stand-in person appears
+    (``--person-arrival-seconds``). ``now``: immediately."""
+    person_arrival_seconds: float = 3.0
     """With --trigger sim: simulated seconds until the person steps in front of the table (negative = never)."""
     wait_timeout_seconds: float = 30.0
     """With --trigger sim: give up waiting after this many simulated seconds."""
@@ -333,18 +318,15 @@ class Args:
     preview: bool = False
     """Show the camera with detection boxes in a window (needs a display)."""
     snaps: Optional[str] = None
-    """With --physics: save labelled wrist-camera frames of the run into this directory (JPEG, plus a contact sheet)."""
+    """In the simulation: save labelled wrist-camera frames of the run into this directory (JPEG, plus a contact sheet)."""
     snap_period_seconds: float = 1.0
     """Simulated seconds between --snaps frames."""
     once: bool = False
-    """Do one handover then exit."""
+    """Do one handover then exit. (``--trigger now`` always does exactly one; ``enter`` and ``camera`` repeat.)"""
     observe: bool = False
     """Go park -> observe pose (top-down over the gift, paused ``observe_hold_seconds``) -> pick, instead of park -> pick."""
     cooldown_seconds: float = 5.0
     task: TaskConfig = field(default_factory=TaskConfig)
-    planner: PlannerConfig = field(default_factory=PlannerConfig)
-    control: ControlConfig = field(default_factory=ControlConfig)
-    checks: CheckConfig = field(default_factory=CheckConfig)
     disturbance: DisturbanceConfig = field(default_factory=DisturbanceConfig)
     """External wrench on the gripper (--disturbance.force-std N, --disturbance.torque-std N m, per axis); off by default."""
 
@@ -498,7 +480,7 @@ def run_physics(
     wrist_camera = person_gate = None
     if args.trigger == "sim":
         wrist_camera = SimCamera(simulation, "wrist_cam")
-        person_gate = SimWaitForPerson(simulation, SimPersonOracle(wrist_camera), args.person_arrives_seconds)
+        person_gate = SimWaitForPerson(simulation, SimPersonOracle(wrist_camera), args.person_arrival_seconds)
     simulation.set_person_visible(args.trigger != "sim")
 
     frame_callbacks: List[Callable] = []
@@ -665,19 +647,28 @@ def _run_on_robot(
     trajectory: PlannedTrajectory,
     trigger: Optional[object],
 ) -> None:
+    channel = resolve_channels(args.hardware, 1)[0]
     robot = get_yam_robot(
-        channel=args.channel, arm_type=ArmType.YAM, gripper_type=gripper, sim=args.sim, zero_gravity_mode=False
+        channel=channel,
+        arm_type=ArmType.YAM,
+        gripper_type=gripper,
+        sim=args.hardware.sim_robots,
+        zero_gravity_mode=False,
     )
     park_command = np.append(park_joint_positions, args.task.open_gripper)
     with stop_on_termination_signals():
         try:
             ramp_to(robot, park_command, seconds=PARK_RAMP_SECONDS)
+            input(
+                f"The arm is at its look pose on {channel}. Clear the workspace, hand on the power switch. "
+                "Press Enter to start (Ctrl-C stops and lowers it): "
+            )
             while True:
                 if trigger is not None and not trigger.wait():  # type: ignore[attr-defined]
                     break
                 print("person detected -> handover")
                 play(robot, trajectory)
-                if args.once:
+                if args.once or trigger is None:  # no trigger to wait on: one handover, like the other scenarios
                     break
                 time.sleep(args.cooldown_seconds)
                 if hasattr(trigger, "wait_clear"):
@@ -705,7 +696,7 @@ def _serve(
     gopro: Optional[GoProStream] = None,
 ) -> None:
     trigger = _build_trigger(args, gopro)
-    if args.physics:
+    if not args.hardware.enabled:
         try:
             raise SystemExit(0 if run_physics_loop(args, simulation, trajectory, trigger) else 1)
         finally:
@@ -732,6 +723,7 @@ def _print_plan_check(contact_monitor: ContactMonitor) -> None:
 
 def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
     logging.basicConfig(level=logging.WARNING)
+    check_flag_combinations(args, arm_count=1)
     args = apply_scene(args)
     gripper = GripperType(args.gripper)
     planner, park_joint_positions, trajectory = plan_for_scene(args)
@@ -759,10 +751,10 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
         raise SystemExit(1)
     if args.dry_run:
         return
-    if (args.viewer or args.video) and not args.physics:
-        raise SystemExit("--viewer and --video need --physics")
-    if args.arm_type == "piper" and not args.physics:
-        raise SystemExit("the Piper has no hardware driver yet: run it with --physics")
+    if args.hardware.enabled:
+        require_yam(args.arm_type)
+        if args.trigger == "sim":
+            raise SystemExit("--trigger sim is for the simulation; use enter, camera or now with --hardware.enabled")
 
     gopro = None
     try:

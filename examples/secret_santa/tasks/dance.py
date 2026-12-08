@@ -19,13 +19,13 @@ import numpy as np
 import tyro
 from core.arm_profile import ArmProfile, get_arm_profile
 from core.choreography import POSE_SIZE, ROLE_COUNT, Move, Segment, Wave, assemble
-from core.contact_checks import CheckConfig
-from core.dual_hardware import HardwareOptions, require_yam, run_on_hardware
-from core.physics import ControlConfig, HandoverPhysics, TrackingLog
+from core.dual_hardware import require_yam, run_on_hardware
+from core.physics import HandoverPhysics, TrackingLog
 from core.planning import IKPlanner, PlannedTrajectory, PlannerConfig
 from core.recording import VideoRecorder, point_overview_camera
 
 from i2rt.robots.utils import GripperType
+from tasks.common_args import CommonArgs, check_flag_combinations
 from tasks.dual_gift_handover import (
     VIEWER_SHUTDOWN_SECONDS,
     PlannedPair,
@@ -149,31 +149,15 @@ SEGMENTS: Tuple[Segment, ...] = (
 
 
 @dataclass
-class DanceArgs:
-    scene: Literal["scene_1", "scene_2"] = "scene_1"
-    """Which scene to run in (see ``tasks/layouts.py``). ``scene_2`` takes its geometry from the layout and ignores
-    ``--task.*``."""
-    arm_type: Literal["yam", "piper"] = "yam"
-    gripper: Literal["linear_4310", "linear_3507", "crank_4310"] = "linear_4310"
-    """Gripper of the YAM arms (the Piper has its own)."""
+class DanceArgs(CommonArgs):
     base_spacing: Optional[float] = None
     """Distance between the two arm bases, metres. None: the scene's own (0.80 in scene_1, 0.66 in scene_2)."""
     beat_seconds: float = 0.6
     """Length of one beat. Every motion is timed in beats."""
-    dry_run: bool = False
-    """Plan and check only."""
-    viewer: bool = False
-    """Watch the run live in a MuJoCo window, in real time."""
-    video: Optional[str] = None
-    """Also write a GIF of the run here (works headless)."""
     task: TaskConfig = field(default_factory=TaskConfig)
     """Only the look pose, table height and the props (the resting gifts) are used."""
     planner: PlannerConfig = field(default_factory=lambda: PlannerConfig(max_joint_speed=2.5))
     """Only the control rate and the joint-speed limit are used. Looser than the handover's 1.5 rad/s: it is a show."""
-    control: ControlConfig = field(default_factory=ControlConfig)
-    checks: CheckConfig = field(default_factory=CheckConfig)
-    hardware: HardwareOptions = field(default_factory=HardwareOptions)
-    """Real arms (--hardware.enabled): both start together when you press Enter."""
 
 
 @dataclass
@@ -330,6 +314,7 @@ def run_physics(args: DanceArgs, simulation: HandoverPhysics, pair: PlannedPair)
 
 def run(args: Annotated[DanceArgs, tyro.conf.arg(name="")]) -> None:
     logging.basicConfig(level=logging.WARNING)
+    check_flag_combinations(args, arm_count=2)
     pair = plan_dance(args)
     duration_seconds = len(pair.trajectories[0].joint_positions) * pair.trajectories[0].timestep_seconds
     print(f"{len(SEGMENTS)} segments, {duration_seconds:.1f} s: " + " -> ".join(segment.name for segment in SEGMENTS))

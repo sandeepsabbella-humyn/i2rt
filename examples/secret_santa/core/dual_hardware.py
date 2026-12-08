@@ -51,7 +51,9 @@ class GripCheck:
 class HardwareOptions:
     enabled: bool = False
     """Drive real arms over CAN instead of simulating. Arm A is the first channel, arm B the second."""
-    channels: Tuple[str, str] = ("can0", "can1")
+    channels: Optional[Tuple[str, ...]] = None
+    """The CAN channel of each arm, left arm first. None: the scenario's own default (``can0`` for one arm, ``can0 can1``
+    for two)."""
     sim_robots: bool = False
     """With --hardware.enabled: use kinematic SimRobots instead of the CAN bus, to rehearse this code path."""
     playback_slowdown: float = 1.0
@@ -71,6 +73,16 @@ class GripBarrier:
     timeout_seconds: float = 5.0
     describe: Callable[[], str] = lambda: ""
     """What the condition saw, for the failure message."""
+
+
+def resolve_channels(options: HardwareOptions, arm_count: Optional[int]) -> Tuple[str, ...]:
+    """The channel of each arm: as given, or the default for ``arm_count`` arms. A wrong count is refused."""
+    if options.channels is None:
+        assert arm_count in (1, 2), "give --hardware.channels for this many arms"
+        return ("can0",) if arm_count == 1 else ("can0", "can1")
+    if arm_count is not None and len(options.channels) != arm_count:
+        raise SystemExit(f"--hardware.channels needs {arm_count} channel(s), one per arm; got {len(options.channels)}")
+    return tuple(options.channels)
 
 
 def require_yam(arm_type: str) -> None:
@@ -202,14 +214,18 @@ class GripMonitor:
 
 @contextmanager
 def open_robots(
-    options: HardwareOptions, gripper: GripperType, descent: Optional[DescentConfig] = None
+    options: HardwareOptions,
+    gripper: GripperType,
+    descent: Optional[DescentConfig] = None,
+    arm_count: Optional[int] = None,
 ) -> Iterator[List[Robot]]:
-    """Open the robots, one per channel. On every way out (normal end, an error, Ctrl-C, ``kill``) the arms descend to
-    the home pose before their torque is released, because ``close()`` lets an arm fall."""
+    """Open the robots, one per channel (``arm_count`` arms, or as many as ``--hardware.channels`` names). On every way
+    out (normal end, an error, Ctrl-C, ``kill``) the arms descend to the home pose before their torque is released,
+    because ``close()`` lets an arm fall."""
     robots: List[Robot] = []
     with stop_on_termination_signals():
         try:
-            for channel in options.channels:
+            for channel in resolve_channels(options, arm_count):
                 robots.append(
                     get_yam_robot(
                         channel=channel,
@@ -239,7 +255,8 @@ def run_on_hardware(
     """Run both plans on the arms; True if the run completed. Both arms are ramped to the first pose of their plan,
     then (after Enter) play together; whatever ends the run, they descend to the home pose before release."""
     rest_commands = [trajectory[0] for trajectory in trajectories]
-    with open_robots(options, gripper) as robots:
+    channels = resolve_channels(options, len(trajectories))
+    with open_robots(options, gripper, arm_count=len(trajectories)) as robots:
         barrier = None
         if needs_grip_confirmation:
             assert barrier_row is not None
@@ -250,7 +267,7 @@ def run_on_hardware(
         try:
             ramp_together(robots, rest_commands, PARK_RAMP_SECONDS)
             input(
-                f"Both arms are at their first pose on {options.channels}. Clear the workspace, hand on the power "
+                f"Both arms are at their first pose on {channels}. Clear the workspace, hand on the power "
                 "switch. Press Enter to start (Ctrl-C stops and lowers them): "
             )
             play_together(

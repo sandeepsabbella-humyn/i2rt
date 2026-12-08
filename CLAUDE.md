@@ -59,6 +59,12 @@ and drops the `ec_` API: do not upgrade the vendored copy without a licence revi
 
 - **All CLIs use `tyro`, never `argparse`.** Every `.py` entry point (in `scripts/`, `i2rt/`, `examples/`)
   parses args with `tyro.cli(...)`. Follow this when adding or editing a CLI.
+- **Every `examples/secret_santa` scenario shares one set of flags.** `gift-handover`, `dual-gift-handover`, `dance` and
+  `cooperative-lift` all inherit `CommonArgs` ([examples/secret_santa/tasks/common_args.py](examples/secret_santa/tasks/common_args.py)):
+  `--scene`, `--arm-type`, `--gripper`, `--dry-run`, `--viewer`, `--video`, `--planner.*`, `--control.*`, `--checks.*`
+  and `--hardware.*`. The simulation is the default; nothing moves a real arm without `--hardware.enabled`. A new
+  scenario inherits `CommonArgs` and adds only its own flags: never re-declare a shared flag under another name, and put
+  anything about the real arms under `--hardware.*`.
 - **Type-checking is split:** `pyproject.toml` has a `[tool.mypy]` section (targets 3.12, excludes
   `scripts/`), but the pre-commit hook actually runs **pyright**, scoped to a small allowlist
   (`i2rt/utils/(encoder_manager|can_flash).py` and every `i2rt/yumi/*.py` and `i2rt/camera/*.py` module). Extend

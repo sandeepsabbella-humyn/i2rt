@@ -23,10 +23,9 @@ import numpy as np
 import tyro
 from core.arm_profile import ArmProfile, get_arm_profile
 from core.constants import ARM_DOFS
-from core.contact_checks import CheckConfig
-from core.dual_hardware import HardwareOptions, require_yam, run_on_hardware
-from core.physics import ControlConfig, GripBarrierTimeout, HandoverPhysics, TrackingLog, summarize
-from core.planning import IKPlanner, PlannedTrajectory, PlannerConfig
+from core.dual_hardware import require_yam, run_on_hardware
+from core.physics import GripBarrierTimeout, HandoverPhysics, TrackingLog, summarize
+from core.planning import IKPlanner, PlannedTrajectory
 from core.recording import (
     OVERVIEW_AZIMUTH_DEGREES,
     OVERVIEW_ELEVATION_DEGREES,
@@ -37,6 +36,7 @@ from core.station import ArmStation
 from scipy.spatial.transform import Rotation
 
 from i2rt.robots.utils import GripperType
+from tasks.common_args import CommonArgs, check_flag_combinations
 from tasks.dual_gift_handover import (
     ARM_LABELS,
     ARM_PREFIXES,
@@ -77,25 +77,14 @@ class PacketConfig:
 
 
 @dataclass
-class CooperativeArgs:
-    scene: Literal["scene_1", "scene_2"] = "scene_1"
-    """Which scene to run in (see ``tasks/layouts.py``). ``scene_2`` takes the packet's pick and drop from the layout
-    and ignores ``--packet.pick-x``, ``--packet.drop-x`` and ``--packet.drop-z``."""
-    arm_type: Literal["yam", "piper"] = "yam"
-    gripper: Literal["linear_4310", "linear_3507", "crank_4310"] = "linear_4310"
+class CooperativeArgs(CommonArgs):
     base_spacing: Optional[float] = None
     """Distance between the two arm bases, metres. None: the scene's own (0.60 in scene_1, 0.66 in scene_2)."""
-    dry_run: bool = False
-    viewer: bool = False
-    video: Optional[str] = None
     barrier_timeout_seconds: float = 5.0
     """Give up if both grips are not confirmed this long after the arms reach the barrier."""
     packet: PacketConfig = field(default_factory=PacketConfig)
-    planner: PlannerConfig = field(default_factory=PlannerConfig)
-    control: ControlConfig = field(default_factory=ControlConfig)
-    checks: CheckConfig = field(default_factory=CheckConfig)
-    hardware: HardwareOptions = field(default_factory=HardwareOptions)
-    """Real arms (--hardware.enabled): lift-off waits until both grippers have stopped short of fully closed."""
+    """The packet and where it goes. ``scene_2`` takes its pick and its hoist from the layout and ignores
+    ``--packet.pick-x``, ``--packet.drop-x`` and ``--packet.drop-z``."""
 
 
 @dataclass
@@ -362,6 +351,7 @@ def run_physics(args: CooperativeArgs, simulation: HandoverPhysics, plan: Planne
 
 def run(args: Annotated[CooperativeArgs, tyro.conf.arg(name="")]) -> None:
     logging.basicConfig(level=logging.WARNING)
+    check_flag_combinations(args, arm_count=2)
     plan = plan_lift(args)
     for station, trajectory in zip(plan.stations, plan.trajectories, strict=True):
         print(f"{station.label}: base {np.round(station.base_position, 2)}; {len(trajectory.joint_positions)} samples")

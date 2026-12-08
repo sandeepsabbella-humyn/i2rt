@@ -5,6 +5,26 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 
 ## Unreleased
 
+### Changed
+- **One set of flags for every scenario** (`tasks/common_args.py`). `gift-handover`, `dual-gift-handover`, `dance` and
+  `cooperative-lift` now inherit `CommonArgs`: `--scene`, `--arm-type`, `--gripper`, `--dry-run`, `--viewer`, `--video`,
+  `--planner.*`, `--control.*`, `--checks.*` and `--hardware.*`, with the same names, types and defaults everywhere (the
+  dance's faster joint-speed limit is the one documented exception). The single arm was the outlier, and this is a **breaking
+  change to its command line**:
+  - **The simulation is the default** for every scenario. The single arm used to drive a real arm unless you passed
+    `--physics`, `--sim` or `--dry-run`; it now simulates, and a real arm needs `--hardware.enabled`.
+  - **Removed, with no aliases**: `--physics` (it is the default), `--sim` (now `--hardware.enabled --hardware.sim-robots`),
+    `--channel` (now `--hardware.channels`), `--person-arrives-seconds` (now `--person-arrival-seconds`, as in the dual
+    handover).
+  - `--hardware.channels` takes one CAN channel per arm, left arm first; its default is the scenario's own (`can0` for one arm,
+    `can0 can1` for two), and a wrong count is refused up front (`resolve_channels`).
+  - `--trigger` now defaults to `now` for the single arm, as in the dual handover. On a real arm every scenario waits for Enter
+    before it moves, and `--trigger now` does exactly **one** handover. (On a real arm it used to repeat every five seconds
+    until interrupted, found while rehearsing this change.)
+  - Combinations that would be silently ignored or that mix modes are refused (`check_flag_combinations`): `--viewer` or
+    `--video` with `--hardware.enabled`, and `--hardware.sim-robots` or `--hardware.channels` without it.
+  - The convention is recorded in `CLAUDE.md`. The README's commands were checked to parse when this changed.
+
 ### Added
 - **A second scene, `scene_2`, and `--scene scene_1|scene_2` on every scenario** (`tasks/layouts.py`,
   `core/scene.py`). The current layout is `scene_1`, unchanged: its plans and its physics results are bit-for-bit the

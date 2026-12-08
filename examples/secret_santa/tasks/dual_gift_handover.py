@@ -16,10 +16,9 @@ from typing import Annotated, Callable, List, Literal, Optional, Tuple
 import numpy as np
 import tyro
 from core.arm_profile import ArmProfile, get_arm_profile
-from core.contact_checks import CheckConfig
-from core.dual_hardware import HardwareOptions, require_yam, run_on_hardware
+from core.dual_hardware import require_yam, run_on_hardware
 from core.physics import ControlConfig, HandoverPhysics, TrackingLog, summarize
-from core.planning import PlannedTrajectory, PlannerConfig
+from core.planning import PlannedTrajectory
 from core.recording import (
     OVERVIEW_AZIMUTH_DEGREES,
     OVERVIEW_ELEVATION_DEGREES,
@@ -31,6 +30,7 @@ from core.station import ArmStation
 from perception.sim_camera import SimCamera, SimPersonOracle, SimWaitForPerson, WristInset
 
 from i2rt.robots.utils import GripperType
+from tasks.common_args import CommonArgs, check_flag_combinations
 from tasks.gift_handover import (
     MIRROR_SIGNS_OF_POSITION,
     Args,
@@ -53,21 +53,9 @@ ARM_PREFIXES = ("", "b_")
 
 
 @dataclass
-class DualArgs:
-    scene: Literal["scene_1", "scene_2"] = "scene_1"
-    """Which scene to run in (see ``tasks/layouts.py``). ``scene_2`` takes its geometry from the layout and ignores
-    ``--task.*``."""
-    arm_type: Literal["yam", "piper"] = "yam"
-    gripper: Literal["linear_4310", "linear_3507", "crank_4310"] = "linear_4310"
-    """Gripper of the YAM arms (the Piper has its own)."""
+class DualArgs(CommonArgs):
     base_spacing: Optional[float] = None
     """Distance between the two arm bases, metres. None: the scene's own (0.80 in scene_1, 0.66 in scene_2)."""
-    dry_run: bool = False
-    """Plan and check for collisions only."""
-    viewer: bool = False
-    """Watch the run live in a MuJoCo window, in real time."""
-    video: Optional[str] = None
-    """Also write a GIF of the run here (works headless)."""
     trigger: Literal["now", "sim"] = "now"
     """``now``: both arms start immediately. ``sim``: each arm's sim wrist camera watches its look pose until its
     own stand-in person appears."""
@@ -78,11 +66,6 @@ class DualArgs:
     """With --trigger sim: an arm whose person has not appeared by then stays at its look pose."""
     task: TaskConfig = field(default_factory=TaskConfig)
     """Arm A's task, in its own frame (origin on its base, +X toward the person). Arm B mirrors it."""
-    planner: PlannerConfig = field(default_factory=PlannerConfig)
-    control: ControlConfig = field(default_factory=ControlConfig)
-    checks: CheckConfig = field(default_factory=CheckConfig)
-    hardware: HardwareOptions = field(default_factory=HardwareOptions)
-    """Real arms (--hardware.enabled): both start together when you press Enter; the cameras are not used."""
 
 
 @dataclass
@@ -264,6 +247,7 @@ def run_physics(args: DualArgs, simulation: HandoverPhysics, pair: PlannedPair) 
 
 def run(args: Annotated[DualArgs, tyro.conf.arg(name="")]) -> None:
     logging.basicConfig(level=logging.WARNING)
+    check_flag_combinations(args, arm_count=2)
     GripperType(args.gripper)
     pair = plan_pair(args)
     for station, trajectory in zip(pair.stations, pair.trajectories, strict=True):

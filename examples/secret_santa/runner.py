@@ -3,8 +3,8 @@
 Example usage:
 
 python runner.py gift-handover --dry-run
-python runner.py gift-handover --physics --trigger now --video out.gif
-python runner.py gift-handover-piper --physics --trigger now --viewer
+python runner.py gift-handover --video out.gif
+python runner.py gift-handover-piper --viewer
 python runner.py --help
 """
 
