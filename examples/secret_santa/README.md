@@ -13,6 +13,13 @@ python examples/secret_santa/runner.py gift-handover --sim --trigger enter      
 python examples/secret_santa/runner.py gift-handover --channel can0 --trigger camera --camera-source 0   # hardware
 ```
 
+**Two scenes.** Everything runs in `scene_1` (the original layout) unless you add **`--scene scene_2`** to the command,
+which puts the arms on the table's front edge with a chair in front of it (see [Two scenes](#two-scenes-scene_1-and-scene_2)):
+
+```bash
+python examples/secret_santa/runner.py gift-handover --scene scene_2 --physics --viewer --trigger now
+```
+
 ### The AgileX Piper (simulation only)
 
 ```bash
@@ -72,9 +79,12 @@ defaults are closer in because its top-down reach is shorter.
 
 ### Two scenes: `scene_1` and `scene_2`
 
-Every scenario takes `--scene scene_1` (the default, the original layout) or `--scene scene_2`:
+**To switch from scene 1 to scene 2, add `--scene scene_2` to any `runner.py` command** (`gift-handover`,
+`dual-gift-handover`, `dance`, `cooperative-lift`). Leaving it out, or `--scene scene_1`, runs the original layout. The
+Piper variants run in `scene_1` only. For example:
 
 ```bash
+python examples/secret_santa/runner.py gift-handover --scene scene_2 --physics --viewer --trigger now   # one arm, at y = -0.33
 python examples/secret_santa/runner.py dual-gift-handover --scene scene_2 --dry-run
 python examples/secret_santa/runner.py cooperative-lift --scene scene_2 --video lift.gif
 python examples/secret_santa/runner.py dance --scene scene_2 --viewer
@@ -149,6 +159,7 @@ uv venv --python 3.11 && source .venv/bin/activate
 uv pip install -e .                       # pure Python install is enough (no compiler)
 
 # 1. plan and validate only (about 10 s); prints the plan check and exits 0
+#    (add --scene scene_2 to any command below to run in the second scene instead)
 python examples/secret_santa/runner.py gift-handover --dry-run
 
 # 2. the full dynamic run with the simulated wrist camera as the trigger (about 1 min); writes a GIF and the
