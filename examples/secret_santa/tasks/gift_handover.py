@@ -317,6 +317,9 @@ class Args(CommonArgs):
     """Person detector for --trigger camera. ``yolo`` needs ``pip install ultralytics`` (AGPL-3.0)."""
     yolo_model: str = "yolov8n.pt"
     yolo_confidence: float = 0.5
+    yolo_device: str = "cpu"
+    """Where YOLO runs: ``cpu``, or ``0`` for the GPU (a Jetson's). The GPU needs a CUDA build of PyTorch and is refused
+    otherwise. On the GPU the CPU stays free for the arm's control thread."""
     min_person_height_fraction: float = 0.35
     """A person counts only when their box is at least this fraction of the frame height."""
     preview: bool = False
@@ -657,6 +660,7 @@ def _build_trigger(args: Args, gopro: Optional[GoProStream]) -> Optional[object]
             min_box_height_fraction=args.min_person_height_fraction,
             yolo_model=args.yolo_model,
             yolo_confidence=args.yolo_confidence,
+            yolo_device=args.yolo_device,
             preview=args.preview,
             frame_size=gopro.frame_size if gopro is not None else DEFAULT_FRAME_SIZE,
         )

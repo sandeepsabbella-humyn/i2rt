@@ -26,6 +26,10 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   - The convention is recorded in `CLAUDE.md`. The README's commands were checked to parse when this changed.
 
 ### Added
+- **`--yolo-device` for `gift-handover`** (`perception/person_trigger.py`). YOLO ran on the CPU, which on a Jetson can
+  starve the arm's 1 kHz control thread: a motor then reports `loss communication` and the control thread dies. `0`
+  runs it on the GPU; the default stays `cpu`. A GPU request is refused at startup when PyTorch has no CUDA, instead of
+  silently running on the CPU.
 - **The single arm waits with its wrist bent back, and straightens it when a person is detected** (`gift-handover`,
   `scene_2`; `look_wrist_tilt_deg` in `tasks/layouts.py`, `park_wrist_tilt_deg` in `TaskConfig`). The real wrist camera
   looks down at the grasp site, about 60 degrees below the gripper's approach axis, so at the look pose it saw the

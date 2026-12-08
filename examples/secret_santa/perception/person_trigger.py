@@ -49,6 +49,7 @@ class CameraPersonTrigger:
         min_box_height_fraction: float = 0.35,
         yolo_model: str = "yolov8n.pt",
         yolo_confidence: float = 0.5,
+        yolo_device: str = "cpu",
         preview: bool = False,
         stall_timeout_seconds: float = 3.0,
         clear_seconds: float = 2.0,
@@ -93,10 +94,19 @@ class CameraPersonTrigger:
         if detector == "yolo":
             from ultralytics import YOLO
 
+            if yolo_device != "cpu":
+                import torch
+
+                if not torch.cuda.is_available():
+                    raise RuntimeError(
+                        f"--yolo-device {yolo_device} needs a CUDA build of PyTorch, and this one has none "
+                        f"(torch {torch.__version__}); on a Jetson install NVIDIA's JetPack wheel"
+                    )
             self._yolo_model = YOLO(yolo_model)  # downloads the weights on first use
             self._yolo_confidence = yolo_confidence
+            self._yolo_device = yolo_device
             self._yolo_model.predict(
-                np.zeros((480, 640, 3), np.uint8), verbose=False
+                np.zeros((480, 640, 3), np.uint8), device=yolo_device, verbose=False
             )  # warm-up: the first call is slow
         else:
             self._hog_detector = cv2.HOGDescriptor()
@@ -196,7 +206,9 @@ class CameraPersonTrigger:
     def _boxes(self, frame: np.ndarray) -> List[Tuple[int, int, int, int]]:
         """Person boxes (x0, y0, x1, y1) in pixels."""
         if self._yolo_model is not None:
-            result = self._yolo_model.predict(frame, classes=[0], conf=self._yolo_confidence, verbose=False)[0]
+            result = self._yolo_model.predict(
+                frame, classes=[0], conf=self._yolo_confidence, device=self._yolo_device, verbose=False
+            )[0]
             return [tuple(int(coordinate) for coordinate in box) for box in result.boxes.xyxy.cpu().numpy()]  # type: ignore[misc]
         scale = 480.0 / frame.shape[0]
         small = self._cv2.resize(frame, None, fx=scale, fy=scale)
