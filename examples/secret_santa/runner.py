@@ -1,5 +1,7 @@
 """Run one of the secret santa demo scenarios.
 
+Example usage:
+
 python runner.py gift-handover --dry-run
 python runner.py gift-handover --physics --trigger now --video out.gif
 python runner.py gift-handover-piper --physics --trigger now --viewer
