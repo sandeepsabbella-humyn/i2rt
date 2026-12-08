@@ -8,14 +8,21 @@ from core.planning import PlannedTrajectory, smooth_progress
 from i2rt.robots.robot import Robot
 
 
-def play(robot: Robot, trajectory: PlannedTrajectory, on_step=None) -> None:  # noqa: ANN001
-    """Stream the trajectory at its own rate. Absolute-time pacing so a slow tick does not stretch the motion."""
+def play(
+    robot: Robot,
+    trajectory: PlannedTrajectory,
+    on_step=None,  # noqa: ANN001
+    playback_slowdown: float = 1.0,
+) -> None:
+    """Stream the trajectory at its own rate, or ``playback_slowdown`` times slower. Absolute-time pacing so a slow tick
+    does not stretch the motion."""
+    pace_seconds = trajectory.timestep_seconds * playback_slowdown
     start_time = time.monotonic()
     for step_index, command in enumerate(trajectory.joint_positions):
         robot.command_joint_pos(command)
         if on_step is not None:
             on_step(step_index, command)
-        delay = start_time + (step_index + 1) * trajectory.timestep_seconds - time.monotonic()
+        delay = start_time + (step_index + 1) * pace_seconds - time.monotonic()
         if delay > 0:
             time.sleep(delay)
 

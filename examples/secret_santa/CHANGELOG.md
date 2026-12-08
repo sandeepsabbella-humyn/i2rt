@@ -26,6 +26,17 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   - The convention is recorded in `CLAUDE.md`. The README's commands were checked to parse when this changed.
 
 ### Added
+- **The single arm waits with its wrist bent back, and straightens it when a person is detected** (`gift-handover`,
+  `scene_2`; `look_wrist_tilt_deg` in `tasks/layouts.py`, `park_wrist_tilt_deg` in `TaskConfig`). The real wrist camera
+  looks down at the grasp site, about 60 degrees below the gripper's approach axis, so at the look pose it saw the
+  gripper's own fingertips, not the person standing ahead. While waiting, the arm now bends the wrist pitch joint
+  (joint 4) back by 60 degrees, which levels the camera. On a detection it first straightens the wrist back to the look
+  pose over 1.5 s, then plays the planned trajectory, which is **unchanged**; after the handover it tips the wrist back
+  up. Tipping the gripper up around the fingertips instead, which is how the look pose is specified, is unreachable
+  past about 45 degrees, because it swings the wrist down into the table. The simulation starts from the waiting pose
+  and straightens the wrist too (`with_waiting_pose`), so the viewer and the plan check cover it. The simulated wrist
+  camera looks along the approach axis, so `--trigger sim` does not see the person from the tilted pose: use
+  `--trigger now` to check it.
 - **`--camera-source` accepts a snapshot URL, and a `/dev/` path** (`perception/person_trigger.py`). An `http(s)://` URL
   containing `.jpg` is polled for one JPEG at a time, which is how the rig's camera page serves its live view
   (`/snapshot/cam_wrist_right.jpg`), so the person trigger can read a camera that another process already holds open.
@@ -184,6 +195,9 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
     pouch is softer.
 
 ### Fixed
+- **`--hardware.playback-slowdown` was ignored by `gift-handover`.** The single-arm path called `play()` without a
+  slowdown, so the flag was accepted and dropped; only the dual-arm path honoured it. `play()` now takes
+  `playback_slowdown`, and the wrist ramps above are slowed by it too.
 - **Piper `mirror_joint_signs` had joint 6 wrong** (`+1`, now `-1`), found by trying all 64 sign vectors against
   forward kinematics. A wrist roll of 0 or 180 degrees hides it, which is why the dual handover (yaw 0) never
   showed it; any other roll mirrored the wrong way (arm B's jaws ended up along Y while A's lay along X). The dual

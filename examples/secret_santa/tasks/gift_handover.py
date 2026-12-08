@@ -26,7 +26,7 @@ from core.contact_checks import ContactMonitor
 from core.dual_hardware import require_yam, resolve_channels
 from core.execution import play, ramp_to
 from core.physics import DisturbanceConfig, HandoverPhysics, summarize
-from core.planning import IKPlanner, PlannedTrajectory, Waypoint
+from core.planning import IKPlanner, PlannedTrajectory, Waypoint, smooth_progress
 from core.recording import (
     OVERVIEW_AZIMUTH_DEGREES,
     OVERVIEW_DISTANCE,
@@ -100,6 +100,10 @@ class TaskConfig:
     park_z: float = 0.27
     park_bearing_deg: float = 0.0
     park_pitch_deg: float = 10.0
+    park_wrist_tilt_deg: float = 0.0
+    """While it waits for a person, bend the wrist pitch joint back by this much from the look pose, so a wrist camera
+    that looks down at the grasp site looks level instead. The handover itself starts from the look pose: the wrist is
+    straightened first, so the planned trajectory is unchanged."""
     """Parked pose: the **look pose**. The gripper points at the person (bearing 0 = +X), tipped up by this angle,
     so the wrist camera sees them. ``park_radius``/``park_z`` place the fingertip midpoint. Every handover starts and
     ends here: the arm waits, and once the camera sees a person it travels to the gift, picks it up, delivers it,
@@ -337,8 +341,9 @@ def task_for_scene(layout: SceneLayout, base_y: float, gift_world_y: float) -> T
     ``base_y`` is where the arm stands and ``gift_world_y`` where its gift lies, both in the world frame. A layout that
     does not place gifts gives the task files' own defaults.
     """
+    defaults = TaskConfig()
     if layout.gift_world_x is None:
-        return TaskConfig()
+        return defaults
     gift_forward = layout.gift_world_x - layout.base_x
     gift_sideways = gift_world_y - base_y
     return TaskConfig(
@@ -350,7 +355,8 @@ def task_for_scene(layout: SceneLayout, base_y: float, gift_world_y: float) -> T
         approach_height=layout.approach_height,
         transit_height=layout.transit_height,
         table_z=layout.scene.gift_surface_z,
-        park_z=TaskConfig().park_z - layout.scene.gift_surface_z,  # the look pose stays 0.27 m above the table top
+        park_z=defaults.park_z - layout.scene.gift_surface_z,  # the look pose stays 0.27 m above the table top
+        park_wrist_tilt_deg=layout.look_wrist_tilt_deg,
     )
 
 
@@ -604,6 +610,30 @@ def _plan_via_observe_pose(
     )
 
 
+WRIST_PITCH_JOINT_INDEX = 3
+WRIST_STRAIGHTEN_SECONDS = 1.5
+
+
+def with_waiting_pose(
+    args: Args, park_joint_positions: np.ndarray, trajectory: PlannedTrajectory
+) -> PlannedTrajectory:
+    """The simulation's trajectory: it starts in the waiting pose (wrist bent back) and straightens the wrist before the
+    handover, as the real arm does. Unchanged when the task has no wrist tilt."""
+    if args.task.park_wrist_tilt_deg == 0.0:
+        return trajectory
+    park_row = np.append(park_joint_positions, args.task.open_gripper)
+    waiting_row = park_row.copy()
+    waiting_row[WRIST_PITCH_JOINT_INDEX] += np.radians(args.task.park_wrist_tilt_deg)
+    sample_count = max(int(WRIST_STRAIGHTEN_SECONDS / trajectory.timestep_seconds), 2)
+    progress = smooth_progress(np.linspace(0.0, 1.0, sample_count))[:, None]
+    straighten = waiting_row + progress * (park_row - waiting_row)
+    return PlannedTrajectory(
+        np.concatenate([straighten, trajectory.joint_positions]),
+        ["wrist_straighten"] * sample_count + trajectory.labels,
+        trajectory.timestep_seconds,
+    )
+
+
 def plan_handover(args: Args) -> Tuple[IKPlanner, np.ndarray, PlannedTrajectory]:
     """Plan once up front: the trajectory is identical every handover."""
     profile = get_arm_profile(args.arm_type, GripperType(args.gripper))
@@ -656,9 +686,12 @@ def _run_on_robot(
         zero_gravity_mode=False,
     )
     park_command = np.append(park_joint_positions, args.task.open_gripper)
+    wrist_ramp_seconds = WRIST_STRAIGHTEN_SECONDS * args.hardware.playback_slowdown
+    waiting_command = park_command.copy()
+    waiting_command[WRIST_PITCH_JOINT_INDEX] += np.radians(args.task.park_wrist_tilt_deg)
     with stop_on_termination_signals():
         try:
-            ramp_to(robot, park_command, seconds=PARK_RAMP_SECONDS)
+            ramp_to(robot, waiting_command, seconds=PARK_RAMP_SECONDS)
             input(
                 f"The arm is at its look pose on {channel}. Clear the workspace, hand on the power switch. "
                 "Press Enter to start (Ctrl-C stops and lowers it): "
@@ -667,9 +700,11 @@ def _run_on_robot(
                 if trigger is not None and not trigger.wait():  # type: ignore[attr-defined]
                     break
                 print("person detected -> handover")
-                play(robot, trajectory)
+                ramp_to(robot, park_command, seconds=wrist_ramp_seconds)
+                play(robot, trajectory, playback_slowdown=args.hardware.playback_slowdown)
                 if args.once or trigger is None:  # no trigger to wait on: one handover, like the other scenarios
                     break
+                ramp_to(robot, waiting_command, seconds=wrist_ramp_seconds)
                 time.sleep(args.cooldown_seconds)
                 if hasattr(trigger, "wait_clear"):
                     trigger.wait_clear()  # type: ignore[union-attr]
@@ -693,12 +728,13 @@ def _serve(
     simulation: HandoverPhysics,
     park_joint_positions: np.ndarray,
     trajectory: PlannedTrajectory,
+    simulated_trajectory: PlannedTrajectory,
     gopro: Optional[GoProStream] = None,
 ) -> None:
     trigger = _build_trigger(args, gopro)
     if not args.hardware.enabled:
         try:
-            raise SystemExit(0 if run_physics_loop(args, simulation, trajectory, trigger) else 1)
+            raise SystemExit(0 if run_physics_loop(args, simulation, simulated_trajectory, trigger) else 1)
         finally:
             _close_trigger(trigger)
     _run_on_robot(args, gripper, park_joint_positions, trajectory, trigger)
@@ -741,8 +777,12 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
             f"arm base {np.round(station.base_position, 3)}, gift at {np.round(station.pick_xyz, 3)}, "
             f"drop at {np.round(station.drop_xyz, 3)} (world frame)"
         )
+    simulated_trajectory = with_waiting_pose(args, park_joint_positions, trajectory)
     failures = simulation.check_plan(
-        [trajectory.joint_positions], [trajectory.labels], trajectory.timestep_seconds, args.checks
+        [simulated_trajectory.joint_positions],
+        [simulated_trajectory.labels],
+        simulated_trajectory.timestep_seconds,
+        args.checks,
     )
     _print_plan_check(simulation.plan_contact_monitors[0])
     if failures:
@@ -763,7 +803,7 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
             print(f"starting the GoPro webcam stream at {gopro.ip_address} ...")
             gopro.start()
             args.trigger, args.camera_source = "camera", gopro.url
-        _serve(args, gripper, simulation, park_joint_positions, trajectory, gopro)
+        _serve(args, gripper, simulation, park_joint_positions, trajectory, simulated_trajectory, gopro)
     finally:
         if gopro is not None:
             gopro.stop()

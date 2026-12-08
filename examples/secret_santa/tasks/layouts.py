@@ -77,6 +77,10 @@ class SceneLayout:
     setting it down: as high as both can reach with the jaws along X."""
     packet_hold_seconds: float = 0.0
     """Cooperative lift: how long the packet is held at the top before it is let go (someone collects it)."""
+    look_wrist_tilt_deg: float = 0.0
+    """How far the wrist pitch joint is bent back at the look pose, from the pose that points the gripper at the person.
+    The wrist camera looks down at the grasp site, tilted this far below the approach axis, so bending the wrist back
+    by the same angle makes it look level."""
     view: Optional[CameraView] = None
     """The overview camera for this scene. None: each scenario's own."""
 
@@ -129,6 +133,7 @@ def scene_2_layout(profile: ArmProfile) -> SceneLayout:
         packet_pick_world_x=0.20,
         packet_hoist_z=0.20,
         packet_hold_seconds=10.0,
+        look_wrist_tilt_deg=60.0,
         view=CameraView(lookat=(0.20, 0.0, 0.10), distance=2.7, azimuth_degrees=-30.0, elevation_degrees=-32.0),
     )
 
