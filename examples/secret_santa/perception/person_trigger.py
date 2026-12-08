@@ -52,7 +52,7 @@ class CameraPersonTrigger:
         confirm_frames: int = 5,
         min_box_height_fraction: float = 0.35,
         yolo_model: str = "yolov8n.pt",
-        yolo_confidence: float = 0.5,
+        yolo_confidence: float = 0.95,
         yolo_device: str = "cpu",
         preview: bool = False,
         stall_timeout_seconds: float = 3.0,
@@ -110,7 +110,7 @@ class CameraPersonTrigger:
             self._yolo_confidence = yolo_confidence
             self._yolo_device = yolo_device
             self._yolo_model.predict(
-                np.zeros((480, 640, 3), np.uint8), device=yolo_device, verbose=False
+                np.zeros((480, 640, 3), np.uint8), device=yolo_device, verbose=False,
             )  # warm-up: the first call is slow
         else:
             self._hog_detector = cv2.HOGDescriptor()
