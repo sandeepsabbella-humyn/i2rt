@@ -4,7 +4,7 @@ import time
 
 import numpy as np
 
-from core.planning import PlannedTrajectory, min_jerk
+from core.planning import PlannedTrajectory, smooth_progress
 from i2rt.robots.robot import Robot
 
 
@@ -24,6 +24,6 @@ def ramp_to(robot: Robot, target: np.ndarray, seconds: float, rate_hz: float = 5
     """Joint-space min-jerk move from wherever the robot is to ``target`` (arm + gripper)."""
     start = np.array(robot.get_joint_pos(), dtype=float)
     sample_count = max(int(seconds * rate_hz), 2)
-    for progress in min_jerk(np.linspace(0.0, 1.0, sample_count + 1)[1:]):
+    for progress in smooth_progress(np.linspace(0.0, 1.0, sample_count + 1)[1:]):
         robot.command_joint_pos(start + progress * (target - start))
         time.sleep(1.0 / rate_hz)

@@ -13,7 +13,7 @@ from typing import Callable, Deque, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from core.planning import min_jerk
+from core.planning import smooth_progress
 from core.safe_descent import DescentConfig, descend_to_home, stop_on_termination_signals
 from i2rt.robots.get_robot import get_yam_robot
 from i2rt.robots.robot import Robot
@@ -82,7 +82,7 @@ def ramp_together(robots: Sequence[Robot], targets: Sequence[np.ndarray], second
     """Joint-space min-jerk move of every robot, on one clock, from wherever each is to its target."""
     starts = [np.array(robot.get_joint_pos(), dtype=float) for robot in robots]
     sample_count = max(int(seconds * RAMP_RATE_HZ), 2)
-    for progress in min_jerk(np.linspace(0.0, 1.0, sample_count + 1)[1:]):
+    for progress in smooth_progress(np.linspace(0.0, 1.0, sample_count + 1)[1:]):
         for robot, start, target in zip(robots, starts, targets, strict=True):
             robot.command_joint_pos(start + progress * (np.asarray(target, dtype=float) - start))
         time.sleep(1.0 / RAMP_RATE_HZ)

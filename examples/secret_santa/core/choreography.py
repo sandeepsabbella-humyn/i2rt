@@ -10,7 +10,7 @@ from typing import List, Literal, Sequence, Tuple, Union
 
 import numpy as np
 
-from core.planning import min_jerk
+from core.planning import smooth_progress
 
 ROLE_COUNT = 6
 POSE_SIZE = ROLE_COUNT + 1
@@ -25,7 +25,7 @@ class Move:
 
     def sample(self, start_pose: np.ndarray, beat_seconds: float, timestep_seconds: float) -> np.ndarray:
         sample_count = max(round(self.beats * beat_seconds / timestep_seconds), 1)
-        progress = min_jerk(np.linspace(0.0, 1.0, sample_count + 1)[1:])
+        progress = smooth_progress(np.linspace(0.0, 1.0, sample_count + 1)[1:])
         return start_pose + progress[:, None] * (np.asarray(self.pose, float) - start_pose)
 
 

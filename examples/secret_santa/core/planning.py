@@ -16,10 +16,8 @@ from i2rt.robots.kinematics import Kinematics
 class Waypoint:
     name: str
     position: np.ndarray
-    rotation: np.ndarray
-    """3x3 orientation of ``grasp_site`` in the base frame."""
-    gripper_after: float
-    """Gripper command applied during the dwell at this waypoint (and held after)."""
+    rotation: np.ndarray  # 3x3 orientation of ``grasp_site`` in the base frame
+    gripper_after: float  # Gripper command applied during the dwell at this waypoint (and held after)
     dwell_seconds: float = 0.0
     joint_space: bool = False
     """Reach this waypoint by a joint-space move (IK only at the end point) instead of a straight Cartesian line.
@@ -33,30 +31,28 @@ class Waypoint:
 @dataclass
 class PlannerConfig:
     control_hz: float = 50.0
-    lin_speed: float = 0.12
-    """Peak-ish Cartesian speed, m/s. Kept slow: a person is within reach."""
-    ang_speed: float = 0.8
-    """Peak-ish angular speed, rad/s."""
+    lin_speed: float = 0.12  # Cartesian speed, m/s
+    ang_speed: float = 0.8  # Peak-ish angular speed, rad/s
     min_segment_seconds: float = 0.8
-    joint_move_speed: float = 0.7
-    """Peak-ish joint speed for the joint-space sweeps to and from the parked pose, rad/s."""
-    max_joint_speed: float = 1.5
-    """Hard limit on commanded joint speed, rad/s. Planning fails rather than exceeding it."""
+    joint_move_speed: float = 0.7  # Peak-ish joint speed for the joint-space sweeps to and from the parked pose, rad/s
+    max_joint_speed: float = 1.5  # Hard limit on commanded joint speed, rad/s. Planning fails otherwise.
     ik_pos_tol: float = 1e-3
     ik_ori_tol: float = 1e-2
 
 
 @dataclass
 class PlannedTrajectory:
-    joint_positions: np.ndarray
-    """(T, n_dofs) joint commands including the gripper as the last column."""
-    labels: List[str]
-    """Waypoint name each sample is heading towards, for logging and viewing."""
+    joint_positions: np.ndarray  # (T, n_dofs) joint commands including the gripper as the last column
+    labels: List[str]  # Waypoint name each sample is heading towards, for logging and viewing
     timestep_seconds: float
 
 
-def min_jerk(s: np.ndarray) -> np.ndarray:
-    return 10 * s**3 - 15 * s**4 + 6 * s**5
+def smooth_progress(time_fraction: np.ndarray) -> np.ndarray:
+    """Fraction of a move's distance covered after ``time_fraction`` of its time (both 0 to 1).
+
+    The minimum-jerk curve: velocity and acceleration are zero at both ends, so a move starts and stops without a jolt.
+    """
+    return 10 * time_fraction**3 - 15 * time_fraction**4 + 6 * time_fraction**5
 
 
 class IKPlanner:
@@ -135,7 +131,7 @@ class IKPlanner:
                 )
                 sample_count = max(int(np.ceil(duration_seconds / timestep_seconds)), 2)
                 segment_start_joint_positions = previous_joint_positions.copy()
-                for progress in min_jerk(np.linspace(0.0, 1.0, sample_count + 1)[1:]):
+                for progress in smooth_progress(np.linspace(0.0, 1.0, sample_count + 1)[1:]):
                     joint_positions = segment_start_joint_positions + progress * (
                         end_joint_positions - segment_start_joint_positions
                     )
@@ -165,7 +161,7 @@ class IKPlanner:
                     planner_config.min_segment_seconds,
                 )
                 sample_count = max(int(np.ceil(duration_seconds / timestep_seconds)), 2)
-                progress_curve = min_jerk(np.linspace(0.0, 1.0, sample_count + 1)[1:])
+                progress_curve = smooth_progress(np.linspace(0.0, 1.0, sample_count + 1)[1:])
                 slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([current_rotation, waypoint.rotation])))
                 for progress in progress_curve:
                     position = current_position + progress * (waypoint.position - current_position)

@@ -21,7 +21,7 @@ from typing import Callable, Iterator, Optional, Sequence
 
 import numpy as np
 
-from core.planning import min_jerk
+from core.planning import smooth_progress
 from i2rt.robots.robot import Robot
 
 logger = logging.getLogger(__name__)
@@ -78,7 +78,7 @@ def descend_to_home(robots: Sequence[Robot], config: Optional[DescentConfig] = N
         seconds = descent_seconds(travel, config)
         print(f"descending to the home pose over {seconds:.1f} s", flush=True)
         failed = set()
-        for progress in min_jerk(np.linspace(0.0, 1.0, max(int(seconds * config.rate_hz), 2) + 1)[1:]):
+        for progress in smooth_progress(np.linspace(0.0, 1.0, max(int(seconds * config.rate_hz), 2) + 1)[1:]):
             for index, start in starts.items():
                 if index in failed:
                     continue
