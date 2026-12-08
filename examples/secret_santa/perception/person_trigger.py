@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.request
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
@@ -24,10 +25,12 @@ class EnterTrigger:
 class CameraPersonTrigger:
     """Fires once a person has been seen in ``confirm_frames`` consecutive frames.
 
-    ``source`` is a device index (webcam, HDMI capture card) read with cv2.VideoCapture, or a ``udp://`` / ``rtsp://``
-    URL (a GoPro). A URL is read through an ``ffmpeg`` subprocess, which allows a short stream probe (first frame in
-    about 1.6 s, against 6.7 s through OpenCV) and, unlike OpenCV, can be killed and restarted when the stream
-    freezes. Frames are scaled to ``frame_size``. Without ``ffmpeg`` on PATH it falls back to OpenCV.
+    ``source`` is a device index (webcam, HDMI capture card) read with cv2.VideoCapture, an ``http://`` URL of a single
+    JPEG that the server refreshes (polled in a loop, e.g. the rig's ``/snapshot/<camera>.jpg``), or a ``udp://`` /
+    ``rtsp://`` URL (a GoPro). A ``udp://`` or ``rtsp://`` URL is read through an ``ffmpeg`` subprocess, which allows a
+    short stream probe (first frame in about 1.6 s, against 6.7 s through OpenCV) and, unlike OpenCV, can be killed and
+    restarted when the stream freezes. Frames are scaled to ``frame_size``. Without ``ffmpeg`` on PATH it falls back to
+    OpenCV.
 
     ``detector`` is ``"yolo"`` (Ultralytics, COCO class 0 = person; install ``ultralytics`` yourself, it is AGPL-3.0
     and not a repo dependency) or ``"hog"`` (OpenCV's built-in full-body detector, no extra dependency, weak). With
@@ -60,7 +63,12 @@ class CameraPersonTrigger:
         )
         self._ffmpeg_process: Optional[subprocess.Popen] = None
         self._video_capture = None
-        if self._uses_ffmpeg:
+        self._is_snapshot_source = (
+            isinstance(source, str) and source.startswith(("http://", "https://")) and ".jpg" in source
+        )
+        if self._is_snapshot_source:
+            self._fetch_snapshot()  # fails fast if the URL is wrong
+        elif self._uses_ffmpeg:
             self._spawn()
         else:
             if isinstance(source, str) and source.startswith(("udp://", "rtsp://")):
@@ -69,9 +77,11 @@ class CameraPersonTrigger:
                     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
                     "fflags;nobuffer|flags;low_delay|fifo_size;5000000|overrun_nonfatal;1",
                 )
-            self._video_capture = (
-                cv2.VideoCapture(source, cv2.CAP_FFMPEG) if isinstance(source, str) else cv2.VideoCapture(source)
-            )
+            if isinstance(source, str):
+                backend = cv2.CAP_V4L2 if source.startswith("/dev/") else cv2.CAP_FFMPEG
+                self._video_capture = cv2.VideoCapture(source, backend)
+            else:
+                self._video_capture = cv2.VideoCapture(source)
             if not self._video_capture.isOpened():
                 raise RuntimeError(f"cannot open camera source {source!r}")
         self._confirm_frame_count = confirm_frames
@@ -112,6 +122,15 @@ class CameraPersonTrigger:
         ]  # fmt: skip
         self._ffmpeg_process = subprocess.Popen(ffmpeg_command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
+    def _fetch_snapshot(self) -> np.ndarray:
+        separator = "&" if "?" in str(self._source) else "?"
+        url = f"{self._source}{separator}t={int(time.time() * 1000)}"  # the timestamp defeats HTTP caching
+        with urllib.request.urlopen(url, timeout=2.0) as response:
+            frame = self._cv2.imdecode(np.frombuffer(response.read(), np.uint8), self._cv2.IMREAD_COLOR)
+        if frame is None:
+            raise RuntimeError(f"{self._source!r} did not return a JPEG")
+        return frame
+
     def _restart(self) -> None:
         self._last_restart = time.monotonic()
         old_process = self._ffmpeg_process
@@ -124,7 +143,13 @@ class CameraPersonTrigger:
         frame_width, frame_height = self._frame_size
         frame_byte_count = frame_width * frame_height * 3
         while not self._stop_requested:
-            if self._uses_ffmpeg:
+            if self._is_snapshot_source:
+                try:
+                    self._frame = self._fetch_snapshot()
+                    self._last_frame_time, self._frame_count = time.monotonic(), self._frame_count + 1
+                except (OSError, RuntimeError):
+                    time.sleep(0.2)  # the server is busy or restarting: the stall warning covers a long outage
+            elif self._uses_ffmpeg:
                 process = self._ffmpeg_process
                 frame_bytes = (
                     process.stdout.read(frame_byte_count)

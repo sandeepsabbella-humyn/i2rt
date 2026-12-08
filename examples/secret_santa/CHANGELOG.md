@@ -26,6 +26,11 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   - The convention is recorded in `CLAUDE.md`. The README's commands were checked to parse when this changed.
 
 ### Added
+- **`--camera-source` accepts a snapshot URL, and a `/dev/` path** (`perception/person_trigger.py`). An `http(s)://` URL
+  containing `.jpg` is polled for one JPEG at a time, which is how the rig's camera page serves its live view
+  (`/snapshot/cam_wrist_right.jpg`), so the person trigger can read a camera that another process already holds open.
+  A `/dev/...` path is opened with the V4L2 backend; it used to go through OpenCV's FFMPEG backend, which cannot open a
+  local device by name.
 - **A second scene, `scene_2`, and `--scene scene_1|scene_2` on every scenario** (`tasks/layouts.py`,
   `core/scene.py`). The current layout is `scene_1`, unchanged: its plans and its physics results are bit-for-bit the
   same as before (checked against a baseline of all four scenarios). In `scene_2` the arms stand on the table's *front*
