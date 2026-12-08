@@ -14,6 +14,7 @@ from typing import Callable, Deque, Iterator, List, Optional, Sequence, Tuple
 import numpy as np
 
 from core.planning import min_jerk
+from core.safe_descent import DescentConfig, descend_to_home, stop_on_termination_signals
 from i2rt.robots.get_robot import get_yam_robot
 from i2rt.robots.robot import Robot
 from i2rt.robots.utils import ArmType, GripperType
@@ -21,6 +22,10 @@ from i2rt.robots.utils import ArmType, GripperType
 PARK_RAMP_SECONDS = 3.0
 RETREAT_GRIPPER_OPEN_SECONDS = 1.0
 RAMP_RATE_HZ = 50.0
+
+
+class ArmStalled(RuntimeError):
+    """An arm joint stayed far from its command: it is blocked (a hard stop, a collision, the table)."""
 
 
 class GripNotConfirmed(RuntimeError):
@@ -51,6 +56,10 @@ class HardwareOptions:
     """With --hardware.enabled: use kinematic SimRobots instead of the CAN bus, to rehearse this code path."""
     playback_slowdown: float = 1.0
     """Play the plan this many times slower (2 = half speed). Use 2 or more for the first run."""
+    stall_lag_radians: float = 0.5
+    """Stop the run if an arm joint stays this far from its command for ``stall_ticks`` in a row. The PD lag of a
+    healthy arm is under 0.4 rad even at the dance's top speed; a joint pushing on a stop is far beyond it."""
+    stall_ticks: int = 25
     grip_check: GripCheck = field(default_factory=GripCheck)
 
 
@@ -60,6 +69,8 @@ class GripBarrier:
     """Row at which both arms wait."""
     condition: Callable[[], bool]
     timeout_seconds: float = 5.0
+    describe: Callable[[], str] = lambda: ""
+    """What the condition saw, for the failure message."""
 
 
 def require_yam(arm_type: str) -> None:
@@ -83,6 +94,8 @@ def play_together(
     timestep_seconds: float,
     playback_slowdown: float = 1.0,
     barrier: Optional[GripBarrier] = None,
+    stall_lag_radians: Optional[float] = None,
+    stall_ticks: int = 25,
 ) -> None:
     """Stream every trajectory (T x 7) at the same instant, one row per ``timestep_seconds * playback_slowdown``.
 
@@ -94,15 +107,20 @@ def play_together(
     assert all(len(trajectory) == row_count for trajectory in trajectories), "the arms' plans must be the same length"
     pace_seconds = timestep_seconds * playback_slowdown
     start_time, held_seconds, barrier_passed = time.monotonic(), 0.0, barrier is None
+    lagging_ticks = [0] * len(robots)
     row = 0
     while row < row_count:
         for robot, trajectory in zip(robots, trajectories, strict=True):
             robot.command_joint_pos(trajectory[row])
+        if stall_lag_radians is not None:
+            lagging_ticks = _update_stall_counts(
+                robots, trajectories, row, lagging_ticks, stall_lag_radians, stall_ticks
+            )
         if barrier is not None and not barrier_passed and row == barrier.trajectory_index:
             if barrier.condition():
                 barrier_passed = True
             elif held_seconds >= barrier.timeout_seconds:
-                raise GripNotConfirmed(f"grip not confirmed after {barrier.timeout_seconds:.1f} s")
+                raise GripNotConfirmed(f"grip not confirmed after {barrier.timeout_seconds:.1f} s{barrier.describe()}")
             else:
                 held_seconds += pace_seconds
                 time.sleep(max(start_time + held_seconds + row * pace_seconds - time.monotonic(), 0.0))
@@ -111,6 +129,26 @@ def play_together(
         delay = start_time + held_seconds + row * pace_seconds - time.monotonic()
         if delay > 0:
             time.sleep(delay)
+
+
+def _update_stall_counts(
+    robots: Sequence[Robot],
+    trajectories: Sequence[np.ndarray],
+    row: int,
+    lagging_ticks: List[int],
+    stall_lag_radians: float,
+    stall_ticks: int,
+) -> List[int]:
+    """Count, per arm, the consecutive ticks a joint has been far from its command; raise ``ArmStalled`` at the limit."""
+    updated = []
+    for index, (robot, trajectory, count) in enumerate(zip(robots, trajectories, lagging_ticks, strict=True)):
+        lag = np.abs(np.asarray(robot.get_joint_pos(), dtype=float)[:6] - trajectory[row][:6])
+        count = count + 1 if lag.max() > stall_lag_radians else 0
+        if count >= stall_ticks:
+            joint = int(np.argmax(lag)) + 1
+            raise ArmStalled(f"arm {index}: joint {joint} is {np.degrees(lag.max()):.0f} deg from its command")
+        updated.append(count)
+    return updated
 
 
 def retreat_along_plan(
@@ -137,6 +175,17 @@ class GripMonitor:
         self.grip_check = grip_check
         self._history: List[Deque[Tuple[float, float]]] = [deque() for _ in robots]
 
+    def describe(self) -> str:
+        """The latest gripper position per arm and how far it moved over the settle window."""
+        readings = []
+        for index, history in enumerate(self._history):
+            if history:
+                positions = [position for _, position in history]
+                readings.append(
+                    f"arm {index}: gripper {positions[-1]:.3f}, moved {max(positions) - min(positions):.3f}"
+                )
+        return f" ({'; '.join(readings)}; needs above {self.grip_check.closed_margin} and still)"
+
     def __call__(self) -> bool:
         now = time.monotonic()
         settled = []
@@ -152,23 +201,31 @@ class GripMonitor:
 
 
 @contextmanager
-def open_robots(options: HardwareOptions, gripper: GripperType) -> Iterator[List[Robot]]:
+def open_robots(
+    options: HardwareOptions, gripper: GripperType, descent: Optional[DescentConfig] = None
+) -> Iterator[List[Robot]]:
+    """Open the robots, one per channel. On every way out (normal end, an error, Ctrl-C, ``kill``) the arms descend to
+    the home pose before their torque is released, because ``close()`` lets an arm fall."""
     robots: List[Robot] = []
-    try:
-        for channel in options.channels:
-            robots.append(
-                get_yam_robot(
-                    channel=channel,
-                    arm_type=ArmType.YAM,
-                    gripper_type=gripper,
-                    sim=options.sim_robots,
-                    zero_gravity_mode=False,
+    with stop_on_termination_signals():
+        try:
+            for channel in options.channels:
+                robots.append(
+                    get_yam_robot(
+                        channel=channel,
+                        arm_type=ArmType.YAM,
+                        gripper_type=gripper,
+                        sim=options.sim_robots,
+                        zero_gravity_mode=False,
+                    )
                 )
-            )
-        yield robots
-    finally:
-        for robot in robots:
-            robot.close()
+            yield robots
+        finally:
+            try:
+                descend_to_home(robots, descent)
+            finally:
+                for robot in robots:
+                    robot.close()
 
 
 def run_on_hardware(
@@ -179,29 +236,38 @@ def run_on_hardware(
     needs_grip_confirmation: bool = False,
     barrier_row: Optional[int] = None,
 ) -> bool:
-    """Run both plans on the arms; True if the run completed. Every plan starts and ends at the same pose, which is
-    where the arms are ramped to first and returned to last."""
+    """Run both plans on the arms; True if the run completed. Both arms are ramped to the first pose of their plan,
+    then (after Enter) play together; whatever ends the run, they descend to the home pose before release."""
     rest_commands = [trajectory[0] for trajectory in trajectories]
     with open_robots(options, gripper) as robots:
         barrier = None
         if needs_grip_confirmation:
             assert barrier_row is not None
             condition = (lambda: True) if options.sim_robots else GripMonitor(robots, options.grip_check)
-            barrier = GripBarrier(barrier_row, condition)
+            describe = (lambda: "") if options.sim_robots else condition.describe  # type: ignore[attr-defined]
+            barrier = GripBarrier(barrier_row, condition, describe=describe)
         completed = False
         try:
             ramp_together(robots, rest_commands, PARK_RAMP_SECONDS)
             input(
                 f"Both arms are at their first pose on {options.channels}. Clear the workspace, hand on the power "
-                "switch. Press Enter to start (Ctrl-C stops and parks): "
+                "switch. Press Enter to start (Ctrl-C stops and lowers them): "
             )
-            play_together(robots, trajectories, timestep_seconds, options.playback_slowdown, barrier)
+            play_together(
+                robots,
+                trajectories,
+                timestep_seconds,
+                options.playback_slowdown,
+                barrier,
+                options.stall_lag_radians,
+                options.stall_ticks,
+            )
             completed = True
         except GripNotConfirmed as failure:
             print(f"FAIL: {failure}; opening the grippers and backing out along the plan")
             retreat_along_plan(robots, trajectories, barrier_row or 0, timestep_seconds, options.playback_slowdown)
+        except ArmStalled as stall:
+            print(f"FAIL: {stall}; stopping and lowering the arms")
         except KeyboardInterrupt:
-            print("interrupted; returning to the first pose")
-        finally:
-            ramp_together(robots, rest_commands, PARK_RAMP_SECONDS)
+            print("interrupted; lowering the arms")
     return completed

@@ -70,24 +70,43 @@ along X and put it down unturned. The run passes when the packet arrives within 
 collisions. `--packet.pick-x`, `--packet.drop-x`, `--packet.size` and `--base-spacing` set the layout; the Piper's
 defaults are closer in because its top-down reach is shorter.
 
-### Real YAMs for the two-arm scenarios (not yet tested on hardware)
+### Real YAMs for the two-arm scenarios
 
 Arm A stands at `y = +d`, arm B at `y = -d`, both at `x = 0` on the table surface, both facing +X, with `d` = half the
-`--base-spacing` (0.30 m for the cooperative lift, 0.40 m for the dual handover and the dance). Measure between the two
-joint-1 axes. Arm A on `can0`, arm B on `can1`.
+`--base-spacing` (0.40 m for the dual handover and the dance, 0.60 m default for the cooperative lift). Measure between
+the two joint-1 axes. Arm A (the left one, looking along +X) is the **first** channel, arm B the second.
 
 ```bash
 # rehearse the code path with kinematic robots first (no CAN bus); press Enter when asked
-python examples/secret_santa/runner.py cooperative-lift --hardware.enabled --hardware.sim-robots
-# real arms, first run at half speed
-python examples/secret_santa/runner.py cooperative-lift --hardware.enabled --hardware.playback-slowdown 2
-python examples/secret_santa/runner.py dual-gift-handover --hardware.enabled --hardware.playback-slowdown 2
-python examples/secret_santa/runner.py dance --hardware.enabled --hardware.playback-slowdown 2
+python examples/secret_santa/runner.py dance --hardware.enabled --hardware.sim-robots
+# real arms, first run at one-third speed; --hardware.channels is left-arm bus first
+python examples/secret_santa/runner.py dance --hardware.enabled --hardware.channels can_left can_right --hardware.playback-slowdown 3
+python examples/secret_santa/runner.py dual-gift-handover --hardware.enabled --hardware.channels can_left can_right --hardware.playback-slowdown 3
+# arms 0.8 m apart: pull the drop in so joint 4 keeps a margin
+python examples/secret_santa/runner.py cooperative-lift --base-spacing 0.8 --packet.drop-x 0.30 --hardware.enabled --hardware.channels can_left can_right --hardware.playback-slowdown 3
 ```
+
+The two USB-CAN adapters swap names (`can0`/`can1`) when re-plugged. Pin them by USB serial as in
+[docs/guides/set-persistent-can-ids.md](../../docs/guides/set-persistent-can-ids.md), then check which arm answers on
+which name before any motion (power one arm off: its channel stops answering).
 
 Each run plans and collision-checks first and refuses on a failure. Then both arms ramp over 3 s to the plan's first pose
 (joint-space, **not** collision-checked: start both from a clear pose), and wait for Enter. Hand on the power switch.
 The default positions are the simulation's: place the packet or gifts exactly where the run prints them.
+
+**Safety behaviour** ([core/dual_hardware.py](core/dual_hardware.py), [core/safe_descent.py](core/safe_descent.py)):
+- Whatever ends a run (finish, error, Ctrl-C, `kill`), the arms first descend to the home pose (joints 2-6 at 0, over at
+  least 2 s) before their torque is released, because releasing a raised arm lets it fall.
+- A **stall guard** stops the run and lowers the arms if any joint stays more than 0.5 rad from its command for 25 ticks
+  (`--hardware.stall-lag-radians`, `--hardware.stall-ticks`).
+- The cooperative lift waits at the end of the close step until both grippers have stopped short of fully closed; if
+  that never happens in 5 s, both grippers open and both arms back out along the plan's own path. The failure message
+  prints each gripper's reading.
+
+**Joint 1 caveat.** On this rig joint 1 was re-zeroed at "straight ahead", which moved the zero 90 degrees from the
+factory zero the model's limits `[-150, +180]` are defined against. The real range is now about `[-241, +89]` while the
+software still allows +180, so never command joint 1 past about +85 degrees on the real arms. See the
+CHANGELOG's hardware notes.
 
 ## Quick start: reproduce the reference run
 

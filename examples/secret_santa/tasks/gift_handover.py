@@ -28,6 +28,7 @@ from core.physics import ControlConfig, DisturbanceConfig, HandoverPhysics, summ
 from core.planning import IKPlanner, PlannedTrajectory, PlannerConfig, Waypoint
 from core.recording import SnapshotRecorder, VideoRecorder, point_overview_camera
 from core.report import print_physics_report
+from core.safe_descent import descend_to_home, stop_on_termination_signals
 from core.scene import SceneConfig
 from core.station import ArmStation
 from perception.gopro import GoProStream
@@ -529,27 +530,31 @@ def _run_on_robot(
         channel=args.channel, arm_type=ArmType.YAM, gripper_type=gripper, sim=args.sim, zero_gravity_mode=False
     )
     park_command = np.append(park_joint_positions, args.task.open_gripper)
-    try:
-        ramp_to(robot, park_command, seconds=PARK_RAMP_SECONDS)
-        while True:
-            if trigger is not None and not trigger.wait():  # type: ignore[attr-defined]
-                break
-            print("person detected -> handover")
-            play(robot, trajectory)
-            if args.once:
-                break
-            time.sleep(args.cooldown_seconds)
-            if hasattr(trigger, "wait_clear"):
-                trigger.wait_clear()  # type: ignore[union-attr]
-    except KeyboardInterrupt:
-        print("interrupted; returning to park")
-    finally:
-        # close() zeroes torque and the arm sags, so park it first.
+    with stop_on_termination_signals():
         try:
             ramp_to(robot, park_command, seconds=PARK_RAMP_SECONDS)
+            while True:
+                if trigger is not None and not trigger.wait():  # type: ignore[attr-defined]
+                    break
+                print("person detected -> handover")
+                play(robot, trajectory)
+                if args.once:
+                    break
+                time.sleep(args.cooldown_seconds)
+                if hasattr(trigger, "wait_clear"):
+                    trigger.wait_clear()  # type: ignore[union-attr]
+        except KeyboardInterrupt:
+            print("interrupted; returning to park")
         finally:
-            _close_trigger(trigger)
-            robot.close()
+            # close() zeroes torque and the arm sags, so park it first, then lower it to the home pose.
+            try:
+                ramp_to(robot, park_command, seconds=PARK_RAMP_SECONDS)
+            finally:
+                _close_trigger(trigger)
+                try:
+                    descend_to_home([robot])
+                finally:
+                    robot.close()
 
 
 def _serve(

@@ -127,3 +127,40 @@ def test_only_yam_arms_are_driven() -> None:
     require_yam("yam")
     with pytest.raises(SystemExit):
         require_yam("piper")
+
+
+class StuckRobot(FakeRobot):
+    """Accepts commands but its joint 1 never moves, like an arm pushing on a hard stop."""
+
+    def command_joint_pos(self, command: np.ndarray) -> None:
+        self.commands.append(np.array(command, dtype=float))
+
+    def get_joint_pos(self) -> np.ndarray:
+        return np.zeros(7)
+
+
+def test_a_stuck_joint_stops_the_run_before_the_plan_ends() -> None:
+    from core.dual_hardware import ArmStalled
+
+    healthy, stuck = FakeRobot(np.zeros(7)), StuckRobot(np.zeros(7))
+    with pytest.raises(ArmStalled):
+        play_together(
+            [healthy, stuck],
+            [make_trajectory(200, 0.0), make_trajectory(200, 0.0)],
+            TIMESTEP_SECONDS,
+            stall_lag_radians=5.0,
+            stall_ticks=10,
+        )
+    assert len(stuck.commands) < 200
+
+
+def test_a_healthy_arm_never_trips_the_stall_guard() -> None:
+    robots = [FakeRobot(np.zeros(7)), FakeRobot(np.zeros(7))]
+    play_together(
+        robots,
+        [make_trajectory(60, 0.0), make_trajectory(60, 0.0)],
+        TIMESTEP_SECONDS,
+        stall_lag_radians=0.5,
+        stall_ticks=10,
+    )
+    assert len(robots[0].commands) == 60

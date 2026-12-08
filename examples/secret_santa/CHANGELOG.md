@@ -6,20 +6,68 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **Stall guard for the real arms** (`ArmStalled` in `core/dual_hardware.py`). `play_together` reads every arm's joints
+  each tick and stops the run when any joint stays `--hardware.stall-lag-radians` (0.5 rad) away from its command for
+  `--hardware.stall-ticks` (25) ticks in a row; `run_on_hardware` then lowers the arms through the safe descent. A healthy
+  arm lags under 0.4 rad even at the dance's top speed; a joint pushing on a stop is far beyond it. Found necessary when
+  a scratch script drove joint 1 into its mechanical stop for about 16 s without noticing.
+- **`DescentConfig.keep_base_rotation`** folds joints 2-6 to home but leaves joint 1 where it is, so an arm facing
+  somewhere other than forward descends still facing there. `open_robots(..., descent=)` passes it through.
+- **Grip failure message names the readings**: `GripNotConfirmed` now says each gripper's latest position and how far it
+  moved over the settle window, so a failed grip can be told apart (no packet, a miss, or thresholds that do not fit).
+
+### Changed
+- **Hardware exit path**: `run_on_hardware` no longer ramps back to the first pose on the way out; the safe descent
+  (every joint to 0, joint 1 kept if asked) replaces it for every exit.
+
+### Hardware notes (found on the real arms, not yet fixed in code)
+- **Joint 1's zero is 90 degrees off the simulation's, on both arms.** The arms rest folded and pointing along +X
+  reading about +90 degrees, and joint 1 = 0 pointed along -y, the table edge. Joint 1 was re-zeroed at "straight
+  ahead" with `set_zero.py` (left read +92.05, right +88.27 degrees just before). The model's joint limits
+  (`[-150, +180]` degrees) are mechanical stops defined against the *factory* zero, so after the re-zero they no longer
+  match: the real range is about `[-241, +89]` (left; measured: the arm stalled at 88.9). The software still allows up
+  to +180, so a command past +85 degrees drives joint 1 into its stop. No scenario plans past +54 degrees today
+  (the dual handover's arm B needs +90 and was not re-run).
+  `original = current + offset`, with the offsets above, converts to the factory frame. The hardware layer does not apply
+  them yet.
+- **The cooperative lift at 0.8 m spacing**: joint 4 reaches its -97 degree limit at the default drop (x = 0.40 m);
+  `--packet.drop-x 0.30` leaves 23 degrees. Run it as `--base-spacing 0.8 --packet.drop-x 0.30`.
+- **Runs on the real arms**: the dance completed at one-third speed several times; the dual handover completed once;
+  the cooperative lift reached the grip barrier and stopped there ("grip not confirmed after 5 s"), so the arms backed
+  out and nothing was lifted. The cause (no packet, a miss, or the grip thresholds) is not known yet.
+
+### Added
+- **Controlled descent before the torque is cut** (`core/safe_descent.py`). `robot.close()` zeroes every motor's torque,
+  so an arm still raised when it was released fell. `descend_to_home(robots)` now moves every arm joint to 0 (the folded
+  pose a YAM rests in) on one clock, as a joint-space min-jerk ramp at no more than 0.5 rad/s (at least 2 s), holds
+  0.5 s, and only then do the callers `close()`.
+  - **Used on every way out**: `open_robots` (dual handover, dance, cooperative lift) and the single-arm
+    `_run_on_robot`. Normal end, an exception, Ctrl-C and `kill` all run it; the old return-to-the-first-pose ramp on
+    exit is gone, the descent replaces it.
+  - **`stop_on_termination_signals`** turns SIGTERM and SIGHUP into `KeyboardInterrupt`, so a `kill` or a closed
+    terminal reaches the `finally` blocks like Ctrl-C does.
+  - **Cannot be stopped half way**: Ctrl-C is ignored while the descent runs (main thread), so a second interrupt
+    cannot leave an arm raised just before its torque goes. A robot that cannot be read or commanded is skipped and the
+    others still come down; the function never raises.
+  - The gripper is left where it is: opening it mid-carry would drop what it holds.
+  - Not collision-checked, because it has to work from any pose the run stopped in; every scenario's poses fold toward
+    the base.
+
+### Added
 - **Real YAMs for the dual handover, the dance and the cooperative lift** (`core/dual_hardware.py`, `--hardware.enabled`
-  on `dual-gift-handover`, `dance` and `cooperative-lift`). Two arms on two CAN buses (`--hardware.channels can0 can1`:
-  arm A at +y first, arm B at -y second), one process, one clock.
+  on `dual-gift-handover`, `dance` and `cooperative-lift`). Two arms on two CAN buses (`--hardware.channels can_left can_right` on this rig,
+  default `can0 can1`: arm A at +y first, arm B at -y second), one process, one clock.
   - `run_on_hardware`: open both robots (`get_yam_robot`, which runs the startup motor checks), ramp both to the first
     pose of their plan, wait for **Enter** (one keypress starts both arms; the cameras are not used), play both plans
-    row by row on an absolute schedule, then ramp both back to that pose before `close()`. Ctrl-C does the same.
+    row by row on an absolute schedule, then lower both arms through the safe descent before `close()`. Ctrl-C does the same.
   - `--hardware.playback-slowdown` plays the same plan N times slower (use 2 or more on the first run).
   - **Grip barrier on hardware** (cooperative lift): both arms hold the last close-step row until each gripper has
     stopped short of fully closed (`GripCheck`: position above 0.05, moving less than 0.005 over 0.3 s). A real
     gripper reports one position, so "both fingers touch" from the simulation becomes "the jaws stalled on something".
     If it never settles (5 s), both grippers open and both arms walk back along the plan's own checked path.
   - `--hardware.sim-robots` rehearses the same code path with kinematic `SimRobot`s (no CAN bus, grip check skipped).
-  - YAM only: `--hardware.enabled` with a Piper variant exits with a message. Not tested on real arms yet; the
-    first ramp to the first pose is joint-space and not collision-checked.
+  - YAM only: `--hardware.enabled` with a Piper variant exits with a message. The first ramp to the first pose is
+    joint-space and not collision-checked.
 
 ### Added
 - **Two arms lift one packet together: `cooperative-lift` and `cooperative-lift-piper`**
