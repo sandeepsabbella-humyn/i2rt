@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Secret Santa demo: a tour of the code</title>
+<style>
+  :root { --bg:#fbfbfa; --fg:#1d2024; --muted:#5b6470; --line:#dcdfe3; --accent:#1f5fbf; --code:#f0f2f5; --warn:#8a4b00; --warnbg:#fff4e0; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#15181c; --fg:#e6e8eb; --muted:#9aa4b0; --line:#2c323a; --accent:#7db0ff; --code:#1f242a; --warn:#ffb866; --warnbg:#2a2113; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 24px 20px 80px; display:grid; grid-template-columns: 210px 1fr; gap: 32px; }
+  nav { position: sticky; top: 16px; align-self:start; font-size:14px; }
+  nav a { display:block; padding:3px 0; color:var(--muted); text-decoration:none; }
+  nav a:hover { color:var(--accent); }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 21px; margin: 44px 0 8px; padding-top: 8px; border-top:1px solid var(--line); }
+  h3 { font-size: 16px; margin: 24px 0 4px; }
+  p { margin: 8px 0; }
+  .lede { color:var(--muted); margin-bottom: 24px; }
+  code { background:var(--code); padding:1px 5px; border-radius:4px; font:13.5px ui-monospace,SFMono-Regular,Menlo,monospace; }
+  pre { background:var(--code); padding:12px 14px; border-radius:6px; overflow-x:auto; font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  pre code { background:none; padding:0; }
+  a { color:var(--accent); }
+  table { border-collapse: collapse; width:100%; margin: 10px 0; font-size:14.5px; }
+  th, td { text-align:left; vertical-align:top; padding:6px 10px; border-bottom:1px solid var(--line); }
+  th { font-weight:600; color:var(--muted); font-size:13px; text-transform:uppercase; letter-spacing:.03em; }
+  td.num { white-space:nowrap; color:var(--muted); font-variant-numeric: tabular-nums; }
+  .note { background:var(--warnbg); border-left:3px solid var(--warn); padding:8px 12px; margin:14px 0; border-radius:0 6px 6px 0; }
+  .note b { color:var(--warn); }
+  ol li, ul li { margin: 3px 0; }
+  .tag { display:inline-block; font-size:12px; padding:0 6px; border-radius:10px; background:var(--code); color:var(--muted); margin-left:4px; }
+  @media (max-width: 820px) { .wrap { grid-template-columns: 1fr; } nav { position:static; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<nav>
+  <strong>Contents</strong>
+  <a href="#idea">1. The big idea</a>
+  <a href="#map">2. File map</a>
+  <a href="#flow">3. One run, end to end</a>
+  <a href="#layers">4. Reading order</a>
+  <a href="#scenarios">5. The four scenarios</a>
+  <a href="#hardware">6. The real-arm path</a>
+  <a href="#conventions">7. Conventions and gotchas</a>
+  <a href="#cookbook">8. Where to change things</a>
+  <a href="#tests">9. Tests</a>
+  <a href="#commands">10. Commands</a>
+  <a href="#open">11. What is not done</a>
+</nav>
+
+<main>
+<h1>Secret Santa demo: a tour of the code</h1>
+<p class="lede">Everything lives in <code>examples/secret_santa/</code>. Line numbers are from the commit <code>da64322</code> and will drift as the files change; the function and class names will not.</p>
+
+<h2 id="idea">1. The big idea</h2>
+<p>Every scenario does the same three things, in this order:</p>
+<ol>
+  <li><b>Plan once.</b> A task file turns a few numbers (where the gift is, where to drop it) into waypoints. An IK planner turns the waypoints into a <code>PlannedTrajectory</code>: one row per 20 ms, six joint angles plus a gripper command (0 closed, 1 open), plus a text label per row (<code>above_pick</code>, <code>grasp</code>, <code>grasp:gripper</code>, <code>lift</code>, ...).</li>
+  <li><b>Check the plan with no dynamics.</b> <code>HandoverPhysics.check_plan</code> poses the MuJoCo scene at every row and reports any collision (self, arm/table, fingers/table, arm/arm). A plan that fails is refused before anything moves.</li>
+  <li><b>Run the plan somewhere.</b> Either in the MuJoCo physics simulation (the arm tracks the plan under PD control, with the gift as a real object), or on the real YAMs (<code>run_on_hardware</code>). The plan is the same either way.</li>
+</ol>
+<p>Two arms are handled by <em>planning once</em>: arm B's trajectory is arm A's with a per-joint sign flip (a mirror about the x-z plane).</p>
+
+<h2 id="map">2. File map</h2>
+<table>
+<tr><th>File</th><th>Lines</th><th>What it is</th></tr>
+<tr><td><a href="runner.py">runner.py</a></td><td class="num">24</td><td>The only entry point. A <code>SCENARIOS</code> dict of eight names (each scenario plus a <code>-piper</code> variant) turned into tyro sub-commands.</td></tr>
+<tr><td colspan="3"><b>core/</b>: building blocks shared by every scenario</td></tr>
+<tr><td><a href="core/arm_profile.py">core/arm_profile.py</a></td><td class="num">113</td><td><code>ArmProfile</code>: everything that differs between a YAM and a Piper (model path, control mode, gains, finger joints, <code>mirror_joint_signs</code>). <code>yam_profile</code>, <code>piper_profile</code>, <code>get_arm_profile</code>.</td></tr>
+<tr><td><a href="core/station.py">core/station.py</a></td><td class="num">34</td><td><code>ArmStation</code>: one arm <em>placed</em> in the scene (profile, base position, pick/drop in world frame, name prefix <code>""</code> or <code>"b_"</code>). <code>owns_gift</code>/<code>gift_prefix</code> let two stations share one packet.</td></tr>
+<tr><td><a href="core/scene.py">core/scene.py</a></td><td class="num">294</td><td><code>build_scene</code>: assembles the MuJoCo model (arms, table, gift, person stand-in, wrist camera, finger pads).</td></tr>
+<tr><td><a href="core/arm_controller.py">core/arm_controller.py</a></td><td class="num">284</td><td><code>ArmController</code>: drives one simulated arm. Torque PD with gravity comp (YAM) or the model's own position actuators (Piper). <code>is_gripping_gift</code> is the sim's grip test.</td></tr>
+<tr><td><a href="core/physics.py">core/physics.py</a></td><td class="num">559</td><td><code>HandoverPhysics</code>: the dynamic plant for N arms. <code>check_plan</code>, <code>run</code> (global tick loop, per-arm start gates, the grip barrier), <code>summarize</code> (pass/fail numbers).</td></tr>
+<tr><td><a href="core/contact_checks.py">core/contact_checks.py</a></td><td class="num">139</td><td><code>ContactMonitor</code>: sorts every contact into a kind (<code>self</code>, <code>arm_table</code>, <code>arm_gift</code>, <code>finger_table</code>, <code>finger_gift</code>, <code>inter_arm</code>) and keeps the worst depth of each.</td></tr>
+<tr><td><a href="core/planning.py">core/planning.py</a></td><td class="num">203</td><td><code>Waypoint</code>, <code>IKPlanner</code> (<code>fk</code>, <code>solve</code>, <code>plan</code>), <code>PlannedTrajectory</code>, <code>min_jerk</code>.</td></tr>
+<tr><td><a href="core/choreography.py">core/choreography.py</a></td><td class="num">106</td><td>The dance's language: <code>Move</code>, <code>Wave</code>, <code>Segment</code>, <code>assemble</code>.</td></tr>
+<tr><td><a href="core/recording.py">core/recording.py</a></td><td class="num">139</td><td><code>VideoRecorder</code> (GIFs), <code>SnapshotRecorder</code> (wrist-camera frames).</td></tr>
+<tr><td><a href="core/report.py">core/report.py</a></td><td class="num">57</td><td><code>print_physics_report</code>: the text you see after a simulated run.</td></tr>
+<tr><td><a href="core/execution.py">core/execution.py</a></td><td class="num">29</td><td><code>play</code> and <code>ramp_to</code>: single-arm streaming, used by the single-arm hardware path.</td></tr>
+<tr><td><a href="core/dual_hardware.py">core/dual_hardware.py</a></td><td class="num">273</td><td><b>The real-arm runner for two arms.</b> <code>run_on_hardware</code>, <code>play_together</code>, <code>ramp_together</code>, the stall guard, the grip barrier, <code>open_robots</code>. See section 6.</td></tr>
+<tr><td><a href="core/safe_descent.py">core/safe_descent.py</a></td><td class="num">123</td><td><code>descend_to_home</code> and <code>stop_on_termination_signals</code>: lower the arms before the torque is cut.</td></tr>
+<tr><td colspan="3"><b>tasks/</b>: one file per scenario. Each plans, checks, then runs in sim or on hardware</td></tr>
+<tr><td><a href="tasks/gift_handover.py">tasks/gift_handover.py</a></td><td class="num">630</td><td>The original single-arm handover. <code>TaskConfig</code> holds the geometry. Also the single-arm real-robot path (<code>_run_on_robot</code>).</td></tr>
+<tr><td><a href="tasks/dual_gift_handover.py">tasks/dual_gift_handover.py</a></td><td class="num">279</td><td>Two arms, each handing over its own gift. Arm B is arm A mirrored.</td></tr>
+<tr><td><a href="tasks/dance.py">tasks/dance.py</a></td><td class="num">344</td><td>The choreographed dance, in joint space only.</td></tr>
+<tr><td><a href="tasks/cooperative_lift.py">tasks/cooperative_lift.py</a></td><td class="num">310</td><td>Both arms lift one packet together. Has the grip barrier.</td></tr>
+<tr><td colspan="3"><b>perception/</b></td></tr>
+<tr><td><a href="perception/sim_camera.py">perception/sim_camera.py</a></td><td class="num">144</td><td><code>SimCamera</code>, <code>SimPersonOracle</code>, <code>SimWaitForPerson</code>: the simulated wrist camera and the gate for <code>--trigger sim</code>. (<code>person_trigger.py</code> and <code>gopro.py</code> are the real-camera counterparts, written earlier.)</td></tr>
+<tr><td colspan="3"><b>elsewhere</b></td></tr>
+<tr><td><a href="tests/">tests/</a></td><td class="num">6 files</td><td>63 test cases. See section 9.</td></tr>
+<tr><td><a href="../../i2rt/robot_models/arm/agileX_piper/README.md">i2rt/robot_models/arm/agileX_piper/</a></td><td class="num">-</td><td>The Piper's MuJoCo model (from Menagerie), with <code>grasp_site</code> and <code>tcp_site</code> added to <code>link6</code>.</td></tr>
+<tr><td><a href="CHANGELOG.md">CHANGELOG.md</a>, <a href="README.md">README.md</a></td><td class="num">-</td><td>The history of every architectural change, and the user-facing docs.</td></tr>
+</table>
+
+<h2 id="flow">3. One run, end to end</h2>
+<p>This is the path for <code>dual-gift-handover</code>; the other scenarios differ only in how they plan.</p>
+<pre><code>runner.py                      picks the scenario by name (tyro sub-command)
+  |
+  v
+tasks/dual_gift_handover.run(args)
+  |
+  |-- plan_pair(args)                                      dual_gift_handover.py
+  |     |-- plan_handover(Args(...))                       gift_handover.py   (arm A only)
+  |     |     |-- build_waypoints(task, profile, ...)      park -> above_pick -> grasp -> lift -> ... -> park
+  |     |     `-- IKPlanner.plan(waypoints)                -> PlannedTrajectory (rows x 7, labels)
+  |     `-- mirror_joint_positions(...)                    arm B = arm A with profile.mirror_joint_signs
+  |
+  |-- build_simulation(args, pair)                         make_stations() -> HandoverPhysics(build_scene(...))
+  |-- simulation.check_plan(...)                           pose every row, report any contact: refuse if it fails
+  |
+  |-- (--dry-run)                                          stop here
+  |
+  |-- (--hardware.enabled)  -> core/dual_hardware.run_on_hardware(...)     the real arms (section 6)
+  `-- (default)             -> run_physics(...) -> HandoverPhysics.run(...) the simulated arms
+                                                    `-> summarize() + print_physics_report()
+</code></pre>
+<p>A <b>plan row</b> is <code>[joint1 ... joint6, gripper]</code>. The plan runs at 50 Hz (<code>PlannerConfig.control_hz</code>). The planned gripper command goes straight to the real gripper, and the sim controller maps it onto the finger joints.</p>
+
+<h2 id="layers">4. Reading order</h2>
+<p>Bottom up, each layer only needs the one before it:</p>
+<ol>
+  <li><b><a href="core/arm_profile.py">arm_profile.py</a> and <a href="core/station.py">station.py</a></b> (150 lines). What an arm is, and where it stands. Start with <code>ArmProfile</code> at line 26.</li>
+  <li><b><a href="core/planning.py">planning.py</a></b>. <code>IKPlanner.plan</code> (line 97) is the heart of the plan: straight lines plus slerp between waypoints, IK on every sample, min-jerk timing, and it raises if a sample is unreachable, below the table, outside the joint limits, or too fast.</li>
+  <li><b><a href="tasks/gift_handover.py">gift_handover.py</a></b>, only <code>TaskConfig</code> (line 51), <code>build_waypoints</code> (169) and <code>plan_handover</code> (486). This shows the waypoint sequence every scenario reuses.</li>
+  <li><b><a href="core/scene.py">scene.py</a></b>, <code>build_scene</code> (line 40) and the helpers under it. What the simulation world contains.</li>
+  <li><b><a href="core/physics.py">physics.py</a></b>. First <code>check_plan</code> (line 197), then <code>run</code> (328). <code>run</code> is the tick loop: each tick every arm gets a position/velocity/gripper command, MuJoCo steps, and contacts are scanned on every physics step.</li>
+  <li><b><a href="tasks/dual_gift_handover.py">dual_gift_handover.py</a></b>. How one plan becomes two arms (<code>plan_pair</code>, line 92; <code>make_stations</code>, 107).</li>
+  <li><b><a href="core/dual_hardware.py">dual_hardware.py</a></b> and <b><a href="core/safe_descent.py">safe_descent.py</a></b> last, once the plan side is clear.</li>
+</ol>
+
+<h2 id="scenarios">5. The four scenarios</h2>
+<table>
+<tr><th>Scenario</th><th>Plan comes from</th><th>What is special</th></tr>
+<tr><td><b>gift-handover</b><br><span class="tag">single arm</span></td><td><code>plan_handover</code> (line 486)</td><td>The reference. Park at the look pose, wait for a person (camera, Enter, or <code>--trigger sim</code>), pick, carry, release, park. Real-robot version: <code>_run_on_robot</code> (line 522).</td></tr>
+<tr><td><b>dual-gift-handover</b></td><td><code>plan_pair</code> (92)</td><td>Arm B's joints = arm A's × <code>mirror_joint_signs</code>. Each arm has its own start gate, wrist camera and person stand-in. Bases at <code>y = ±spacing/2</code> (0.80 m).</td></tr>
+<tr><td><b>dance</b></td><td><code>plan_dance</code> (223)</td><td>No IK at all: poses are fractions of each arm's measured safe swing (<code>ROLE_BINDINGS</code>), so one choreography (<code>SEGMENTS</code>) works on both arm types. Beats, not seconds.</td></tr>
+<tr><td><b>cooperative-lift</b></td><td><code>plan_lift</code> (153)</td><td>One shared packet (a single station owns it). Arm A is planned for its end of the packet; arm B is the mirror, then <code>_reflect_tool_positions_exactly</code> (137) nudges its tool onto the exact reflection by IK. The <b>grip barrier</b>: lift-off waits for both grips. Jaws along world X means top-down yaw −90°.</td></tr>
+</table>
+<p>The Piper variants swap <code>ArmProfile</code> and a smaller <code>TaskConfig</code> (<code>piper_task_config</code>, line 285). Everything else is shared. The Piper has no real-hardware path here.</p>
+
+<h2 id="hardware">6. The real-arm path</h2>
+<p>The task files only <em>plan</em>. When <code>--hardware.enabled</code> is set, each task's <code>run()</code> hands its trajectories to <code>run_on_hardware</code> in <a href="core/dual_hardware.py">core/dual_hardware.py</a>, which does all of this:</p>
+<pre><code>run_on_hardware(options, gripper, trajectories, timestep, ...)
+  |
+  |  with open_robots(options, gripper) as robots:        opens one get_yam_robot per CAN channel
+  |      |                                                (channels[0] = arm A, the +y / left arm)
+  |      |-- ramp_together(robots, first_rows, 3 s)       joint-space ramp to the plan's first pose
+  |      |-- input("... Press Enter")                     you start it
+  |      |-- play_together(robots, trajectories, ...)     both arms, one clock, one row per tick
+  |      |       |-- each tick: command both arms, then check the stall guard
+  |      |       `-- at barrier_row: hold until GripMonitor says both grips are in (else GripNotConfirmed)
+  |      `-- on GripNotConfirmed -> retreat_along_plan()  open grippers, walk back along the plan
+  |
+  |  finally (every exit):  descend_to_home(robots)  then robot.close()   (the torque goes only after this)
+</code></pre>
+
+<h3>What protects what</h3>
+<table>
+<tr><th>Risk</th><th>Guard</th><th>Where</th></tr>
+<tr><td>A bad plan (collision, unreachable)</td><td>Planner refuses; <code>check_plan</code> refuses</td><td><code>planning.py:97</code>, <code>physics.py:197</code></td></tr>
+<tr><td>Wrong motor type or register</td><td>Start-up checks inside <code>get_yam_robot</code> (repo-level, not ours)</td><td><code>i2rt/motor_drivers/motor_check.py</code></td></tr>
+<tr><td>A joint pushing on a stop or an obstacle</td><td><b>Stall guard</b>: a joint more than 0.5 rad from its command for 25 ticks raises <code>ArmStalled</code></td><td><code>dual_hardware.py:134</code> (<code>_update_stall_counts</code>)</td></tr>
+<tr><td>Lifting with nothing in the grippers</td><td><b>Grip barrier</b>: <code>GripMonitor</code> needs each gripper to stop short of fully closed</td><td><code>dual_hardware.py:170</code></td></tr>
+<tr><td>Arms falling when the torque is cut</td><td><b>Safe descent</b> before <code>close()</code>, on every exit incl. <code>kill</code></td><td><code>safe_descent.py:51</code>, <code>dual_hardware.py:204</code></td></tr>
+<tr><td>A second Ctrl-C during the descent</td><td>SIGINT is ignored while it runs</td><td><code>safe_descent.py:95</code></td></tr>
+<tr><td>Starting without you</td><td>The Enter prompt; slowdown flag for first runs</td><td><code>dual_hardware.py:231</code>, <code>--hardware.playback-slowdown</code></td></tr>
+</table>
+<div class="note"><b>Not covered by any guard:</b> the first 3 s ramp to the plan's first pose is a straight joint-space move and is <em>not</em> collision-checked, and the descent is not collision-checked either. And joint 1 is not clipped to its real mechanical stops (see section 7).</div>
+
+<h2 id="conventions">7. Conventions and gotchas</h2>
+<ul>
+  <li><b>World frame.</b> Origin on the table, midway between the arm bases. +X points away from the arms, +Z up. Arm A (the first station, the left arm looking along +X) is at <code>y = +spacing/2</code>, arm B at <code>-spacing/2</code>. Each arm's own frame has +X = joint 1 at 0.</li>
+  <li><b>Names in the scene.</b> The first arm keeps its MuJoCo names; later arms are prefixed <code>b_</code>. Always go through <code>station.name(...)</code> and <code>station.gift_name(...)</code> instead of hard-coding strings.</li>
+  <li><b>Plan labels.</b> The grasp is split in two: <code>grasp</code> (moving there) and <code>grasp:gripper</code> (the gripper closing, arm still). <code>plan_lift</code> uses the last <code>grasp:gripper</code> row as the barrier row. <code>summarize</code> assumes the labels start with <code>grasp</code> and <code>release</code>.</li>
+  <li><b>Mirroring.</b> <code>ArmProfile.mirror_joint_signs</code> (YAM <code>-1 +1 +1 +1 -1 -1</code>, Piper <code>-1 +1 +1 -1 +1 -1</code>). The sign vectors were found by trying all 64 against forward kinematics. A wrist roll of 0° or 180° hides a wrong sign, which is how the Piper's joint 6 stayed wrong until the cooperative lift.</li>
+  <li><b>Channels.</b> <code>--hardware.channels</code> is arm A first. On this rig the adapters are pinned by serial to <code>can_left</code> (arm A) and <code>can_right</code> (arm B). Default is <code>can0 can1</code>, which swap on re-plug.</li>
+  <li><b>Joint-1 zero (important).</b> The motors were re-zeroed at "straight ahead", which is 90° from the factory zero the model's limits <code>[-150°, +180°]</code> are defined against. The real range is now about <code>[-241°, +89°]</code>, but the software still allows +180°. The offsets read at the re-zero were +92.05° (left) and +88.27° (right): <code>original = current + offset</code>. The hardware layer does not apply them yet.</li>
+  <li><b>Closing a robot zeroes its torque</b> and the arm drops. That is why every hardware exit goes through the descent first.</li>
+  <li><b>The gripper command is normalised</b> (0 closed, 1 open) in plans, sim and hardware alike. <code>GripCheck.closed_margin = 0.05</code> is my guess at "stalled on something": it has not been calibrated against your gripper reading on a 6 cm packet.</li>
+</ul>
+
+<h2 id="cookbook">8. Where to change things</h2>
+<table>
+<tr><th>I want to...</th><th>Change</th></tr>
+<tr><td>Move the gift, the drop or the look pose</td><td><code>TaskConfig</code> (<code>gift_handover.py:51</code>), or the CLI: <code>--task.drop-xyz ...</code>, <code>--task.pick-radius ...</code></td></tr>
+<tr><td>Change the arm spacing</td><td><code>--base-spacing</code>. It also moves the picks (they are relative to each base).</td></tr>
+<tr><td>Change the packet size, pick or drop (cooperative lift)</td><td><code>PacketConfig</code> (<code>cooperative_lift.py:53</code>): <code>--packet.size</code>, <code>--packet.pick-x</code>, <code>--packet.drop-x</code></td></tr>
+<tr><td>Run the real arms slower</td><td><code>--hardware.playback-slowdown 3</code></td></tr>
+<tr><td>Loosen or tighten the stall guard</td><td><code>--hardware.stall-lag-radians</code>, <code>--hardware.stall-ticks</code></td></tr>
+<tr><td>Change what counts as a closed grip on hardware</td><td><code>GripCheck</code> (<code>dual_hardware.py:36</code>)</td></tr>
+<tr><td>Change how the arms lower at the end</td><td><code>DescentConfig</code> (<code>safe_descent.py:35</code>): speed, minimum time, settle time, <code>keep_base_rotation</code></td></tr>
+<tr><td>Change the dance</td><td>Edit <code>SEGMENTS</code> in <code>dance.py</code>. Poses are role fractions, so it works on both arm types.</td></tr>
+<tr><td>Add a new two-arm scenario</td><td>Copy the shape of <code>dual_gift_handover.py</code>: plan a trajectory per arm, build stations, <code>check_plan</code>, then call <code>run_on_hardware</code> or <code>HandoverPhysics.run</code>. Add it to <code>SCENARIOS</code> in <code>runner.py</code>. Both plans must start and end at the same pose and be the same length.</td></tr>
+<tr><td>Chain scenarios in one session</td><td>Not built. The pieces compose (<code>open_robots</code>, <code>play_together</code>); a sequencer would call them in turn. See section 11.</td></tr>
+</table>
+
+<h2 id="tests">9. Tests</h2>
+<p>All hardware-free. They run the planner and the MuJoCo scene, and use fake robots for the hardware layer.</p>
+<table>
+<tr><th>File</th><th>What it pins down</th></tr>
+<tr><td><code>test_gift_handover_plan.py</code></td><td>The single-arm plan is pinned (shape, labels hash, checksum) for YAM and Piper, so refactors cannot change it silently; it has no collisions and ends at the park pose; the observe pose is top-down over the pick spot; the Piper's tool sites share the flange axes.</td></tr>
+<tr><td><code>test_dual_gift_handover.py</code></td><td>Arm A equals the single-arm plan; arm B is its mirror; the stations are mirrored about the table centre; the pair has no collisions between arms or with anything else; each arm sees only the person in front of it.</td></tr>
+<tr><td><code>test_dance.py</code></td><td>Both arms move for the same time and end at their look poses; mirrored segments reflect arm A, identical segments move both alike and solos differ; no collisions between arms or with the table; the mirror signs follow the joints each role drives.</td></tr>
+<tr><td><code>test_cooperative_lift.py</code></td><td>B is A reflected within IK tolerance; jaws along X at pick and drop; the packet is not turned; the barrier row; one shared packet.</td></tr>
+<tr><td><code>test_dual_hardware.py</code></td><td>Both arms get every row in order; the barrier holds then skips no row; a stuck joint raises <code>ArmStalled</code>; the retreat; the grip monitor.</td></tr>
+<tr><td><code>test_safe_descent.py</code></td><td>Arms reach home together; gripper untouched; speed limit; a silent robot does not block the other; Ctrl-C ignored during descent; <code>SIGTERM</code> becomes an interrupt.</td></tr>
+</table>
+<p>Run them (the project venv has no pytest; use any pytest on the path): <code>PYTHONPATH=&lt;dir with pytest&gt; .venv/bin/python -m pytest examples/secret_santa/tests -q</code></p>
+
+<h2 id="commands">10. Commands</h2>
+<pre><code># everything below runs from the repo root, with the project venv
+.venv/bin/python examples/secret_santa/runner.py --help
+.venv/bin/python examples/secret_santa/runner.py dance --dry-run            # plan and check only
+.venv/bin/python examples/secret_santa/runner.py dance --viewer             # watch the simulation
+.venv/bin/python examples/secret_santa/runner.py dual-gift-handover --video out.gif   # headless: MUJOCO_GL=egl
+
+# rehearse the real-arm code path with kinematic robots (no CAN bus)
+.venv/bin/python examples/secret_santa/runner.py dance --hardware.enabled --hardware.sim-robots
+
+# the real arms, one-third speed, left-arm bus first
+.venv/bin/python examples/secret_santa/runner.py dance --hardware.enabled \
+    --hardware.channels can_left can_right --hardware.playback-slowdown 3
+
+# arms 0.8 m apart: pull the drop in so joint 4 keeps a margin
+.venv/bin/python examples/secret_santa/runner.py cooperative-lift --base-spacing 0.8 --packet.drop-x 0.30 \
+    --hardware.enabled --hardware.channels can_left can_right --hardware.playback-slowdown 3
+</code></pre>
+
+<h2 id="open">11. What is not done</h2>
+<ul>
+  <li><b>Joint-1 offsets are not applied in the hardware layer</b>, so joint 1 is not limited to its real stops (about +89°). No planned scenario goes past +54°, but a mistyped target could.</li>
+  <li><b>No sequencer.</b> Each <code>--hardware.enabled</code> run opens the arms, plays one scenario and lowers them. Chaining scenarios would be a new thin caller of the same functions.</li>
+  <li><b>No Piper hardware driver.</b> <code>--hardware.enabled</code> exits with a message for the Piper variants.</li>
+  <li><b>The grip thresholds are uncalibrated</b> (see section 7).</li>
+  <li><b>The real arms have never been run through a full cooperative lift.</b> The last attempt stopped at the grip barrier, by design.</li>
+  <li><b>The single-arm real-robot path</b> (<code>_run_on_robot</code>) gained the safe descent but has not been run on the arm.</li>
+  <li><b><code>tune_gains.py</code></b> is an older gain-tuning script; its <code>--mode analyze</code> was already broken before this work.</li>
+</ul>
+</main>
+</div>
+</body>
+</html>
