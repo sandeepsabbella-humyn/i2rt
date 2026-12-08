@@ -25,6 +25,12 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
     `--video` with `--hardware.enabled`, and `--hardware.sim-robots` or `--hardware.channels` without it.
   - The convention is recorded in `CLAUDE.md`. The README's commands were checked to parse when this changed.
 
+### Fixed
+- **The snapshot camera source polled without a limit** (`perception/person_trigger.py`). The reader thread fetched and
+  decoded JPEGs as fast as it could, holding the GIL, in the same process as the arm's control thread: on the Jetson a
+  different motor failed to enable on each start (`fail to communicate with the motor N`). It now polls at most ten times
+  a second.
+
 ### Added
 - **`--yolo-device` for `gift-handover`** (`perception/person_trigger.py`). YOLO ran on the CPU, which on a Jetson can
   starve the arm's 1 kHz control thread: a motor then reports `loss communication` and the control thread dies. `0`

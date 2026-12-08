@@ -10,6 +10,10 @@ from typing import List, Optional, Tuple, Union
 
 import numpy as np
 
+SNAPSHOT_POLL_SECONDS = 0.1
+"""At most 10 snapshots a second: polling flat out would hold the GIL and starve a robot control thread in the same
+process."""
+
 
 class EnterTrigger:
     """Press Enter to pretend a person arrived. For bring-up and sim."""
@@ -154,11 +158,13 @@ class CameraPersonTrigger:
         frame_byte_count = frame_width * frame_height * 3
         while not self._stop_requested:
             if self._is_snapshot_source:
+                poll_started = time.monotonic()
                 try:
                     self._frame = self._fetch_snapshot()
                     self._last_frame_time, self._frame_count = time.monotonic(), self._frame_count + 1
                 except (OSError, RuntimeError):
                     time.sleep(0.2)  # the server is busy or restarting: the stall warning covers a long outage
+                time.sleep(max(0.0, SNAPSHOT_POLL_SECONDS - (time.monotonic() - poll_started)))
             elif self._uses_ffmpeg:
                 process = self._ffmpeg_process
                 frame_bytes = (
