@@ -21,9 +21,17 @@ class CheckConfig:
     """Minimum distance from the TCP (flange frame) to the gift box, metres."""
 
 
-ROLE_OTHER, ROLE_ARM, ROLE_FINGER, ROLE_TABLE, ROLE_GIFT, ROLE_OTHER_STATION, ROLE_PARTNER_ARM, ROLE_PARTNER_FINGER = (
-    range(8)
-)
+(
+    ROLE_OTHER,
+    ROLE_ARM,
+    ROLE_FINGER,
+    ROLE_TABLE,
+    ROLE_GIFT,
+    ROLE_OTHER_STATION,
+    ROLE_PARTNER_ARM,
+    ROLE_PARTNER_FINGER,
+    ROLE_CHAIR,
+) = range(9)
 
 
 @dataclass
@@ -54,6 +62,9 @@ class ContactMonitor:
             for body_name in (*other.profile.arm_body_names,)
         } | {model.body(other.gift_name("gift")).id for other in other_stations} - {own_gift_body_id}
         self.kinds = ("self", "arm_table", "arm_gift", "finger_table", "finger_gift")
+        has_chair = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "chair_seat") >= 0
+        if has_chair:
+            self.kinds += ("arm_chair", "finger_chair")
         if other_stations:
             self.kinds += ("inter_arm",)
         self.role = np.full(model.ngeom, ROLE_OTHER, dtype=int)
@@ -71,6 +82,8 @@ class ContactMonitor:
                 self.role[geom_id] = ROLE_OTHER_STATION
             elif name == "floor" or name.startswith("table"):
                 self.role[geom_id] = ROLE_TABLE
+            elif name in ("chair_seat", "chair_side_left", "chair_side_right"):
+                self.role[geom_id] = ROLE_CHAIR
             elif name == station.gift_name("gift_geom"):
                 self.role[geom_id] = ROLE_GIFT
         self._kind = {
@@ -79,6 +92,8 @@ class ContactMonitor:
             (ROLE_ARM, ROLE_TABLE): "arm_table",
             (ROLE_ARM, ROLE_GIFT): "arm_gift",
             (ROLE_FINGER, ROLE_TABLE): "finger_table",
+            (ROLE_ARM, ROLE_CHAIR): "arm_chair",
+            (ROLE_FINGER, ROLE_CHAIR): "finger_chair",
             (ROLE_FINGER, ROLE_GIFT): "finger_gift",
             (ROLE_ARM, ROLE_OTHER_STATION): "inter_arm",
             (ROLE_FINGER, ROLE_OTHER_STATION): "inter_arm",

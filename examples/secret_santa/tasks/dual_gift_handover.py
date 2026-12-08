@@ -15,37 +15,53 @@ from typing import Annotated, Callable, List, Literal, Optional, Tuple
 
 import numpy as np
 import tyro
-from core.arm_profile import ArmProfile
+from core.arm_profile import ArmProfile, get_arm_profile
 from core.contact_checks import CheckConfig
 from core.dual_hardware import HardwareOptions, require_yam, run_on_hardware
 from core.physics import ControlConfig, HandoverPhysics, TrackingLog, summarize
 from core.planning import PlannedTrajectory, PlannerConfig
-from core.recording import VideoRecorder, point_overview_camera
+from core.recording import (
+    OVERVIEW_AZIMUTH_DEGREES,
+    OVERVIEW_ELEVATION_DEGREES,
+    VideoRecorder,
+    point_overview_camera,
+)
 from core.report import print_physics_report
-from core.scene import SceneConfig
 from core.station import ArmStation
 from perception.sim_camera import SimCamera, SimPersonOracle, SimWaitForPerson, WristInset
 
 from i2rt.robots.utils import GripperType
-from tasks.gift_handover import Args, TaskConfig, pick_xyz, piper_task_config, plan_handover
+from tasks.gift_handover import (
+    MIRROR_SIGNS_OF_POSITION,
+    Args,
+    TaskConfig,
+    mirror_joint_positions,
+    pick_xyz,
+    piper_task_config,
+    plan_handover,
+    task_for_scene,
+)
+from tasks.layouts import CameraView, SceneLayout, camera_view, get_layout, require_yam_for_scene, scene_config_for
 
 SETTLE_SECONDS = 1.0
 VIEWER_SHUTDOWN_SECONDS = 0.5
-MIRROR_SIGNS_OF_POSITION = np.array([1.0, -1.0, 1.0])
-TABLE_MARGIN_BESIDE_ARMS = 0.55
 OVERVIEW_LOOKAT = (0.25, 0.0, 0.05)
 OVERVIEW_DISTANCE = 2.0
+DEFAULT_VIEW = CameraView(OVERVIEW_LOOKAT, OVERVIEW_DISTANCE, OVERVIEW_AZIMUTH_DEGREES, OVERVIEW_ELEVATION_DEGREES)
 ARM_LABELS = ("arm A", "arm B")
 ARM_PREFIXES = ("", "b_")
 
 
 @dataclass
 class DualArgs:
+    scene: Literal["scene_1", "scene_2"] = "scene_1"
+    """Which scene to run in (see ``tasks/layouts.py``). ``scene_2`` takes its geometry from the layout and ignores
+    ``--task.*``."""
     arm_type: Literal["yam", "piper"] = "yam"
     gripper: Literal["linear_4310", "linear_3507", "crank_4310"] = "linear_4310"
     """Gripper of the YAM arms (the Piper has its own)."""
-    base_spacing: float = 0.80
-    """Distance between the two arm bases, metres."""
+    base_spacing: Optional[float] = None
+    """Distance between the two arm bases, metres. None: the scene's own (0.80 in scene_1, 0.66 in scene_2)."""
     dry_run: bool = False
     """Plan and check for collisions only."""
     viewer: bool = False
@@ -72,7 +88,6 @@ class DualArgs:
 @dataclass
 class DualPiperArgs(DualArgs):
     arm_type: Literal["yam", "piper"] = "piper"
-    base_spacing: float = 0.80
     task: TaskConfig = field(default_factory=piper_task_config)
 
 
@@ -82,17 +97,25 @@ class PlannedPair:
     trajectories: List[PlannedTrajectory]
 
 
-def mirror_joint_positions(profile: ArmProfile, joint_positions: np.ndarray) -> np.ndarray:
-    """Reflect a (T, 7) trajectory (six joints, then the gripper command) about the arm's x-z plane."""
-    mirrored = joint_positions.copy()
-    mirrored[:, :6] *= profile.mirror_joint_signs
-    return mirrored
+def resolve_scene(
+    scene_name: str, arm_type: str, gripper: str, base_spacing: Optional[float], task: TaskConfig
+) -> Tuple[SceneLayout, TaskConfig, float]:
+    """The layout, arm A's task in its own frame, and the base spacing a handover-style run uses.
+
+    ``scene_1`` keeps the ``--task`` given on the command line; ``scene_2`` takes its task from the layout."""
+    require_yam_for_scene(scene_name, arm_type)
+    layout = get_layout(scene_name, get_arm_profile(arm_type, GripperType(gripper)))
+    spacing = base_spacing if base_spacing is not None else layout.handover_spacing
+    if scene_name == "scene_1":
+        return layout, task, spacing
+    return layout, task_for_scene(layout, spacing / 2, layout.gift_offset_y), spacing
 
 
 def plan_pair(args: DualArgs) -> PlannedPair:
     """Plan arm A once; arm B is its reflection."""
+    layout, task, spacing = resolve_scene(args.scene, args.arm_type, args.gripper, args.base_spacing, args.task)
     planner, _, trajectory_a = plan_handover(
-        Args(arm_type=args.arm_type, gripper=args.gripper, task=args.task, planner=args.planner)
+        Args(arm_type=args.arm_type, gripper=args.gripper, task=task, planner=args.planner)
     )
     profile = planner.profile
     trajectory_b = PlannedTrajectory(
@@ -100,18 +123,18 @@ def plan_pair(args: DualArgs) -> PlannedPair:
         list(trajectory_a.labels),
         trajectory_a.timestep_seconds,
     )
-    stations = make_stations(profile, args.task, args.base_spacing)
+    stations = make_stations(profile, task, spacing, layout.base_x)
     return PlannedPair(stations, [trajectory_a, trajectory_b])
 
 
-def make_stations(profile: ArmProfile, task: TaskConfig, base_spacing: float) -> List[ArmStation]:
-    """Arm A at +y and arm B at -y; B's gift and drop are the reflection of A's."""
+def make_stations(profile: ArmProfile, task: TaskConfig, base_spacing: float, base_x: float = 0.0) -> List[ArmStation]:
+    """Arm A at +y and arm B at -y, both ``base_x`` along x; B's gift and drop are the reflection of A's."""
     pick_in_base_frame = pick_xyz(task)
     drop_in_base_frame = np.array(task.drop_xyz)
     stations = []
     for index, base_y in enumerate((base_spacing / 2, -base_spacing / 2)):
         sign = MIRROR_SIGNS_OF_POSITION if index == 1 else np.ones(3)
-        base_position = (0.0, base_y, 0.0)
+        base_position = (base_x, base_y, 0.0)
         stations.append(
             ArmStation(
                 profile,
@@ -126,19 +149,15 @@ def make_stations(profile: ArmProfile, task: TaskConfig, base_spacing: float) ->
 
 
 def make_simulation(
-    stations: List[ArmStation], task: TaskConfig, base_spacing: float, control: ControlConfig
+    stations: List[ArmStation], layout: SceneLayout, task: TaskConfig, base_spacing: float, control: ControlConfig
 ) -> HandoverPhysics:
-    scene_config = SceneConfig(
-        table_z=task.table_z,
-        table_y_half=base_spacing / 2 + TABLE_MARGIN_BESIDE_ARMS,
-        gift_size=task.gift_size,
-        gift_mass=task.gift_mass,
-    )
+    scene_config = scene_config_for(layout, base_spacing, task.table_z, task.gift_size, task.gift_mass)
     return HandoverPhysics(stations, scene_config, control=control)
 
 
 def build_simulation(args: DualArgs, pair: PlannedPair) -> HandoverPhysics:
-    return make_simulation(pair.stations, args.task, args.base_spacing, args.control)
+    layout, task, spacing = resolve_scene(args.scene, args.arm_type, args.gripper, args.base_spacing, args.task)
+    return make_simulation(pair.stations, layout, task, spacing, args.control)
 
 
 def _print_plan_check(simulation: HandoverPhysics) -> None:
@@ -182,6 +201,7 @@ def _report(simulation: HandoverPhysics, args: DualArgs, tracking_logs: List[Opt
 
 
 def run_physics(args: DualArgs, simulation: HandoverPhysics, pair: PlannedPair) -> bool:
+    view = camera_view(get_layout(args.scene, simulation.profile), DEFAULT_VIEW)
     gates: List[Optional[Callable[[float], bool]]] = [None] * len(pair.stations)
     cameras: List[SimCamera] = []
     wrist_insets: List[Callable[[], np.ndarray]] = []
@@ -201,8 +221,10 @@ def run_physics(args: DualArgs, simulation: HandoverPhysics, pair: PlannedPair) 
             simulation.profile.mount_body_name,
             shows_wrench=False,
             wrist_insets=wrist_insets,
-            overview_lookat=OVERVIEW_LOOKAT,
-            overview_distance=OVERVIEW_DISTANCE,
+            overview_lookat=view.lookat,
+            overview_distance=view.distance,
+            overview_azimuth_degrees=view.azimuth_degrees,
+            overview_elevation_degrees=view.elevation_degrees,
         )
         on_frame = video_recorder.on_frame
     viewer = None
@@ -210,7 +232,7 @@ def run_physics(args: DualArgs, simulation: HandoverPhysics, pair: PlannedPair) 
         import mujoco.viewer
 
         viewer = mujoco.viewer.launch_passive(simulation.model, simulation.data)
-        point_overview_camera(viewer.cam, OVERVIEW_LOOKAT, OVERVIEW_DISTANCE)
+        point_overview_camera(viewer.cam, view.lookat, view.distance, view.azimuth_degrees, view.elevation_degrees)
     try:
         tracking_logs = simulation.run(
             [trajectory.joint_positions for trajectory in pair.trajectories],

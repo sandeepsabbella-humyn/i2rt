@@ -6,6 +6,68 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **A second scene, `scene_2`, and `--scene scene_1|scene_2` on every scenario** (`tasks/layouts.py`,
+  `core/scene.py`). The current layout is `scene_1`, unchanged: its plans and its physics results are bit-for-bit the
+  same as before (checked against a baseline of all four scenarios). In `scene_2` the arms stand on the table's *front*
+  edge, 66 cm apart (`y = +-0.33`), with a chair in front of the table; the YAM only, in simulation, for now.
+  - **World**: x = 0 is the table's front edge, +X points toward the chair and the person, z = 0 the table top. Each base's
+    front face is flush with the edge, so every joint-1 axis sits half a base depth behind it: `base_x = -0.035`, read from
+    the base mesh in the arm's own XML (`yam_base_front_extent`), not typed in.
+  - **Chair** (`ChairConfig`): a 50 x 50 cm seat 12 cm from the table edge (x 0.12 to 0.62), top at z = 0.05 above the table
+    top. The chair is smooth and sleek, with **side walls** modelled as a triangular plate along each side edge of the seat
+    (`ChairConfig.side_wall_height`): no height at the front edge, rising straight to 20 cm (the backrest's height) at the back,
+    3 cm thick. The backrest itself is not modelled: no trajectory goes near it. The gifts rest on the seat; the person
+    stands at x = 0.75, a little behind the chair. The walls are convex meshes in the contact checks like the seat, and a test
+    pushes the tool into one and requires it to be caught. The existing trajectories do not touch them.
+  - **Chair collision checks**: `ContactMonitor` gains `arm_chair` and `finger_chair` (present only when the scene has a
+    chair), enforced in `check_plan` and in every physics step like the table. A test pushes the tool into the seat and
+    requires it to be caught.
+  - **Gifts**: one 4 x 4 x 6 cm cube per arm at world `(0.30, +-0.10)` on the seat, picked with the gripper straight down.
+    The cooperative lift's packet is at `(0.20, 0)`.
+  - **Drops** are in *each arm's own frame*: azimuth 0 from +X, **0.58 m out and 0.20 m up** (`(-0.035 + 0.58, +-0.33, 0.20)` in
+    the world, about 20 cm in front of the person), with the gripper **tipped forward 45 degrees**, then release. The person
+    catches it in real life, so the simulation judges delivery where the gift was *let go*
+    (`SceneConfig.person_catches_gift`, `summarize`'s `gift_release_error_m`), not where it ends up (it falls to the seat, or
+    past it beside the seat for the outer drop).
+  - **The cooperative lift hoists the packet and holds it** instead of setting it down on the chair
+    (`SceneLayout.packet_hoist_z`, `packet_hold_seconds`; `TaskConfig.release_at_top` and `hold_seconds`; off in `scene_1`). Both
+    arms lift it straight up as high as they can reach, 0.20 m in the arm base frame (15 cm above the seat), hold it 10 s, open
+    the grippers (someone collects it), and return to the look pose; the exit path then does the safe descent and cuts the
+    torque. The report checks the packet moved less than 20 mm while held (it moved 6 mm). 0.20 m is the ceiling of a rigid
+    packet with the jaws along X: IK fails from 0.205 m. Tipping the grippers sideways would reach 0.29 to 0.34 m, but only if the
+    two arms tip in opposite senses, which a rigid packet does not allow.
+  - **The gift is carried back to the look pose, then extended to the drop** (`TaskConfig.carry_via_park`, off by default so
+    `scene_1` plans are unchanged; on in `scene_2`). Waypoints: grasp, lift, `carry_to_park` (joint space, to the look pose),
+    `extend_to_drop` (joint space, to the straight-down drop pose), release, `park_return`. There is no straight carry at a
+    fixed height any more, which was the first thing to fail when the drop moved out.
+  - **Reach**: "reach out" meant the *drop* (the hand-off to the person). With the gripper straight down the arm reaches 0.20 m high
+    out to 0.30 m from the base, 0.18 m at 0.35 m, 0.16 m at 0.40 m, 0.12 m at 0.45 m (measured). The limit is geometry, not a joint limit:
+    the wrist must sit above the fingertips, which costs about 0.3 m of the arm's 0.79 m reach. Joint 4 touches its -97 degree limit
+    at the extreme, but relaxing it by 30 degrees gains at most 2 cm, and joints 2 and 3 gain nothing. With the new carry the drop plans
+    out to 0.42 m at 0.14 m up, 0.44 m at 0.12 m and 0.46 m at 0.10 m, and not past that. Straight down was then relaxed
+    for the drop (`SceneLayout.drop_tilt_deg`): tipped 30 degrees it plans out to 0.55 m at 0.20 m up, tipped 45 degrees out to
+    0.60 m, and 0.65 m does not plan; it is at 0.58 m / 0.20 m with 45 degrees. The cooperative lift's drop can go out to about 0.36 m
+    before the arms exceed the joint-speed limit, so it is at 0.34 m. Other numbers in `scene_2_layout` that differ from the task
+    defaults: the approach above the gift is 5 cm (was 10) and the lift height 0.14 m.
+  - **The look pose stays 0.27 m above the table top** in both scenes. `park_z` is measured from the gift surface, which is
+    the seat in `scene_2`, so `task_for_scene` subtracts the seat height. Without it the look pose sat at 0.32 m and the
+    dance tracked about 10% worse (tool-tip error 9.2 mm RMS, 53.7 mm peak, against 8.4 and 47.9 in `scene_1`); with it the
+    two match.
+  - **The single-arm handover in `scene_2` is the right arm of the dual handover**: the lone arm stands at `y = -0.33`
+    (`SceneLayout.single_arm_y`), its person in front of it, and runs exactly the right arm's trajectory (the left arm's plan
+    mirrored with `mirror_joint_signs`; `apply_scene` and `plan_for_scene` in `tasks/gift_handover.py`, with the mirror helpers
+    moved there from the dual handover). `scene_1`'s single arm stays at the origin.
+  - **Per-scene numbers live in one place**: `scene_2_layout` in `tasks/layouts.py` (gift position, drop, approach and
+    transit heights, spacing, camera). `--task.*` and `--packet.*` apply to `scene_1`; `scene_2` takes its geometry from the
+    layout. `--base-spacing` defaults to the scene's own (0.80 / 0.60 in `scene_1`, 0.66 in `scene_2`).
+  - Results in simulation (YAM): see the run results in the commit; every scenario passes with no contact.
+  - The Piper variants refuse `--scene scene_2` (no driver; scene 2 is set up for the YAM).
+
+### Changed
+- `make_simulation` (dual handover) takes the layout; the dance gains `build_simulation`; `TaskConfig` is built for a scene
+  by `task_for_scene`. Existing tests that read `args.base_spacing` or called the old signature were updated.
+
+### Added
 - **Stall guard for the real arms** (`ArmStalled` in `core/dual_hardware.py`). `play_together` reads every arm's joints
   each tick and stops the run when any joint stays `--hardware.stall-lag-radians` (0.5 rad) away from its command for
   `--hardware.stall-ticks` (25) ticks in a row; `run_on_hardware` then lowers the arms through the safe descent. A healthy

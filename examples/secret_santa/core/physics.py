@@ -181,7 +181,11 @@ class HandoverPhysics:
 
     def _gift_rest(self, station: ArmStation) -> np.ndarray:
         return np.array(
-            [station.pick_xyz[0], station.pick_xyz[1], self.scene_config.table_z + self.scene_config.gift_size[2] / 2]
+            [
+                station.pick_xyz[0],
+                station.pick_xyz[1],
+                self.scene_config.gift_surface_z + self.scene_config.gift_size[2] / 2,
+            ]
         )
 
     def reset(self, first_samples: Sequence[np.ndarray]) -> None:
@@ -526,10 +530,18 @@ def summarize(
     )
     final = gift[-1]
     xy_error = float(np.linalg.norm(final[:2] - drop_xyz[:2]))
-    resting_z = scene_config.table_z + scene_config.gift_size[2] / 2
+    resting_z = scene_config.gift_surface_z + scene_config.gift_size[2] / 2
     lifted = float(gift[start_index:end_index, 2].max() - resting_z)
     on_table = bool(abs(final[2] - resting_z) < 0.01)
-    delivered = on_table and xy_error < tolerance_meters and lifted > 0.04
+    opening_index = next(
+        (index for index, label in enumerate(labels_in_trajectory) if label.startswith("release:gripper")),
+        release_index,
+    )
+    release_error = float(np.linalg.norm(gift[start_index:end_index][opening_index] - drop_xyz))
+    if scene_config.person_catches_gift:
+        delivered = release_error < tolerance_meters and lifted > 0.04
+    else:
+        delivered = on_table and xy_error < tolerance_meters and lifted > 0.04
     contact_monitor = tracking_log.contact_monitor
     assert contact_monitor is not None
     failures = contact_monitor.failures(check_config)
@@ -543,6 +555,8 @@ def summarize(
         "gift_final_xyz": final,
         "gift_xy_err_to_target_m": xy_error,
         "gift_resting_on_table": on_table,
+        "gift_release_error_m": release_error,
+        "person_catches_gift": scene_config.person_catches_gift,
         "delivered": delivered,
         "contacts": {
             kind_name: (contact_stat.count, contact_stat.max_depth, contact_stat.pair)

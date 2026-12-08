@@ -26,10 +26,17 @@ from core.contact_checks import CheckConfig, ContactMonitor
 from core.execution import play, ramp_to
 from core.physics import ControlConfig, DisturbanceConfig, HandoverPhysics, summarize
 from core.planning import IKPlanner, PlannedTrajectory, PlannerConfig, Waypoint
-from core.recording import SnapshotRecorder, VideoRecorder, point_overview_camera
+from core.recording import (
+    OVERVIEW_AZIMUTH_DEGREES,
+    OVERVIEW_DISTANCE,
+    OVERVIEW_ELEVATION_DEGREES,
+    OVERVIEW_LOOKAT,
+    SnapshotRecorder,
+    VideoRecorder,
+    point_overview_camera,
+)
 from core.report import print_physics_report
 from core.safe_descent import descend_to_home, stop_on_termination_signals
-from core.scene import SceneConfig
 from core.station import ArmStation
 from perception.gopro import GoProStream
 from perception.person_trigger import CameraPersonTrigger, EnterTrigger
@@ -38,9 +45,11 @@ from scipy.spatial.transform import Rotation
 
 from i2rt.robots.get_robot import get_yam_robot
 from i2rt.robots.utils import ArmType, GripperType
+from tasks.layouts import CameraView, SceneLayout, camera_view, get_layout, require_yam_for_scene, scene_config_for
 
 logger = logging.getLogger(__name__)
 
+MIRROR_SIGNS_OF_POSITION = np.array([1.0, -1.0, 1.0])
 SETTLE_SECONDS = 1.0
 PARK_RAMP_SECONDS = 3.0
 DEFAULT_FRAME_SIZE = (1280, 720)
@@ -77,6 +86,14 @@ class TaskConfig:
     """Rotation of the top-down grasp about vertical; 0 puts the jaws along the base Y axis."""
     drop_yaw_deg: float = 0.0
     """The same for the release. Set it equal to ``pick_yaw_deg`` to put the gift down as it was picked up."""
+    release_at_top: bool = False
+    """After the lift, hold the gift there for ``hold_seconds``, then let it go where it is (someone collects it) and
+    return to the look pose: no carry to a drop."""
+    hold_seconds: float = 0.0
+    """With ``release_at_top``: how long the gift is held at the top of the lift."""
+    carry_via_park: bool = False
+    """After the lift, bring the gift back to the look pose and then extend to the drop, instead of carrying it straight
+    across at ``transit_height``. The drop then needs no carry height, which a straight-down grasp cannot reach far out."""
     park_radius: float = 0.26
     park_z: float = 0.27
     park_bearing_deg: float = 0.0
@@ -204,21 +221,68 @@ def build_waypoints(
             Waypoint("observe", start_pose[:3, 3], start_pose[:3, :3], open_command),
             Waypoint("above_pick", pick + up_direction * task_config.approach_height, pick_rotation, open_command),
         ]
-    return approach_waypoints + [
+    lift_position = np.array([pick[0], pick[1], transit])
+    grasp_and_lift = [
         Waypoint("grasp", pick, pick_rotation, task_config.grasp_gripper, task_config.dwell_seconds),
-        Waypoint("lift", np.array([pick[0], pick[1], transit]), pick_rotation, task_config.grasp_gripper),
-        Waypoint("above_drop", np.array([drop[0], drop[1], transit]), drop_rotation, task_config.grasp_gripper),
-        Waypoint("release", drop, drop_rotation, open_command, task_config.dwell_seconds),
-        Waypoint("retreat", np.array([drop[0], drop[1], transit]), drop_rotation, open_command),
         Waypoint(
-            "park_return",
-            park_pose[:3, 3],
-            park_pose[:3, :3],
-            open_command,
-            joint_space=True,
-            joint_positions=park_joint_positions,
+            "lift",
+            lift_position,
+            pick_rotation,
+            task_config.grasp_gripper,
+            task_config.hold_seconds if task_config.release_at_top else 0.0,
         ),
     ]
+    park_return = Waypoint(
+        "park_return",
+        park_pose[:3, 3],
+        park_pose[:3, :3],
+        open_command,
+        joint_space=True,
+        joint_positions=park_joint_positions,
+    )
+    if task_config.release_at_top:
+        return (
+            approach_waypoints
+            + grasp_and_lift
+            + [Waypoint("release", lift_position, pick_rotation, open_command, task_config.dwell_seconds), park_return]
+        )
+    if task_config.carry_via_park:
+        drop_bearing = float(np.arctan2(drop[1], drop[0]))
+        drop_seed = np.concatenate([[drop_bearing], profile.top_down_seed_tail])
+        return (
+            approach_waypoints
+            + grasp_and_lift
+            + [
+                Waypoint(
+                    "carry_to_park",
+                    park_pose[:3, 3],
+                    park_pose[:3, :3],
+                    task_config.grasp_gripper,
+                    joint_space=True,
+                    joint_positions=park_joint_positions,
+                ),
+                Waypoint(
+                    "extend_to_drop",
+                    drop,
+                    drop_rotation,
+                    task_config.grasp_gripper,
+                    joint_space=True,
+                    ik_seed=drop_seed,
+                ),
+                Waypoint("release", drop, drop_rotation, open_command, task_config.dwell_seconds),
+                park_return,
+            ]
+        )
+    return (
+        approach_waypoints
+        + grasp_and_lift
+        + [
+            Waypoint("above_drop", np.array([drop[0], drop[1], transit]), drop_rotation, task_config.grasp_gripper),
+            Waypoint("release", drop, drop_rotation, open_command, task_config.dwell_seconds),
+            Waypoint("retreat", np.array([drop[0], drop[1], transit]), drop_rotation, open_command),
+            park_return,
+        ]
+    )
 
 
 def top_down_seed(task_config: TaskConfig, profile: ArmProfile) -> np.ndarray:
@@ -229,6 +293,9 @@ def top_down_seed(task_config: TaskConfig, profile: ArmProfile) -> np.ndarray:
 
 @dataclass
 class Args:
+    scene: Literal["scene_1", "scene_2"] = "scene_1"
+    """Which scene to run in (see ``tasks/layouts.py``). ``scene_2`` takes its geometry from the layout and ignores
+    ``--task.*``; edit ``scene_2_layout`` to change it."""
     arm_type: Literal["yam", "piper"] = "yam"
     gripper: Literal["linear_4310", "linear_3507", "crank_4310"] = "linear_4310"
     channel: str = "can0"
@@ -282,6 +349,60 @@ class Args:
     """External wrench on the gripper (--disturbance.force-std N, --disturbance.torque-std N m, per axis); off by default."""
 
 
+def task_for_scene(layout: SceneLayout, base_y: float, gift_world_y: float) -> TaskConfig:
+    """One arm's handover geometry, in its own base frame, from the layout's world numbers.
+
+    ``base_y`` is where the arm stands and ``gift_world_y`` where its gift lies, both in the world frame. A layout that
+    does not place gifts gives the task files' own defaults.
+    """
+    if layout.gift_world_x is None:
+        return TaskConfig()
+    gift_forward = layout.gift_world_x - layout.base_x
+    gift_sideways = gift_world_y - base_y
+    return TaskConfig(
+        pick_radius=float(np.hypot(gift_forward, gift_sideways)),
+        pick_bearing_deg=float(np.degrees(np.arctan2(gift_sideways, gift_forward))),
+        drop_xyz=layout.drop_in_base_frame,
+        drop_tilt_deg=layout.drop_tilt_deg,
+        carry_via_park=layout.carry_via_park,
+        approach_height=layout.approach_height,
+        transit_height=layout.transit_height,
+        table_z=layout.scene.gift_surface_z,
+        park_z=TaskConfig().park_z - layout.scene.gift_surface_z,  # the look pose stays 0.27 m above the table top
+    )
+
+
+def mirror_joint_positions(profile: ArmProfile, joint_positions: np.ndarray) -> np.ndarray:
+    """Reflect a (T, 7) trajectory (six joints, then the gripper command) about the arm's x-z plane."""
+    mirrored = joint_positions.copy()
+    mirrored[:, :6] *= profile.mirror_joint_signs
+    return mirrored
+
+
+def apply_scene(args: Args) -> Args:
+    """The arguments with the scene's own task: ``scene_1`` keeps ``--task``; ``scene_2`` takes the left arm's task from
+    the layout (the lone arm, at the right-arm position, runs its mirror image; see ``plan_for_scene``)."""
+    require_yam_for_scene(args.scene, args.arm_type)
+    if args.scene == "scene_1":
+        return args
+    layout = get_layout(args.scene, get_arm_profile(args.arm_type, GripperType(args.gripper)))
+    return replace(args, task=task_for_scene(layout, abs(layout.single_arm_y), layout.gift_offset_y))
+
+
+def plan_for_scene(args: Args) -> Tuple[IKPlanner, np.ndarray, PlannedTrajectory]:
+    """``plan_handover``, mirrored when the scene puts the lone arm at the right-arm position, so it runs exactly the
+    trajectory the right arm runs in the dual handover. ``args`` must come from ``apply_scene``."""
+    planner, park_joint_positions, trajectory = plan_handover(args)
+    if get_layout(args.scene, planner.profile).single_arm_y < 0:
+        park_joint_positions = park_joint_positions * planner.profile.mirror_joint_signs
+        trajectory = PlannedTrajectory(
+            mirror_joint_positions(planner.profile, trajectory.joint_positions),
+            list(trajectory.labels),
+            trajectory.timestep_seconds,
+        )
+    return planner, park_joint_positions, trajectory
+
+
 def piper_task_config() -> TaskConfig:
     """Task geometry sized to the Piper's shorter reach."""
     return TaskConfig(
@@ -321,10 +442,18 @@ def _report(trajectory: PlannedTrajectory, planner: IKPlanner) -> None:
 
 def make_sim(args: Args, planner: IKPlanner) -> HandoverPhysics:
     task_config = args.task
-    scene_config = SceneConfig(
-        table_z=task_config.table_z, gift_size=task_config.gift_size, gift_mass=task_config.gift_mass
+    layout = get_layout(args.scene, planner.profile)
+    scene_config = scene_config_for(layout, 0.0, task_config.table_z, task_config.gift_size, task_config.gift_mass)
+    base_position = np.array([layout.base_x, layout.single_arm_y, 0.0])
+    sign = (
+        MIRROR_SIGNS_OF_POSITION if layout.single_arm_y < 0 else np.ones(3)
+    )  # the right arm's gift is the left's, mirrored
+    station = ArmStation(
+        planner.profile,
+        pick_xyz(task_config) * sign + base_position,
+        np.array(task_config.drop_xyz) * sign + base_position,
+        base_position=tuple(base_position),
     )
-    station = ArmStation(planner.profile, pick_xyz(task_config), np.array(task_config.drop_xyz))
     return HandoverPhysics([station], scene_config, control=args.control, disturbance=args.disturbance)
 
 
@@ -355,7 +484,13 @@ def run_physics(
     args: Args, simulation: HandoverPhysics, trajectory: PlannedTrajectory, trigger: Optional[object]
 ) -> bool:
     """Dynamic run; returns True if the gift was delivered and every collision check held."""
-    drop_xyz = np.array(args.task.drop_xyz)
+    drop_xyz = simulation.stations[0].drop_xyz
+    layout = get_layout(args.scene, simulation.profile)
+    view = camera_view(
+        layout, CameraView(OVERVIEW_LOOKAT, OVERVIEW_DISTANCE, OVERVIEW_AZIMUTH_DEGREES, OVERVIEW_ELEVATION_DEGREES)
+    )
+    if layout.single_arm_y:  # frame the lone arm where it stands, not the table's centre line
+        view = replace(view, lookat=(view.lookat[0], layout.single_arm_y, view.lookat[2]))
     if trigger is not None:
         print("waiting for a person ...", flush=True)
         trigger.wait()  # type: ignore[attr-defined]
@@ -378,6 +513,10 @@ def run_physics(
             disturbance.body or simulation.profile.mount_body_name,
             shows_wrench=disturbance.force_std > 0 or disturbance.torque_std > 0,
             wrist_insets=[wrist_inset] if wrist_inset is not None else [],
+            overview_lookat=view.lookat,
+            overview_distance=view.distance,
+            overview_azimuth_degrees=view.azimuth_degrees,
+            overview_elevation_degrees=view.elevation_degrees,
         )
         frame_callbacks.append(video_recorder.on_frame)
     if args.snaps:
@@ -394,7 +533,7 @@ def run_physics(
         import mujoco.viewer
 
         viewer = mujoco.viewer.launch_passive(simulation.model, simulation.data)
-        point_overview_camera(viewer.cam)
+        point_overview_camera(viewer.cam, view.lookat, view.distance, view.azimuth_degrees, view.elevation_degrees)
     try:
         [tracking_log] = simulation.run(
             [trajectory.joint_positions],
@@ -582,21 +721,34 @@ def _print_plan_check(contact_monitor: ContactMonitor) -> None:
         f"plan check: self-collision {max_depth_mm('self'):.1f} mm, arm/table {max_depth_mm('arm_table'):.1f} mm, "
         f"fingertips/table {max_depth_mm('finger_table'):.1f} mm, "
         f"fingertips/gift (approach) {max_depth_mm('finger_gift'):.1f} mm, "
-        f"TCP-to-gift {contact_monitor.tcp_min * 1000:.0f} mm"
+        + (
+            f"arm/chair {max_depth_mm('arm_chair'):.1f} mm, fingertips/chair {max_depth_mm('finger_chair'):.1f} mm, "
+            if "arm_chair" in contact_monitor.kinds
+            else ""
+        )
+        + f"TCP-to-gift {contact_monitor.tcp_min * 1000:.0f} mm"
     )
 
 
 def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
     logging.basicConfig(level=logging.WARNING)
+    args = apply_scene(args)
     gripper = GripperType(args.gripper)
-    planner, park_joint_positions, trajectory = plan_handover(args)
-    print(
-        f"gift at {np.round(pick_xyz(args.task), 3)} (bearing {args.task.pick_bearing_deg:.0f} deg), "
-        f"drop at {np.round(np.array(args.task.drop_xyz), 3)}, parked at {np.round(park_xyz(args.task), 3)}"
-    )
+    planner, park_joint_positions, trajectory = plan_for_scene(args)
+    if args.scene == "scene_1":
+        print(
+            f"gift at {np.round(pick_xyz(args.task), 3)} (bearing {args.task.pick_bearing_deg:.0f} deg), "
+            f"drop at {np.round(np.array(args.task.drop_xyz), 3)}, parked at {np.round(park_xyz(args.task), 3)}"
+        )
     _report(trajectory, planner)
 
     simulation = make_sim(args, planner)
+    if args.scene != "scene_1":
+        station = simulation.stations[0]
+        print(
+            f"arm base {np.round(station.base_position, 3)}, gift at {np.round(station.pick_xyz, 3)}, "
+            f"drop at {np.round(station.drop_xyz, 3)} (world frame)"
+        )
     failures = simulation.check_plan(
         [trajectory.joint_positions], [trajectory.labels], trajectory.timestep_seconds, args.checks
     )

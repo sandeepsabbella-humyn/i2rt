@@ -31,8 +31,10 @@ from tasks.dual_gift_handover import (
     PlannedPair,
     make_simulation,
     make_stations,
+    resolve_scene,
 )
 from tasks.gift_handover import TaskConfig, park_rotation, park_xyz, piper_task_config
+from tasks.layouts import CameraView, camera_view, get_layout, table_top_z
 
 SETTLE_SECONDS = 1.0
 TAIL_SECONDS = 2.0
@@ -41,6 +43,7 @@ VIEW_DISTANCE = 1.7
 VIEW_AZIMUTH_DEGREES = 0.0
 """From behind the arms, looking toward the people: both arms side by side."""
 VIEW_ELEVATION_DEGREES = -25.0
+DEFAULT_VIEW = CameraView(VIEW_LOOKAT, VIEW_DISTANCE, VIEW_AZIMUTH_DEGREES, VIEW_ELEVATION_DEGREES)
 YAW, LOWER, RAISE, TILT_UP, WRIST_YAW, ROLL = range(ROLE_COUNT)
 
 
@@ -147,11 +150,14 @@ SEGMENTS: Tuple[Segment, ...] = (
 
 @dataclass
 class DanceArgs:
+    scene: Literal["scene_1", "scene_2"] = "scene_1"
+    """Which scene to run in (see ``tasks/layouts.py``). ``scene_2`` takes its geometry from the layout and ignores
+    ``--task.*``."""
     arm_type: Literal["yam", "piper"] = "yam"
     gripper: Literal["linear_4310", "linear_3507", "crank_4310"] = "linear_4310"
     """Gripper of the YAM arms (the Piper has its own)."""
-    base_spacing: float = 0.80
-    """Distance between the two arm bases, metres."""
+    base_spacing: Optional[float] = None
+    """Distance between the two arm bases, metres. None: the scene's own (0.80 in scene_1, 0.66 in scene_2)."""
     beat_seconds: float = 0.6
     """Length of one beat. Every motion is timed in beats."""
     dry_run: bool = False
@@ -193,15 +199,20 @@ def mirror_pose_signs(profile: ArmProfile) -> np.ndarray:
     return signs
 
 
-def find_look_pose(profile: ArmProfile, args: DanceArgs) -> Tuple[IKPlanner, np.ndarray]:
+def find_look_pose(
+    profile: ArmProfile, args: DanceArgs, task: Optional[TaskConfig] = None
+) -> Tuple[IKPlanner, np.ndarray]:
+    task = task or args.task
     planner = IKPlanner(profile, args.planner)
-    look_pose = planner.solve(park_xyz(args.task), park_rotation(args.task), profile.park_seed)
+    look_pose = planner.solve(park_xyz(task), park_rotation(task), profile.park_seed)
     if look_pose is None:
         raise SystemExit("the look pose is unreachable for this arm")
     return planner, look_pose
 
 
-def check_trajectory(planner: IKPlanner, args: DanceArgs, label: str, joint_positions: np.ndarray) -> None:
+def check_trajectory(
+    planner: IKPlanner, args: DanceArgs, label: str, joint_positions: np.ndarray, table_z: Optional[float] = None
+) -> None:
     """Every sample must stay inside the joint limits, under the speed limit and above the table."""
     arm_joint_positions = joint_positions[:, :ROLE_COUNT]
     if np.any(arm_joint_positions < planner.limits[:, 0] - 1e-6) or np.any(
@@ -216,22 +227,29 @@ def check_trajectory(planner: IKPlanner, args: DanceArgs, label: str, joint_posi
             "lengthen the beat or the move"
         )
     lowest = min(planner.fk(row)[2, 3] for row in arm_joint_positions[::5])
-    if lowest < args.task.table_z + args.task.table_clearance:
+    table_z = args.task.table_z if table_z is None else table_z
+    if lowest < table_z + args.task.table_clearance:
         raise SystemExit(f"{label}: the tool dips to {lowest:.3f} m, below the table clearance")
 
 
 def plan_dance(args: DanceArgs) -> PlannedPair:
     profile = get_arm_profile(args.arm_type, GripperType(args.gripper))
-    planner, look_pose = find_look_pose(profile, args)
+    layout, task, spacing = resolve_scene(args.scene, args.arm_type, args.gripper, args.base_spacing, args.task)
+    planner, look_pose = find_look_pose(profile, args, task)
     timestep_seconds = 1.0 / args.planner.control_hz
     poses_a, poses_b, labels = assemble(SEGMENTS, args.beat_seconds, timestep_seconds, mirror_pose_signs(profile))
     mirrored_look_pose = look_pose * profile.mirror_joint_signs
     trajectories = []
     for arm_label, poses, look in (("arm A", poses_a, look_pose), ("arm B", poses_b, mirrored_look_pose)):
         joint_positions = np.column_stack([look + joint_offsets_from_poses(profile, poses), poses[:, ROLE_COUNT]])
-        check_trajectory(planner, args, arm_label, joint_positions)
+        check_trajectory(planner, args, arm_label, joint_positions, table_top_z(layout, task.table_z))
         trajectories.append(PlannedTrajectory(joint_positions, list(labels), timestep_seconds))
-    return PlannedPair(make_stations(profile, args.task, args.base_spacing), trajectories)
+    return PlannedPair(make_stations(profile, task, spacing, layout.base_x), trajectories)
+
+
+def build_simulation(args: DanceArgs, pair: PlannedPair) -> HandoverPhysics:
+    layout, task, spacing = resolve_scene(args.scene, args.arm_type, args.gripper, args.base_spacing, args.task)
+    return make_simulation(pair.stations, layout, task, spacing, args.control)
 
 
 def _report(simulation: HandoverPhysics, args: DanceArgs, tracking_logs: List[Optional[TrackingLog]]) -> bool:
@@ -267,6 +285,7 @@ def _report(simulation: HandoverPhysics, args: DanceArgs, tracking_logs: List[Op
 
 
 def run_physics(args: DanceArgs, simulation: HandoverPhysics, pair: PlannedPair) -> bool:
+    view = camera_view(get_layout(args.scene, simulation.profile), DEFAULT_VIEW)
     video_recorder = None
     on_frame: Optional[Callable] = None
     if args.video:
@@ -274,10 +293,10 @@ def run_physics(args: DanceArgs, simulation: HandoverPhysics, pair: PlannedPair)
             simulation,
             simulation.profile.mount_body_name,
             shows_wrench=False,
-            overview_lookat=VIEW_LOOKAT,
-            overview_distance=VIEW_DISTANCE,
-            overview_azimuth_degrees=VIEW_AZIMUTH_DEGREES,
-            overview_elevation_degrees=VIEW_ELEVATION_DEGREES,
+            overview_lookat=view.lookat,
+            overview_distance=view.distance,
+            overview_azimuth_degrees=view.azimuth_degrees,
+            overview_elevation_degrees=view.elevation_degrees,
         )
         on_frame = video_recorder.on_frame
     viewer = None
@@ -285,7 +304,7 @@ def run_physics(args: DanceArgs, simulation: HandoverPhysics, pair: PlannedPair)
         import mujoco.viewer
 
         viewer = mujoco.viewer.launch_passive(simulation.model, simulation.data)
-        point_overview_camera(viewer.cam, VIEW_LOOKAT, VIEW_DISTANCE, VIEW_AZIMUTH_DEGREES, VIEW_ELEVATION_DEGREES)
+        point_overview_camera(viewer.cam, view.lookat, view.distance, view.azimuth_degrees, view.elevation_degrees)
     try:
         tracking_logs = simulation.run(
             [trajectory.joint_positions for trajectory in pair.trajectories],
@@ -314,7 +333,7 @@ def run(args: Annotated[DanceArgs, tyro.conf.arg(name="")]) -> None:
     pair = plan_dance(args)
     duration_seconds = len(pair.trajectories[0].joint_positions) * pair.trajectories[0].timestep_seconds
     print(f"{len(SEGMENTS)} segments, {duration_seconds:.1f} s: " + " -> ".join(segment.name for segment in SEGMENTS))
-    simulation = make_simulation(pair.stations, args.task, args.base_spacing, args.control)
+    simulation = build_simulation(args, pair)
     failures = simulation.check_plan(
         [trajectory.joint_positions for trajectory in pair.trajectories],
         [trajectory.labels for trajectory in pair.trajectories],
@@ -325,7 +344,7 @@ def run(args: Annotated[DanceArgs, tyro.conf.arg(name="")]) -> None:
         for failure in failures:
             print("  PLAN REJECTED:", failure)
         raise SystemExit(1)
-    print("plan check: no self, table, arm-to-arm or prop contacts")
+    print("plan check: no contacts of any kind (self, table, chair, arm-to-arm, props)")
     if args.dry_run:
         return
     if args.hardware.enabled:

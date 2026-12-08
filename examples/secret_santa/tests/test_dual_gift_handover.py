@@ -8,6 +8,7 @@ from core.planning import IKPlanner
 from perception.sim_camera import SimCamera, SimPersonOracle
 from tasks.dual_gift_handover import DualArgs, DualPiperArgs, build_simulation, plan_pair
 from tasks.gift_handover import Args, PiperArgs, plan_handover
+from tasks.layouts import scene_1_layout
 
 MIRROR_POSITION_TOLERANCE_METERS = {"yam": 1e-3, "piper": 5e-3}
 
@@ -40,10 +41,11 @@ def test_arm_b_follows_the_mirror_image_of_arm_a(dual_case: tuple) -> None:
 
 
 def test_stations_are_mirrored_about_the_table_centre(dual_case: tuple) -> None:
-    _, args, pair = dual_case
+    _, _, pair = dual_case
     station_a, station_b = pair.stations
-    assert station_a.base_position[1] == pytest.approx(args.base_spacing / 2)
-    assert station_b.base_position[1] == pytest.approx(-args.base_spacing / 2)
+    spacing = scene_1_layout().handover_spacing
+    assert station_a.base_position[1] == pytest.approx(spacing / 2)
+    assert station_b.base_position[1] == pytest.approx(-spacing / 2)
     assert station_b.pick_xyz == pytest.approx(station_a.pick_xyz * [1.0, -1.0, 1.0])
     assert station_b.drop_xyz == pytest.approx(station_a.drop_xyz * [1.0, -1.0, 1.0])
     assert abs(station_a.pick_xyz[1]) < station_a.base_position[1]  # the gifts lie between the arms

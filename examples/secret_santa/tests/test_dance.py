@@ -3,8 +3,15 @@
 import numpy as np
 import pytest
 from core.choreography import ROLE_COUNT
-from tasks.dance import SEGMENTS, DanceArgs, DancePiperArgs, find_look_pose, mirror_pose_signs, plan_dance
-from tasks.dual_gift_handover import make_simulation
+from tasks.dance import (
+    SEGMENTS,
+    DanceArgs,
+    DancePiperArgs,
+    build_simulation,
+    find_look_pose,
+    mirror_pose_signs,
+    plan_dance,
+)
 
 
 @pytest.fixture(scope="module", params=["yam", "piper"])
@@ -52,7 +59,7 @@ def test_identical_segments_move_both_arms_the_same_way_and_solos_differ(dance_c
 
 def test_the_dance_has_no_collisions_between_arms_or_with_the_table(dance_case: tuple) -> None:
     args, pair = dance_case
-    simulation = make_simulation(pair.stations, args.task, args.base_spacing, args.control)
+    simulation = build_simulation(args, pair)
     failures = simulation.check_plan(
         [trajectory.joint_positions for trajectory in pair.trajectories],
         [trajectory.labels for trajectory in pair.trajectories],

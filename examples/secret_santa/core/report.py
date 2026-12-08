@@ -41,10 +41,17 @@ def print_physics_report(
         f"gift lifted {result['gift_lifted_m'] * 100:.1f} cm; max gift-to-tool offset while carried "
         f"{result['carry_gift_to_tool_mm_max']:.0f} mm"
     )
-    print(
-        f"gift final xyz {np.round(result['gift_final_xyz'], 3)}  drop point (x, y) {np.round(drop_xyz[:2], 3)}  "
-        f"xy error {result['gift_xy_err_to_target_m'] * 1000:.0f} mm  resting on table: {result['gift_resting_on_table']}"
-    )
+    if result["person_catches_gift"]:
+        print(
+            f"gift let go {result['gift_release_error_m'] * 1000:.0f} mm from the drop point "
+            f"{np.round(drop_xyz, 3)} (the person catches it; it then falls to {np.round(result['gift_final_xyz'], 3)})"
+        )
+    else:
+        print(
+            f"gift final xyz {np.round(result['gift_final_xyz'], 3)}  drop point (x, y) {np.round(drop_xyz[:2], 3)}  "
+            f"xy error {result['gift_xy_err_to_target_m'] * 1000:.0f} mm  resting on table: "
+            f"{result['gift_resting_on_table']}"
+        )
     print("=== collision checks (worst case over every physics step) ===")
     for kind, (contact_count, max_depth, pair) in result["contacts"].items():
         print(f"  {kind:13s} contacts {contact_count:5d}  max depth {max_depth * 1000:5.2f} mm  {pair}")

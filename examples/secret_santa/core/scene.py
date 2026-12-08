@@ -1,7 +1,7 @@
 """The MuJoCo scene: table, floor, person stand-in, markers, the gift, finger pads and the wrist camera."""
 
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import mujoco
 import numpy as np
@@ -10,9 +10,39 @@ from core.constants import SITE, STIFF_SOLIMP, STIFF_SOLREF
 from core.station import ArmStation
 
 
+@dataclass(frozen=True)
+class ChairConfig:
+    """A smooth, sleek chair in front of the table: only its flat seat matters, and the gifts rest on it.
+
+    World frame: x = 0 is the table's front edge, +X points away from the table, y = 0 is the table's centre line.
+    """
+
+    seat_front_x: float = 0.12
+    """Gap between the table's front edge and the seat's front edge."""
+    seat_depth: float = 0.50
+    """Seat size along x."""
+    seat_width: float = 0.50
+    """Seat size along y."""
+    seat_top_z: float = 0.05
+    """Height of the seat surface above the table top."""
+    seat_thickness: float = 0.04
+    side_wall_height: float = 0.0
+    """Height of the side walls at the back of the seat. Each wall is a triangular plate along the seat's side edge: no
+    height at the front edge, rising straight to this height at the back. 0 = no side walls."""
+    side_wall_thickness: float = 0.03
+
+    @property
+    def seat_back_x(self) -> float:
+        return self.seat_front_x + self.seat_depth
+
+
 @dataclass
 class SceneConfig:
-    """Everything is in the robot base frame (origin on the base plate, +X toward the person, +Z up)."""
+    """Everything is in the world frame: +X away from the arms toward the person, +Z up, z = 0 the table top.
+
+    ``scene_1`` has the arms on the table's far edge and nothing else in front of them; ``scene_2`` has them on the
+    front edge, with a chair standing in front of the table (see ``tasks/layouts.py``).
+    """
 
     table_z: float = 0.0
     """Height of the table top. The arm is bolted to it, so 0 puts the base plate on the table."""
@@ -22,6 +52,11 @@ class SceneConfig:
     table_height: float = 0.74
     person_x: float = 1.15
     """Where the stand-in person stands. Visual only: it does not collide."""
+    chair: Optional[ChairConfig] = None
+    """A chair in front of the table. Its seat is where the gifts rest, and it is an obstacle for the arms."""
+    person_catches_gift: bool = False
+    """The gift is let go in the air for the person to catch, so delivery is judged where it was released, not where
+    it ends up."""
     gift_size: Tuple[float, float, float] = (0.04, 0.04, 0.06)
     gift_mass: float = 0.06
     wrist_cam_fovy_deg: float = 70.0
@@ -31,8 +66,14 @@ class SceneConfig:
     """``wrist_cam`` position in the tool frame (X right, Y down, Z forward from ``grasp_site``): 10 cm back from
     the fingertips and 5 cm above the jaws, looking along the approach axis."""
 
+    @property
+    def gift_surface_z(self) -> float:
+        """Height of the surface the gifts rest on: the seat if there is a chair, else the table top."""
+        return self.chair.seat_top_z if self.chair is not None else self.table_z
+
 
 WOOD_RGBA = [0.62, 0.45, 0.28, 1.0]
+CHAIR_RGBA = [0.22, 0.24, 0.28, 1.0]
 CONTACT_FRICTION = [1.0, 0.005, 0.0001]
 FINGER_PAD_FRICTION = [1.5, 0.005, 0.0001]
 
@@ -47,6 +88,8 @@ def build_scene(stations: List[ArmStation], config: SceneConfig) -> mujoco.MjMod
     spec.worldbody.add_light(pos=[0.4, -0.3, 2.5], dir=[0, 0.1, -1], diffuse=[0.8, 0.8, 0.8])
     _add_floor(spec, config)
     _add_table(spec, config)
+    if config.chair is not None:
+        _add_chair(spec, config.chair, config.table_z - config.table_height)
     for station in stations:
         _add_person_stand_in(spec, config, station)
     for station in stations:
@@ -144,6 +187,53 @@ def _add_table(spec: mujoco.MjSpec, config: SceneConfig) -> None:
         )
 
 
+def _add_chair(spec: mujoco.MjSpec, chair: ChairConfig, floor_z: float) -> None:
+    """The seat and the side walls collide; the column under the seat is only drawn, the arms never reach down there."""
+    seat_center_x = chair.seat_front_x + chair.seat_depth / 2
+    surface_kwargs = dict(friction=CONTACT_FRICTION, solref=STIFF_SOLREF, solimp=STIFF_SOLIMP)
+    spec.worldbody.add_geom(
+        name="chair_seat",
+        type=mujoco.mjtGeom.mjGEOM_BOX,
+        size=[chair.seat_depth / 2, chair.seat_width / 2, chair.seat_thickness / 2],
+        pos=[seat_center_x, 0.0, chair.seat_top_z - chair.seat_thickness / 2],
+        rgba=CHAIR_RGBA,
+        **surface_kwargs,
+    )
+    if chair.side_wall_height > 0:
+        _add_side_walls(spec, chair, surface_kwargs)
+    column_top_z = chair.seat_top_z - chair.seat_thickness
+    spec.worldbody.add_geom(
+        name="chair_column",
+        type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+        size=[0.04, (column_top_z - floor_z) / 2, 0],
+        pos=[seat_center_x, 0.0, floor_z + (column_top_z - floor_z) / 2],
+        rgba=CHAIR_RGBA,
+        contype=0,
+        conaffinity=0,
+    )
+
+
+def _add_side_walls(spec: mujoco.MjSpec, chair: ChairConfig, surface_kwargs: dict) -> None:
+    """One triangular plate along each side edge of the seat: it rises from the seat at the front edge to the full height
+    at the back (a triangular prism, convex, so MuJoCo collides it exactly)."""
+    front_x, back_x = chair.seat_front_x, chair.seat_back_x
+    seat_z, top_z = chair.seat_top_z, chair.seat_top_z + chair.side_wall_height
+    half_width = chair.seat_width / 2
+    for side, outer_y in (("left", half_width), ("right", -half_width)):
+        inner_y = outer_y - np.sign(outer_y) * chair.side_wall_thickness
+        triangle = [(front_x, seat_z), (back_x, seat_z), (back_x, top_z)]
+        vertices = [coordinate for y in (inner_y, outer_y) for x, z in triangle for coordinate in (x, y, z)]
+        mesh = spec.add_mesh(name=f"chair_side_{side}_mesh")
+        mesh.uservert = vertices
+        spec.worldbody.add_geom(
+            name=f"chair_side_{side}",
+            type=mujoco.mjtGeom.mjGEOM_MESH,
+            meshname=mesh.name,
+            rgba=CHAIR_RGBA,
+            **surface_kwargs,
+        )
+
+
 def _add_person_stand_in(spec: mujoco.MjSpec, config: SceneConfig, station: ArmStation) -> None:
     """A capsule figure across the table from the arm, facing it. Visual only: it never collides."""
     floor_z = config.table_z - config.table_height
@@ -165,17 +255,36 @@ def _add_person_stand_in(spec: mujoco.MjSpec, config: SceneConfig, station: ArmS
 
 
 def _add_target_markers(spec: mujoco.MjSpec, config: SceneConfig, station: ArmStation) -> None:
-    """Flat discs on the table: blue where the gift starts, green where it should land."""
-    for name, xyz, rgba in [
-        ("pick_marker", station.pick_xyz, [0.2, 0.4, 1.0, 0.5]),
-        ("drop_marker", station.drop_xyz, [0.2, 0.9, 0.3, 0.5]),
-    ]:
+    """Blue disc on the surface where the gift starts; green where it should land, or, when the person catches it,
+    a green ball in the air where it is let go."""
+    pick_x, pick_y = station.pick_xyz[:2]
+    spec.worldbody.add_geom(
+        name=station.gift_name("pick_marker"),
+        type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+        size=[0.05, 0.0008, 0],
+        pos=[pick_x, pick_y, config.gift_surface_z + 0.0008],
+        rgba=[0.2, 0.4, 1.0, 0.5],
+        contype=0,
+        conaffinity=0,
+    )
+    drop_x, drop_y, drop_z = station.drop_xyz
+    if config.person_catches_gift:
         spec.worldbody.add_geom(
-            name=station.gift_name(name),
+            name=station.gift_name("drop_marker"),
+            type=mujoco.mjtGeom.mjGEOM_SPHERE,
+            size=[0.03, 0, 0],
+            pos=[drop_x, drop_y, drop_z],
+            rgba=[0.2, 0.9, 0.3, 0.5],
+            contype=0,
+            conaffinity=0,
+        )
+    else:
+        spec.worldbody.add_geom(
+            name=station.gift_name("drop_marker"),
             type=mujoco.mjtGeom.mjGEOM_CYLINDER,
             size=[0.05, 0.0008, 0],
-            pos=[xyz[0], xyz[1], config.table_z + 0.0008],
-            rgba=rgba,
+            pos=[drop_x, drop_y, config.gift_surface_z + 0.0008],
+            rgba=[0.2, 0.9, 0.3, 0.5],
             contype=0,
             conaffinity=0,
         )
@@ -184,7 +293,8 @@ def _add_target_markers(spec: mujoco.MjSpec, config: SceneConfig, station: ArmSt
 def _add_gift(spec: mujoco.MjSpec, config: SceneConfig, station: ArmStation) -> None:
     pick_xyz = station.pick_xyz
     gift = spec.worldbody.add_body(
-        name=station.gift_name("gift"), pos=[pick_xyz[0], pick_xyz[1], config.table_z + config.gift_size[2] / 2]
+        name=station.gift_name("gift"),
+        pos=[pick_xyz[0], pick_xyz[1], config.gift_surface_z + config.gift_size[2] / 2],
     )
     gift.add_freejoint().name = station.gift_name("gift_free")
     gift.add_geom(

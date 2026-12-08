@@ -70,6 +70,37 @@ along X and put it down unturned. The run passes when the packet arrives within 
 collisions. `--packet.pick-x`, `--packet.drop-x`, `--packet.size` and `--base-spacing` set the layout; the Piper's
 defaults are closer in because its top-down reach is shorter.
 
+### Two scenes: `scene_1` and `scene_2`
+
+Every scenario takes `--scene scene_1` (the default, the original layout) or `--scene scene_2`:
+
+```bash
+python examples/secret_santa/runner.py dual-gift-handover --scene scene_2 --dry-run
+python examples/secret_santa/runner.py cooperative-lift --scene scene_2 --video lift.gif
+python examples/secret_santa/runner.py dance --scene scene_2 --viewer
+```
+
+In **`scene_2`** the two YAMs stand on the table's **front** edge, 66 cm apart (`y = +-0.33`), with their bases' front
+faces flush with the edge. World x = 0 is that edge, +X points toward a chair standing 12 cm from the table: a 50 x 50 cm
+seat at z = 0.05 m (the gifts rest on it) with a triangular side wall along each side edge, rising from nothing at the
+front edge to 20 cm at the back. The person stands at x = 0.75 m,
+a little behind the chair. Each arm picks its gift from the seat, gripper straight down, carries it back to its look pose,
+then extends to the drop, 0.58 m out and 0.20 m up in its own frame (azimuth 0), with the gripper tipped forward 45 degrees
+(straight down, the arm reaches only about 0.46 m: the wrist has to sit above the fingertips, so it is the arm's geometry
+rather than mainly a joint limit). In real life the person catches the gift, so the simulation judges the release point,
+not where the gift ends up. The seat and the side walls are obstacles in every plan check and physics step
+(`arm_chair`, `finger_chair`).
+
+The single-arm handover in `scene_2` is the right arm of the dual handover: it stands at `y = -0.33`, its person in
+front of it, and runs exactly that arm's trajectory.
+
+In `scene_2` the cooperative lift does not set the packet down: both arms hoist it as high as they can (0.20 m, 15 cm above
+the seat), hold it for 10 s, let it go (someone collects it) and return to the look pose; on the real arms the exit then does the
+safe descent and cuts the torque.
+
+All of `scene_2`'s numbers are in `scene_2_layout` ([tasks/layouts.py](tasks/layouts.py)): edit them there if IK or a
+collision needs a gift moved. YAM only, simulation only for now.
+
 ### Real YAMs for the two-arm scenarios
 
 Arm A stands at `y = +d`, arm B at `y = -d`, both at `x = 0` on the table surface, both facing +X, with `d` = half the

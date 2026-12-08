@@ -73,10 +73,10 @@
 <tr><td colspan="3"><b>core/</b>: building blocks shared by every scenario</td></tr>
 <tr><td><a href="core/arm_profile.py">core/arm_profile.py</a></td><td class="num">113</td><td><code>ArmProfile</code>: everything that differs between a YAM and a Piper (model path, control mode, gains, finger joints, <code>mirror_joint_signs</code>). <code>yam_profile</code>, <code>piper_profile</code>, <code>get_arm_profile</code>.</td></tr>
 <tr><td><a href="core/station.py">core/station.py</a></td><td class="num">34</td><td><code>ArmStation</code>: one arm <em>placed</em> in the scene (profile, base position, pick/drop in world frame, name prefix <code>""</code> or <code>"b_"</code>). <code>owns_gift</code>/<code>gift_prefix</code> let two stations share one packet.</td></tr>
-<tr><td><a href="core/scene.py">core/scene.py</a></td><td class="num">294</td><td><code>build_scene</code>: assembles the MuJoCo model (arms, table, gift, person stand-in, wrist camera, finger pads).</td></tr>
+<tr><td><a href="core/scene.py">core/scene.py</a></td><td class="num">389</td><td><code>build_scene</code>: assembles the MuJoCo model (arms, table, <b>chair</b>, gift, person stand-in, wrist camera, finger pads). <code>ChairConfig</code> and <code>SceneConfig.gift_surface_z</code> say what the gifts rest on.</td></tr>
 <tr><td><a href="core/arm_controller.py">core/arm_controller.py</a></td><td class="num">284</td><td><code>ArmController</code>: drives one simulated arm. Torque PD with gravity comp (YAM) or the model's own position actuators (Piper). <code>is_gripping_gift</code> is the sim's grip test.</td></tr>
 <tr><td><a href="core/physics.py">core/physics.py</a></td><td class="num">559</td><td><code>HandoverPhysics</code>: the dynamic plant for N arms. <code>check_plan</code>, <code>run</code> (global tick loop, per-arm start gates, the grip barrier), <code>summarize</code> (pass/fail numbers).</td></tr>
-<tr><td><a href="core/contact_checks.py">core/contact_checks.py</a></td><td class="num">139</td><td><code>ContactMonitor</code>: sorts every contact into a kind (<code>self</code>, <code>arm_table</code>, <code>arm_gift</code>, <code>finger_table</code>, <code>finger_gift</code>, <code>inter_arm</code>) and keeps the worst depth of each.</td></tr>
+<tr><td><a href="core/contact_checks.py">core/contact_checks.py</a></td><td class="num">139</td><td><code>ContactMonitor</code>: sorts every contact into a kind (<code>self</code>, <code>arm_table</code>, <code>arm_gift</code>, <code>finger_table</code>, <code>finger_gift</code>, <code>inter_arm</code>, and with a chair <code>arm_chair</code>, <code>finger_chair</code>) and keeps the worst depth of each.</td></tr>
 <tr><td><a href="core/planning.py">core/planning.py</a></td><td class="num">203</td><td><code>Waypoint</code>, <code>IKPlanner</code> (<code>fk</code>, <code>solve</code>, <code>plan</code>), <code>PlannedTrajectory</code>, <code>smooth_progress</code>.</td></tr>
 <tr><td><a href="core/choreography.py">core/choreography.py</a></td><td class="num">106</td><td>The dance's language: <code>Move</code>, <code>Wave</code>, <code>Segment</code>, <code>assemble</code>.</td></tr>
 <tr><td><a href="core/recording.py">core/recording.py</a></td><td class="num">139</td><td><code>VideoRecorder</code> (GIFs), <code>SnapshotRecorder</code> (wrist-camera frames).</td></tr>
@@ -90,6 +90,7 @@
 <tr><td><a href="tasks/dance.py">tasks/dance.py</a></td><td class="num">344</td><td>The choreographed dance, in joint space only.</td></tr>
 <tr><td><a href="tasks/cooperative_lift.py">tasks/cooperative_lift.py</a></td><td class="num">310</td><td>Both arms lift one packet together. Has the grip barrier.</td></tr>
 <tr><td colspan="3"><b>perception/</b></td></tr>
+<tr><td><a href="tasks/layouts.py">tasks/layouts.py</a></td><td class="num">151</td><td><b>The two scenes.</b> <code>SceneLayout</code>, <code>scene_1_layout</code>, <code>scene_2_layout</code> (where the arms stand, the chair, the gifts, the drop, the heights, the camera), <code>yam_base_front_extent</code> (reads the base mesh), <code>scene_config_for</code>. Edit scene 2's numbers here.</td></tr>
 <tr><td><a href="perception/sim_camera.py">perception/sim_camera.py</a></td><td class="num">144</td><td><code>SimCamera</code>, <code>SimPersonOracle</code>, <code>SimWaitForPerson</code>: the simulated wrist camera and the gate for <code>--trigger sim</code>. (<code>person_trigger.py</code> and <code>gopro.py</code> are the real-camera counterparts, written earlier.)</td></tr>
 <tr><td colspan="3"><b>elsewhere</b></td></tr>
 <tr><td><a href="tests/">tests/</a></td><td class="num">6 files</td><td>63 test cases. See section 9.</td></tr>
@@ -121,6 +122,9 @@ tasks/dual_gift_handover.run(args)
 </code></pre>
 <p>A <b>plan row</b> is <code>[joint1 ... joint6, gripper]</code>. The plan runs at 50 Hz (<code>PlannerConfig.control_hz</code>). The planned gripper command goes straight to the real gripper, and the sim controller maps it onto the finger joints.</p>
 
+<h3>Scenes</h3>
+<p>Every scenario takes <code>--scene scene_1|scene_2</code>. <code>scene_1</code> is the original layout (arms on the table's far edge, gifts on the table), unchanged. <code>scene_2</code> puts the arms on the table's <em>front</em> edge, 66 cm apart, with a chair in front of the table (a seat with triangular side walls): the gifts rest on its seat, which, with the walls, is an obstacle, and the person stands behind it and catches the gift in the air (so the simulation judges the release point, not where the gift lands). The arm carries the gift back to its look pose and then extends to the hand-off, 0.58 m out in its own frame with the gripper tipped forward 45 degrees (<code>TaskConfig.carry_via_park</code>, <code>drop_tilt_deg</code>): straight down it only reaches about 0.46 m. Each task's <code>resolve_scene</code> turns the scene name into a layout, the task geometry and the base spacing; <code>scene_2</code> ignores <code>--task.*</code> and takes its numbers from <code>scene_2_layout</code> in <a href="tasks/layouts.py">tasks/layouts.py</a>.</p>
+
 <h2 id="layers">4. Reading order</h2>
 <p>Bottom up, each layer only needs the one before it:</p>
 <ol>
@@ -139,7 +143,7 @@ tasks/dual_gift_handover.run(args)
 <tr><td><b>gift-handover</b><br><span class="tag">single arm</span></td><td><code>plan_handover</code> (line 486)</td><td>The reference. Park at the look pose, wait for a person (camera, Enter, or <code>--trigger sim</code>), pick, carry, release, park. Real-robot version: <code>_run_on_robot</code> (line 522).</td></tr>
 <tr><td><b>dual-gift-handover</b></td><td><code>plan_pair</code> (92)</td><td>Arm B's joints = arm A's × <code>mirror_joint_signs</code>. Each arm has its own start gate, wrist camera and person stand-in. Bases at <code>y = ±spacing/2</code> (0.80 m).</td></tr>
 <tr><td><b>dance</b></td><td><code>plan_dance</code> (223)</td><td>No IK at all: poses are fractions of each arm's measured safe swing (<code>ROLE_BINDINGS</code>), so one choreography (<code>SEGMENTS</code>) works on both arm types. Beats, not seconds.</td></tr>
-<tr><td><b>cooperative-lift</b></td><td><code>plan_lift</code> (153)</td><td>One shared packet (a single station owns it). Arm A is planned for its end of the packet; arm B is the mirror, then <code>_reflect_tool_positions_exactly</code> (137) nudges its tool onto the exact reflection by IK. The <b>grip barrier</b>: lift-off waits for both grips. Jaws along world X means top-down yaw −90°.</td></tr>
+<tr><td><b>cooperative-lift</b></td><td><code>plan_lift</code> (153)</td><td>In <code>scene_2</code> it hoists the packet as high as possible, holds it 10 s and lets it go (<code>release_at_top</code>); in <code>scene_1</code> it sets it down. One shared packet (a single station owns it). Arm A is planned for its end of the packet; arm B is the mirror, then <code>_reflect_tool_positions_exactly</code> (137) nudges its tool onto the exact reflection by IK. The <b>grip barrier</b>: lift-off waits for both grips. Jaws along world X means top-down yaw −90°.</td></tr>
 </table>
 <p>The Piper variants swap <code>ArmProfile</code> and a smaller <code>TaskConfig</code> (<code>piper_task_config</code>, line 285). Everything else is shared. The Piper has no real-hardware path here.</p>
 
@@ -187,7 +191,8 @@ tasks/dual_gift_handover.run(args)
 <h2 id="cookbook">8. Where to change things</h2>
 <table>
 <tr><th>I want to...</th><th>Change</th></tr>
-<tr><td>Move the gift, the drop or the look pose</td><td><code>TaskConfig</code> (<code>gift_handover.py:51</code>), or the CLI: <code>--task.drop-xyz ...</code>, <code>--task.pick-radius ...</code></td></tr>
+<tr><td>Move the gift, the drop or the look pose</td><td>Scene 1: <code>TaskConfig</code> (<code>gift_handover.py:51</code>), or the CLI: <code>--task.drop-xyz ...</code>, <code>--task.pick-radius ...</code>. Scene 2: <code>scene_2_layout</code> in <code>tasks/layouts.py</code> (gift position, drop, approach and carry heights).</td></tr>
+<tr><td>Move or resize the chair</td><td><code>ChairConfig</code> (<code>core/scene.py</code>), set in <code>scene_2_layout</code>. The side walls are triangles: <code>side_wall_height</code> is their height at the back.</td></tr>
 <tr><td>Change the arm spacing</td><td><code>--base-spacing</code>. It also moves the picks (they are relative to each base).</td></tr>
 <tr><td>Change the packet size, pick or drop (cooperative lift)</td><td><code>PacketConfig</code> (<code>cooperative_lift.py:53</code>): <code>--packet.size</code>, <code>--packet.pick-x</code>, <code>--packet.drop-x</code></td></tr>
 <tr><td>Run the real arms slower</td><td><code>--hardware.playback-slowdown 3</code></td></tr>

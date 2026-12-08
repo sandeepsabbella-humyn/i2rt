@@ -86,7 +86,6 @@ def test_retreat_opens_the_grippers_then_walks_back_along_the_plan() -> None:
     commands = np.array(robots[0].commands)
     assert commands[-1][0] == 0.0 and commands[-1][6] == 1.0
     assert np.all(np.diff(commands[-6:, 0]) == -1.0)
-    assert commands[0][6] < commands[len(commands) // 4][6] or commands[0][6] <= 1.0
 
 
 def test_ramp_ends_on_the_target_for_every_robot() -> None:
