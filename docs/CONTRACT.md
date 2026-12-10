@@ -1,0 +1,185 @@
+# The i2rt contract, v1.0.0
+
+This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
+revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
+is written from the code and the existing docs. Anything not settled is listed under [Open items](#open-items), not
+guessed.
+
+The machine-readable part is [`i2rt/contract.py`](../i2rt/contract.py): pydantic schemas for the hardware YAMLs, their
+JSON Schema, and a validator command. Its `CONTRACT_VERSION` equals the version in this title, and
+`i2rt/robots/tests/test_config_contract.py` fails if the two differ.
+
+```bash
+python -m i2rt.contract validate i2rt/robots/config/*.yml   # one line per problem on stderr, exit 1 if any
+python -m i2rt.contract schema arm                          # JSON Schema of an arm config (or: schema gripper)
+```
+
+## Inputs
+
+### 1. Hardware configs: `i2rt/robots/config/*.yml`
+
+A file with a `motor_list` is an **arm config**; any other file there is a **gripper config**. The file name cannot
+tell them apart: the teaching handles are gripper configs named `yam_teaching_handle_v<N>.yml`.
+
+**Arm config**, `<family>_v<N>.yml`, one per arm variant (`ArmType.family`, `ArmType.version`). A hardware revision
+is its own variant and its own file (`yam_ultra_v2.yml`). Schema: `i2rt.contract.ArmConfig`.
+
+| key | type, unit | rule |
+|---|---|---|
+| `motor_list` | `[[can_id, motor_type], ...]`, joint 1 first | `motor_type` is a `MotorType` name; CAN ids unique |
+| `directions` | `+1` / `-1` per joint | motor polarity, applied on read and write |
+| `kp`, `kd` | per joint, MIT units | `kp` 0..500, `kd` 0..5 are what an MIT frame can carry (not schema-checked) |
+| `gravity_comp_factor`, `grav_comp_kd` | per joint | |
+| `coulomb_friction` | per joint, N m | `>= 0` |
+| `gripper_can_id` | int, default `0x07` | not one of the arm's CAN ids (the 7-DOF arms use `0x08`) |
+| `motor_registers` | `{register: [value per joint]}` | compared at startup, never written (the 7-DOF arms' `KT_Value`, `GREF`) |
+| `transmissions` | `{"joint<N>": four-bar}` | lengths mm, angles deg; `N` is an arm joint |
+| `breakaway_friction`, `kinetic_friction` | per joint, N m, optional | `osc.friction_ff` needs `kinetic_friction` |
+| `osc` | mapping, optional | `Arm7OSC` keyword arguments; **not** schema-checked |
+
+Every per-joint list has one value per `motor_list` entry. Unknown keys are refused.
+
+**Gripper config**, `<gripper>.yml`, one per `GripperType` value. Schema: `i2rt.contract.GripperConfig`.
+
+| key | type, unit | rule |
+|---|---|---|
+| `motor_type` | `MotorType` name, or `""` | `""` = passive end effector, no motor (`no_gripper`, the teaching handles) |
+| `motor_kp`, `motor_kd` | float | |
+| `motor_direction` | `+1` / `-1`, default `+1` | the motor's sense against the jaws; the gripper's, not the arm's |
+| `gripper_limits` | `[closed, open]` motor rad, or `null` | `null` with `needs_calibration: true` = calibrated at startup (moves) |
+| `needs_calibration` | bool | |
+| `limiter` | mapping or `null` | `force_torque_map` is `linear` or `crank` |
+| `last_joint_mount` | `<arm family>: v<N>: {pos, quat, axis[, gripper_pos, gripper_quat]}` | MJCF vector strings of 3 / 4 / 3 numbers; an un-versioned `<arm family>: {pos, ...}` and the legacy key `joint6_mount` are still read |
+
+`last_joint_mount` is arm data kept in every gripper file, because composition overwrites the arm's terminal mount
+frame from it. A stale copy silently misplaces the gripper for that arm: regenerate the blocks with
+`.claude/skills/align-urdf-mjcf/scripts/sync_gripper_mounts.py`, do not hand-edit them.
+
+### 2. Robot models: `i2rt/robot_models/`
+
+| path | source of truth |
+|---|---|
+| `arm/<family>/v<N>/<family>.urdf`, `<family>.xml`, `assets/`, `README.md` | the **URDF**; the MJCF is generated from it |
+| `gripper/<gripper>/...` (MJCF + URDF) | the **MJCF**; `scripts/mjcf_to_urdf.py` generates the URDF (`flexible_4310.urdf` excepted) |
+
+File basenames and `<mujoco model>` equal the family name: the path resolver builds paths from it. The arm MJCF ends in
+a body named `gripper` with a `mass=1e-6` placeholder inertial. Validation: `test_urdf_mjcf_alignment.py`,
+`test_urdf_mjcf_posed_alignment.py`, `test_gripper_urdf_mjcf_alignment.py` and `test_assembly.py`.
+
+### 3. Python API
+
+```python
+from i2rt.robots.get_robot import get_yam_robot
+from i2rt.robots.utils import ArmType, GripperType
+robot = get_yam_robot(channel="can0", arm_type=ArmType.YAM, gripper_type=GripperType.LINEAR_4310, sim=False)
+```
+
+- `arm_type`: `yam`, `yam_pro`, `yam_ultra`, `yam_ultra_2`, `big_yam`, `yam_7dof_left`, `yam_7dof_right`, or `no_arm`
+  (gripper only).
+- `gripper_type`: `crank_4310`, `linear_3507`, `linear_4310`, `flexible_4310`, `yam_teaching_handle_v1`,
+  `yam_teaching_handle_v2`, `no_gripper`.
+- `channel`: a SocketCAN name (`can0`), or `ecat:<nic>[:<slave>:<can channel>]` for an arm behind the EtherCAT-to-CAN
+  board. Ignored with `sim=True`, which returns a MuJoCo `SimRobot` and opens nothing.
+- `control_mode`: `"pd"` on every arm; `"osc"` / `"osc_full"` on the 7-DOF arms only.
+- **Commands** (`command_joint_pos`): one value per `num_dofs()`. The arm joints come first, in **radians, joint
+  coordinates** (after `directions` and any transmission), then the gripper, **normalised: 0 = closed, 1 = open**.
+  Commands are clipped to the joint limits read from the arm MJCF.
+
+### 4. Command-line tools
+
+Every entry point parses its arguments with `tyro`; `<tool> --help` is the authoritative list of its flags. The
+hardware maintenance tools are under `i2rt/motor_config_tool/` (`set_zero.py`, `set_timeout.py`, `ping_motors.py`) and
+`i2rt/motor_drivers/dm_driver.py` (`--survey-only` surveys registers without writing).
+
+### 5. The secret santa demo: `examples/secret_santa/runner.py <scenario>`
+
+Scenarios: `gift-handover`, `dual-gift-handover`, `dance`, `cooperative-lift`, each with a `-piper` twin (simulation
+only). All four share `CommonArgs` ([common_args.py](../examples/secret_santa/tasks/common_args.py)):
+
+| flag | meaning |
+|---|---|
+| `--scene scene_1\|scene_2` | the layout ([layouts.py](../examples/secret_santa/tasks/layouts.py)) |
+| `--dry-run` | plan and check only; opens nothing, moves nothing |
+| `--viewer`, `--video PATH` | simulation only; refused with `--hardware.enabled` |
+| `--hardware.enabled` | drive real YAMs; **nothing moves a real arm without it** |
+| `--hardware.channels A [B]` | one CAN channel per arm, left arm (`+y`) first; default `can0` / `can0 can1` |
+| `--hardware.sim-robots` | the real-arm code path against kinematic `SimRobot`s |
+| `--hardware.playback-slowdown`, `--hardware.stall-*`, `--hardware.grip-check.*` | real-arm pacing and guards |
+
+Geometry is in metres and degrees, in each arm's **base frame**: origin on the base plate, `+X` toward the person,
+`+Y` left, `+Z` up. In the two-arm scenarios the world frame is on the table between the arms, arm A at `y = +d`.
+
+## Outputs
+
+### 1. Robot state
+
+`get_observations()` returns numpy arrays: `joint_pos` (rad), `joint_vel` (rad/s), `joint_eff` (N m) for the arm
+joints, and with a gripper `gripper_pos` (normalised, 0 = closed, 1 = open), `gripper_vel`, `gripper_eff`, each of
+shape `(1,)`. A teaching handle reports `gripper_pos` only. `SimRobot` returns the same keys.
+
+### 2. Composed models and frames
+
+`combine_arm_and_gripper_xml(arm, gripper)` writes one MJCF to `/tmp/i2rt_<arm>_<gripper>_*.xml` and returns its path.
+The mount frame and every tool-centre site (`grasp_site`, `tcp_site`, the stations' `tcp_{side}`) follow the tool
+convention **`+X` right, `+Y` down, `+Z` forward (approach)**, the ROS/OpenCV camera convention. A TCP differs from
+its flange by a translation only.
+
+### 3. The secret santa demo
+
+| output | when |
+|---|---|
+| exit code `0` | the run passed (or nobody arrived and the arm correctly stayed put) |
+| exit code `1` | `PLAN REJECTED`, a failed collision or delivery check, a failed grip, a stall |
+| `plan check: ...` line | always: deepest contact per kind, in mm, and the TCP-to-gift clearance |
+| `PASS: delivered, no collisions` / `FAIL` | simulation runs |
+| `--video PATH` | a GIF of the simulation |
+| `--snaps DIR` | `frame_NN.jpg` wrist-camera frames, stamped with the time and plan segment, plus `contact_sheet.jpg` |
+
+The printed lines are for people, not a stable machine format (see open items).
+
+## Validation
+
+| what | how |
+|---|---|
+| hardware YAMLs | `python -m i2rt.contract validate <files>`; `test_config_contract.py` runs it over every shipped file, every `ArmType` and every `GripperType`, and checks that broken files are refused |
+| robot models | the alignment tests listed in Inputs, section 2 |
+| motors at startup | `run_startup_checks` ([motor_check.py](../i2rt/motor_drivers/motor_check.py)): motor types from the read-only `Gr` register, then `CTRL_MODE` / `PMAX` / `VMAX` / `TMAX` and any `motor_registers` |
+| demo plans | every planned sample is posed and checked for collisions before anything moves; the planner refuses unreachable, out-of-limit, too-fast and below-the-table samples |
+
+## Error behaviour
+
+| input | refused with |
+|---|---|
+| a config that breaks the schema | `python -m i2rt.contract validate`: `<file>: <key path>: <reason>` on stderr, exit 1 |
+| an arm variant with no config file | `FileNotFoundError` naming the path and the versions that exist |
+| a gripper with no mount block for the arm or version | `ValueError` naming the blocks that exist |
+| `control_mode` other than `"pd"` on a 6-DOF arm | `ValueError` |
+| an `ecat:` channel with `no_arm`, a teaching handle or auto-recovery | `ValueError` |
+| a motor whose `Gr` register or scaling registers disagree with the config | the startup check refuses to build the chain (opt-in, on for arms and the Flow Base) |
+| a demo plan that collides, leaves the joint limits, moves too fast or dips below the table | `PLAN REJECTED: <reason>`, exit 1, before anything moves |
+| demo flags that conflict (`--viewer` with `--hardware.enabled`, `--hardware.channels` without it, the wrong channel count, a Piper on hardware, `--trigger sim` on hardware) | `SystemExit` with the reason |
+
+## Compatibility
+
+Semantic versioning on this document. A **major** bump for anything that makes a previously valid input invalid or
+changes the meaning or unit of an output: renaming or removing a config key, changing a unit or frame, changing a
+command's normalisation. A **minor** bump for additions that leave existing inputs valid: a new optional key, a new
+arm variant or gripper, a new demo flag with a default that keeps today's behaviour. A **patch** for wording.
+
+Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION`.
+
+## Open items
+
+- The `Robot` protocol's outputs (`get_observations`, `get_robot_info`) have no machine-readable schema yet; they are
+  described here and in `i2rt/robots/robot.py` only.
+- `osc` in an arm config is passed to `Arm7OSC` unchecked.
+- The demo's stdout is human-readable only. A consumer that needs results should get a JSON report (not written yet).
+- The secret santa rig's joint 1 was re-zeroed, so its real range (about `[-241, +89]` deg) differs from the model's
+  `[-150, +180]`. The README forbids going past `+85` deg, but no code enforces it.
+- The Flow Base network API and the yumi device API are documented in their own READMEs
+  ([flow_base](../i2rt/flow_base/README.md), [yumi](../i2rt/yumi/README.md)), not in this contract yet.
+
+## Changelog
+
+- **1.0.0** (2026-12-11): first version, written from the code: hardware config schemas and validator, robot model
+  layout, `get_yam_robot` command and observation conventions, the secret santa demo's flags and outputs.
