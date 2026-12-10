@@ -26,6 +26,9 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   - The convention is recorded in `CLAUDE.md`. The README's commands were checked to parse when this changed.
 
 ### Fixed
+- **`--gopro` crashed before the stream started** (`perception/gopro.py`). The clean-code pass renamed
+  `GoProStream`'s `_res`/`_fov` to `_resolution_code`/`_lens_code` but left the start request reading the old names, so
+  `start()` raised `AttributeError`. `tests/test_gopro.py` now drives start, retry and stop against a fake HTTP API.
 - **The snapshot camera source polled without a limit** (`perception/person_trigger.py`). The reader thread fetched and
   decoded JPEGs as fast as it could, holding the GIL, in the same process as the arm's control thread: on the Jetson a
   different motor failed to enable on each start (`fail to communicate with the motor N`). It now polls at most ten times

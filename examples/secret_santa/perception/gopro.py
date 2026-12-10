@@ -57,15 +57,15 @@ class GoProStream:
         self.stop()  # a clean slate if an earlier run left the camera streaming
         if not self._wait_status((0, 1), 15.0):
             raise RuntimeError("the GoPro did not go idle (is it plugged in, and in USB mode?)")
-        path = f"/gopro/webcam/start?res={self._res}&fov={self._fov}&port={self.PORT}&protocol=TS"
+        path = f"/gopro/webcam/start?res={self._resolution_code}&fov={self._lens_code}&port={self.PORT}&protocol=TS"
         for attempt in range(1, 4):
             try:
-                resp = self._get(path)
-            except (OSError, ValueError) as e:
-                resp = {"error": repr(e)}
-            if resp.get("error", 1) == 0:
+                response = self._get(path)
+            except (OSError, ValueError) as error:
+                response = {"error": repr(error)}
+            if response.get("error", 1) == 0:
                 break
-            print(f"GoPro start attempt {attempt} failed ({resp}); retrying")
+            print(f"GoPro start attempt {attempt} failed ({response}); retrying")
             self.stop()
             self._wait_status((0, 1), 10.0)
         else:
