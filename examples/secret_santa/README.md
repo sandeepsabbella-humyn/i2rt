@@ -153,7 +153,8 @@ Each run plans and collision-checks first and refuses on a failure. Then both ar
 (joint-space, **not** collision-checked: start both from a clear pose), and wait for Enter. Hand on the power switch.
 The default positions are the simulation's: place the packet or gifts exactly where the run prints them.
 
-**Safety behaviour** ([core/dual_hardware.py](core/dual_hardware.py), [core/safe_descent.py](core/safe_descent.py)):
+**Safety behaviour**, the same for one arm (`gift-handover`) and two ([core/dual_hardware.py](core/dual_hardware.py),
+[core/safe_descent.py](core/safe_descent.py)):
 - Whatever ends a run (finish, error, Ctrl-C, `kill`), the arms first descend to the home pose (joints 2-6 at 0, over at
   least 2 s) before their torque is released, because releasing a raised arm lets it fall.
 - A **stall guard** stops the run and lowers the arms if any joint stays more than 0.5 rad from its command for 25 ticks
@@ -411,7 +412,8 @@ whole arm. The frames are from one nominal run (no disturbances).
 3. The linear gripper auto-calibrates at startup (it moves).
 4. Check `grasp_gripper` (0 = fully closed) against the real gift. The jaws stop on the gift; a bare 0 can
    squeeze hard.
-5. Ctrl-C returns to the parked pose before `close()`, because `close()` zeroes torque and the arm sags.
+5. Ctrl-C, a stall or an error lowers the arm to the home pose, gripper left as it is (opening it would drop the gift),
+   before `close()`, because `close()` zeroes torque and the arm sags.
 
 ## Not covered in v1
 

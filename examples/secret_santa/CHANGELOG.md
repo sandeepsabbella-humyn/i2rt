@@ -26,6 +26,12 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   - The convention is recorded in `CLAUDE.md`. The README's commands were checked to parse when this changed.
 
 ### Fixed
+- **The single arm's real-arm path had no stall guard, and its way out dropped the gift** (`_run_on_robot` in
+  `tasks/gift_handover.py`). It streamed the plan with no lag check, and on Ctrl-C or an error ramped back to the look
+  pose with the gripper commanded open (dropping a carried gift, on a move that is not collision-checked) before the
+  descent. It now runs through the two-arm layer: `open_robots` (descent to home on every way out, the gripper left as
+  it is, `kill` handled like Ctrl-C) and `play_together` with the stall guard (`--hardware.stall-*`). A stall exits 1,
+  as in the other scenarios. `core/execution.play` had no other user and is gone.
 - **A real arm could be driven past joint 1's stop, and mirrored plans skipped the joint checks**
   (`core/joint_limits.py`, `check_plan_joint_limits` in `tasks/common_args.py`). The planner checked only the arm it
   solved for; arm B, the lone `scene_2` arm and the lift's re-solved arm B are sign-flipped copies that nothing

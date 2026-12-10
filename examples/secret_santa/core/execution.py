@@ -1,30 +1,11 @@
-"""Streaming a planned trajectory to a robot."""
+"""Moving one robot to a pose. Plans are streamed by ``core.dual_hardware.play_together``, for one arm or two."""
 
 import time
 
 import numpy as np
 
-from core.planning import PlannedTrajectory, smooth_progress
+from core.planning import smooth_progress
 from i2rt.robots.robot import Robot
-
-
-def play(
-    robot: Robot,
-    trajectory: PlannedTrajectory,
-    on_step=None,  # noqa: ANN001
-    playback_slowdown: float = 1.0,
-) -> None:
-    """Stream the trajectory at its own rate, or ``playback_slowdown`` times slower. Absolute-time pacing so a slow tick
-    does not stretch the motion."""
-    pace_seconds = trajectory.timestep_seconds * playback_slowdown
-    start_time = time.monotonic()
-    for step_index, command in enumerate(trajectory.joint_positions):
-        robot.command_joint_pos(command)
-        if on_step is not None:
-            on_step(step_index, command)
-        delay = start_time + (step_index + 1) * pace_seconds - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
 
 
 def ramp_to(robot: Robot, target: np.ndarray, seconds: float, rate_hz: float = 50.0) -> None:

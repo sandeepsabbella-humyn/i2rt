@@ -23,8 +23,8 @@ import numpy as np
 import tyro
 from core.arm_profile import ArmProfile, get_arm_profile
 from core.contact_checks import ContactMonitor
-from core.dual_hardware import require_yam, resolve_channels
-from core.execution import play, ramp_to
+from core.dual_hardware import ArmStalled, open_robots, play_together, require_yam, resolve_channels
+from core.execution import ramp_to
 from core.physics import DisturbanceConfig, HandoverPhysics, summarize
 from core.planning import IKPlanner, PlannedTrajectory, Waypoint, smooth_progress
 from core.recording import (
@@ -37,15 +37,13 @@ from core.recording import (
     point_overview_camera,
 )
 from core.report import print_physics_report
-from core.safe_descent import descend_to_home, stop_on_termination_signals
 from core.station import ArmStation
 from perception.gopro import GoProStream
 from perception.person_trigger import CameraPersonTrigger, EnterTrigger
 from perception.sim_camera import SimCamera, SimPersonOracle, SimWaitForPerson, WristInset
 from scipy.spatial.transform import Rotation
 
-from i2rt.robots.get_robot import get_yam_robot
-from i2rt.robots.utils import ArmType, GripperType
+from i2rt.robots.utils import GripperType
 from tasks.common_args import CommonArgs, check_flag_combinations, check_plan_joint_limits
 from tasks.layouts import CameraView, SceneLayout, camera_view, get_layout, require_yam_for_scene, scene_config_for
 
@@ -680,50 +678,52 @@ def _run_on_robot(
     park_joint_positions: np.ndarray,
     trajectory: PlannedTrajectory,
     trigger: Optional[object],
-) -> None:
-    channel = resolve_channels(args.hardware, 1)[0]
-    robot = get_yam_robot(
-        channel=channel,
-        arm_type=ArmType.YAM,
-        gripper_type=gripper,
-        sim=args.hardware.sim_robots,
-        zero_gravity_mode=False,
-    )
+) -> bool:
+    """The handover on the real arm, through the same layer as the two-arm scenarios (``open_robots``): the stall guard
+    stops a blocked joint, and whatever ends the run, the arm descends to home with the gripper as it is before its
+    torque goes. True if every handover completed."""
+    hardware = args.hardware
+    channel = resolve_channels(hardware, 1)[0]
     park_command = np.append(park_joint_positions, args.task.open_gripper)
-    wrist_ramp_seconds = WRIST_STRAIGHTEN_SECONDS * args.hardware.playback_slowdown
+    wrist_ramp_seconds = WRIST_STRAIGHTEN_SECONDS * hardware.playback_slowdown
     waiting_command = park_command.copy()
     waiting_command[WRIST_PITCH_JOINT_INDEX] += np.radians(args.task.park_wrist_tilt_deg)
-    with stop_on_termination_signals():
-        try:
-            ramp_to(robot, waiting_command, seconds=PARK_RAMP_SECONDS)
-            input(
-                f"The arm is at its look pose on {channel}. Clear the workspace, hand on the power switch. "
-                "Press Enter to start (Ctrl-C stops and lowers it): "
-            )
-            while True:
-                if trigger is not None and not trigger.wait():  # type: ignore[attr-defined]
-                    break
-                print("person detected -> handover")
-                ramp_to(robot, park_command, seconds=wrist_ramp_seconds)
-                play(robot, trajectory, playback_slowdown=args.hardware.playback_slowdown)
-                if args.once or trigger is None:  # no trigger to wait on: one handover, like the other scenarios
-                    break
-                ramp_to(robot, waiting_command, seconds=wrist_ramp_seconds)
-                time.sleep(args.cooldown_seconds)
-                if hasattr(trigger, "wait_clear"):
-                    trigger.wait_clear()  # type: ignore[union-attr]
-        except KeyboardInterrupt:
-            print("interrupted; returning to park")
-        finally:
-            # close() zeroes torque and the arm sags, so park it first, then lower it to the home pose.
+    completed = True
+    try:
+        with open_robots(hardware, gripper, arm_count=1) as [robot]:
             try:
-                ramp_to(robot, park_command, seconds=PARK_RAMP_SECONDS)
-            finally:
-                _close_trigger(trigger)
-                try:
-                    descend_to_home([robot])
-                finally:
-                    robot.close()
+                ramp_to(robot, waiting_command, seconds=PARK_RAMP_SECONDS)
+                input(
+                    f"The arm is at its look pose on {channel}. Clear the workspace, hand on the power switch. "
+                    "Press Enter to start (Ctrl-C stops and lowers it): "
+                )
+                while True:
+                    if trigger is not None and not trigger.wait():  # type: ignore[attr-defined]
+                        break
+                    print("person detected -> handover")
+                    ramp_to(robot, park_command, seconds=wrist_ramp_seconds)
+                    play_together(
+                        [robot],
+                        [trajectory.joint_positions],
+                        trajectory.timestep_seconds,
+                        hardware.playback_slowdown,
+                        stall_lag_radians=hardware.stall_lag_radians,
+                        stall_ticks=hardware.stall_ticks,
+                    )
+                    if args.once or trigger is None:  # no trigger to wait on: one handover, like the other scenarios
+                        break
+                    ramp_to(robot, waiting_command, seconds=wrist_ramp_seconds)
+                    time.sleep(args.cooldown_seconds)
+                    if hasattr(trigger, "wait_clear"):
+                        trigger.wait_clear()  # type: ignore[union-attr]
+            except ArmStalled as stall:
+                print(f"FAIL: {stall}; stopping and lowering the arm")
+                completed = False
+            except KeyboardInterrupt:
+                print("interrupted; lowering the arm")
+    finally:
+        _close_trigger(trigger)
+    return completed
 
 
 def _serve(
@@ -741,7 +741,7 @@ def _serve(
             raise SystemExit(0 if run_physics_loop(args, simulation, simulated_trajectory, trigger) else 1)
         finally:
             _close_trigger(trigger)
-    _run_on_robot(args, gripper, park_joint_positions, trajectory, trigger)
+    raise SystemExit(0 if _run_on_robot(args, gripper, park_joint_positions, trajectory, trigger) else 1)
 
 
 def _print_plan_check(contact_monitor: ContactMonitor) -> None:
