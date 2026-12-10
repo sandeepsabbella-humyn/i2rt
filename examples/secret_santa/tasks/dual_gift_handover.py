@@ -30,7 +30,7 @@ from core.station import ArmStation
 from perception.sim_camera import SimCamera, SimPersonOracle, SimWaitForPerson, WristInset
 
 from i2rt.robots.utils import GripperType
-from tasks.common_args import CommonArgs, check_flag_combinations
+from tasks.common_args import CommonArgs, check_flag_combinations, check_plan_joint_limits
 from tasks.gift_handover import (
     MIRROR_SIGNS_OF_POSITION,
     Args,
@@ -261,6 +261,14 @@ def run(args: Annotated[DualArgs, tyro.conf.arg(name="")]) -> None:
         [trajectory.labels for trajectory in pair.trajectories],
         pair.trajectories[0].timestep_seconds,
         args.checks,
+    )
+    failures += check_plan_joint_limits(
+        args,
+        pair.stations[0].profile.xml_path,
+        [trajectory.joint_positions for trajectory in pair.trajectories],
+        [trajectory.labels for trajectory in pair.trajectories],
+        [station.label for station in pair.stations],
+        pair.trajectories[0].timestep_seconds,
     )
     _print_plan_check(simulation)
     if failures:

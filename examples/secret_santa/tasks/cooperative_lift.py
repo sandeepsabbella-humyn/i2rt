@@ -36,7 +36,7 @@ from core.station import ArmStation
 from scipy.spatial.transform import Rotation
 
 from i2rt.robots.utils import GripperType
-from tasks.common_args import CommonArgs, check_flag_combinations
+from tasks.common_args import CommonArgs, check_flag_combinations, check_plan_joint_limits
 from tasks.dual_gift_handover import (
     ARM_LABELS,
     ARM_PREFIXES,
@@ -361,6 +361,14 @@ def run(args: Annotated[CooperativeArgs, tyro.conf.arg(name="")]) -> None:
         [trajectory.labels for trajectory in plan.trajectories],
         plan.trajectories[0].timestep_seconds,
         args.checks,
+    )
+    failures += check_plan_joint_limits(
+        args,
+        plan.stations[0].profile.xml_path,
+        [trajectory.joint_positions for trajectory in plan.trajectories],
+        [trajectory.labels for trajectory in plan.trajectories],
+        [station.label for station in plan.stations],
+        plan.trajectories[0].timestep_seconds,
     )
     for failure in failures:
         print("  PLAN REJECTED:", failure)

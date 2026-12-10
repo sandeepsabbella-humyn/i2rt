@@ -15,10 +15,12 @@ The conventions:
 """
 
 from dataclasses import dataclass, field
-from typing import Literal, Optional
+from typing import List, Literal, Optional, Sequence
 
+import numpy as np
 from core.contact_checks import CheckConfig
 from core.dual_hardware import HardwareOptions, resolve_channels
+from core.joint_limits import check_joint_limits, model_joint_limits, rig_joint_limits
 from core.physics import ControlConfig
 from core.planning import PlannerConfig
 
@@ -56,3 +58,33 @@ def check_flag_combinations(args: CommonArgs, arm_count: int) -> None:
         raise SystemExit("--hardware.channels needs --hardware.enabled")
     if hardware.enabled:
         resolve_channels(hardware, arm_count)  # refuses a wrong number of channels
+
+
+def check_plan_joint_limits(
+    args: CommonArgs,
+    xml_path: str,
+    trajectories: Sequence[np.ndarray],
+    labels: Sequence[Sequence[str]],
+    arm_names: Sequence[str],
+    timestep_seconds: float,
+) -> List[str]:
+    """Every trajectory about to run, mirrored ones included, against the model's joint limits and
+    ``--planner.max-joint-speed``; with ``--hardware.enabled`` also against the rig's joint-1 range. A simulation whose
+    plan the real arms would refuse still runs, and says so."""
+    model_limits = model_joint_limits(xml_path)
+    failures = check_joint_limits(
+        trajectories, labels, arm_names, timestep_seconds, model_limits, args.planner.max_joint_speed
+    )
+    if args.arm_type != "yam":
+        return failures
+    rig_limits = rig_joint_limits(model_limits, args.hardware.joint1_range_deg)
+    rig_failures = [
+        f"real arms (--hardware.joint1-range-deg): {failure}"
+        for failure in check_joint_limits(trajectories, labels, arm_names, timestep_seconds, rig_limits)
+        if failure not in failures
+    ]
+    if args.hardware.enabled:
+        return failures + rig_failures
+    for failure in rig_failures:
+        print(f"note: with --hardware.enabled this plan would be refused: {failure}")
+    return failures

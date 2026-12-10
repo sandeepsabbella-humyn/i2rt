@@ -25,7 +25,7 @@ from core.planning import IKPlanner, PlannedTrajectory, PlannerConfig
 from core.recording import VideoRecorder, point_overview_camera
 
 from i2rt.robots.utils import GripperType
-from tasks.common_args import CommonArgs, check_flag_combinations
+from tasks.common_args import CommonArgs, check_flag_combinations, check_plan_joint_limits
 from tasks.dual_gift_handover import (
     VIEWER_SHUTDOWN_SECONDS,
     PlannedPair,
@@ -324,6 +324,14 @@ def run(args: Annotated[DanceArgs, tyro.conf.arg(name="")]) -> None:
         [trajectory.labels for trajectory in pair.trajectories],
         pair.trajectories[0].timestep_seconds,
         args.checks,
+    )
+    failures += check_plan_joint_limits(
+        args,
+        pair.stations[0].profile.xml_path,
+        [trajectory.joint_positions for trajectory in pair.trajectories],
+        [trajectory.labels for trajectory in pair.trajectories],
+        [station.label for station in pair.stations],
+        pair.trajectories[0].timestep_seconds,
     )
     if failures:
         for failure in failures:

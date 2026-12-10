@@ -140,7 +140,7 @@ the two joint-1 axes. Arm A (the left one, looking along +X) is the **first** ch
 python examples/secret_santa/runner.py dance --hardware.enabled --hardware.sim-robots
 # real arms, first run at one-third speed; --hardware.channels is left-arm bus first
 python examples/secret_santa/runner.py dance --hardware.enabled --hardware.channels can_left can_right --hardware.playback-slowdown 3
-python examples/secret_santa/runner.py dual-gift-handover --hardware.enabled --hardware.channels can_left can_right --hardware.playback-slowdown 3
+python examples/secret_santa/runner.py dual-gift-handover --task.pick-bearing-deg -80 --hardware.enabled --hardware.channels can_left can_right --hardware.playback-slowdown 3
 # arms 0.8 m apart: pull the drop in so joint 4 keeps a margin
 python examples/secret_santa/runner.py cooperative-lift --base-spacing 0.8 --packet.drop-x 0.30 --hardware.enabled --hardware.channels can_left can_right --hardware.playback-slowdown 3
 ```
@@ -163,8 +163,11 @@ The default positions are the simulation's: place the packet or gifts exactly wh
   prints each gripper's reading.
 
 **Joint 1 caveat.** On this rig joint 1 was re-zeroed at "straight ahead", which moved the zero 90 degrees from the
-factory zero the model's limits `[-150, +180]` are defined against. The real range is now about `[-241, +89]` while the
-software still allows +180, so never command joint 1 past about +85 degrees on the real arms. See the
+factory zero the model's limits `[-150, +180]` are defined against. The real range is now about `[-241, +89]`. With
+`--hardware.enabled` every plan, mirrored arms included, is refused if joint 1 leaves `--hardware.joint1-range-deg`
+(default `-150 85`; a factory-zeroed arm is `-150 180`); the simulation prints a `note:` when the real arms would refuse
+its plan. The two-arm handover's default layout is refused: arm B mirrors arm A's -90 degree pick to +90 degrees. Turn
+the pick in, for example `--task.pick-bearing-deg -80`, and place the gifts where the run prints them. See the
 CHANGELOG's hardware notes.
 
 ## Quick start: reproduce the reference run

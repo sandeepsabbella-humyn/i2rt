@@ -46,7 +46,7 @@ from scipy.spatial.transform import Rotation
 
 from i2rt.robots.get_robot import get_yam_robot
 from i2rt.robots.utils import ArmType, GripperType
-from tasks.common_args import CommonArgs, check_flag_combinations
+from tasks.common_args import CommonArgs, check_flag_combinations, check_plan_joint_limits
 from tasks.layouts import CameraView, SceneLayout, camera_view, get_layout, require_yam_for_scene, scene_config_for
 
 logger = logging.getLogger(__name__)
@@ -789,6 +789,14 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
         args.checks,
     )
     _print_plan_check(simulation.plan_contact_monitors[0])
+    failures += check_plan_joint_limits(
+        args,
+        planner.xml_path,
+        [simulated_trajectory.joint_positions],
+        [simulated_trajectory.labels],
+        [""],
+        simulated_trajectory.timestep_seconds,
+    )
     if failures:
         for failure in failures:
             print("  PLAN REJECTED:", failure)

@@ -1,4 +1,4 @@
-# The i2rt contract, v1.0.0
+# The i2rt contract, v1.1.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -105,6 +105,7 @@ only). All four share `CommonArgs` ([common_args.py](../examples/secret_santa/ta
 | `--hardware.channels A [B]` | one CAN channel per arm, left arm (`+y`) first; default `can0` / `can0 can1` |
 | `--hardware.sim-robots` | the real-arm code path against kinematic `SimRobot`s |
 | `--hardware.playback-slowdown`, `--hardware.stall-*`, `--hardware.grip-check.*` | real-arm pacing and guards |
+| `--hardware.joint1-range-deg LOW HIGH` | the real arms' joint-1 range, degrees; default `-150 85` (this rig's joint 1 was re-zeroed) |
 
 Geometry is in metres and degrees, in each arm's **base frame**: origin on the base plate, `+X` toward the person,
 `+Y` left, `+Z` up. In the two-arm scenarios the world frame is on the table between the arms, arm A at `y = +d`.
@@ -144,7 +145,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | hardware YAMLs | `python -m i2rt.contract validate <files>`; `test_config_contract.py` runs it over every shipped file, every `ArmType` and every `GripperType`, and checks that broken files are refused |
 | robot models | the alignment tests listed in Inputs, section 2 |
 | motors at startup | `run_startup_checks` ([motor_check.py](../i2rt/motor_drivers/motor_check.py)): motor types from the read-only `Gr` register, then `CTRL_MODE` / `PMAX` / `VMAX` / `TMAX` and any `motor_registers` |
-| demo plans | every planned sample is posed and checked for collisions before anything moves; the planner refuses unreachable, out-of-limit, too-fast and below-the-table samples |
+| demo plans | every planned sample is posed and checked for collisions before anything moves; the planner refuses unreachable, out-of-limit, too-fast and below-the-table samples; every trajectory about to run, mirrored arms included, is checked against the model's joint limits and the speed limit, and with `--hardware.enabled` against `--hardware.joint1-range-deg` (`examples/secret_santa/core/joint_limits.py`) |
 
 ## Error behaviour
 
@@ -157,6 +158,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | an `ecat:` channel with `no_arm`, a teaching handle or auto-recovery | `ValueError` |
 | a motor whose `Gr` register or scaling registers disagree with the config | the startup check refuses to build the chain (opt-in, on for arms and the Flow Base) |
 | a demo plan that collides, leaves the joint limits, moves too fast or dips below the table | `PLAN REJECTED: <reason>`, exit 1, before anything moves |
+| with `--hardware.enabled`, a demo plan whose joint 1 leaves `--hardware.joint1-range-deg` | `PLAN REJECTED: real arms (--hardware.joint1-range-deg): <arm>: joint 1 reaches <deg> at '<segment>' ...`, exit 1; without it, a `note:` line and the simulation runs |
 | demo flags that conflict (`--viewer` with `--hardware.enabled`, `--hardware.channels` without it, the wrong channel count, a Piper on hardware, `--trigger sim` on hardware) | `SystemExit` with the reason |
 
 ## Compatibility
@@ -174,12 +176,16 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
   described here and in `i2rt/robots/robot.py` only.
 - `osc` in an arm config is passed to `Arm7OSC` unchecked.
 - The demo's stdout is human-readable only. A consumer that needs results should get a JSON report (not written yet).
-- The secret santa rig's joint 1 was re-zeroed, so its real range (about `[-241, +89]` deg) differs from the model's
-  `[-150, +180]`. The README forbids going past `+85` deg, but no code enforces it.
+- The rig's joint-1 range is a demo flag, not robot data: `get_yam_robot` still clips to the model's limits only, so
+  another program driving this rig is not protected. Moving it into a per-rig config is open.
 - The Flow Base network API and the yumi device API are documented in their own READMEs
   ([flow_base](../i2rt/flow_base/README.md), [yumi](../i2rt/yumi/README.md)), not in this contract yet.
 
 ## Changelog
 
+- **1.1.0** (2026-12-11): the secret santa demo checks every trajectory about to run, mirrored arms included, against
+  the joint limits and speed limit, and adds `--hardware.joint1-range-deg`. With `--hardware.enabled` it refuses a
+  plan that leaves that range, including the two-arm handover's default layout. A run that used to start can now be
+  refused: that run would have driven joint 1 into its stop, so this is a safety fix and is kept as a minor version.
 - **1.0.0** (2026-12-11): first version, written from the code: hardware config schemas and validator, robot model
   layout, `get_yam_robot` command and observation conventions, the secret santa demo's flags and outputs.

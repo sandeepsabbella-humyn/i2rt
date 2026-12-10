@@ -26,6 +26,15 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   - The convention is recorded in `CLAUDE.md`. The README's commands were checked to parse when this changed.
 
 ### Fixed
+- **A real arm could be driven past joint 1's stop, and mirrored plans skipped the joint checks**
+  (`core/joint_limits.py`, `check_plan_joint_limits` in `tasks/common_args.py`). The planner checked only the arm it
+  solved for; arm B, the lone `scene_2` arm and the lift's re-solved arm B are sign-flipped copies that nothing
+  re-checked, and a flip keeps only a symmetric range symmetric. Every scenario now checks every trajectory about to run
+  against the model's limits and `--planner.max-joint-speed`, and with `--hardware.enabled` against the rig's joint-1
+  range, `--hardware.joint1-range-deg` (default `-150 85`, from the re-zero in the hardware notes; the driver clips only
+  to the model's `+180`). This refuses the two-arm handover's default layout on the real arms: arm B's pick is at
+  joint 1 = +90 degrees. `--task.pick-bearing-deg -80` passes. A simulation whose plan the real arms would refuse
+  prints a `note:` and still runs.
 - **`--gopro` crashed before the stream started** (`perception/gopro.py`). The clean-code pass renamed
   `GoProStream`'s `_res`/`_fov` to `_resolution_code`/`_lens_code` but left the start request reading the old names, so
   `start()` raised `AttributeError`. `tests/test_gopro.py` now drives start, retry and stop against a fake HTTP API.
@@ -140,7 +149,8 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   to +180, so a command past +85 degrees drives joint 1 into its stop. No scenario plans past +54 degrees today
   (the dual handover's arm B needs +90 and was not re-run).
   `original = current + offset`, with the offsets above, converts to the factory frame. The hardware layer does not apply
-  them yet.
+  them yet. The range itself is now enforced: `--hardware.joint1-range-deg`, default `-150 85` (see Fixed). By the
+  offsets the right arm's stop is near +91.7 and both lower stops are past -238, so the default holds for both arms.
 - **The cooperative lift at 0.8 m spacing**: joint 4 reaches its -97 degree limit at the default drop (x = 0.40 m);
   `--packet.drop-x 0.30` leaves 23 degrees. Run it as `--base-spacing 0.8 --packet.drop-x 0.30`.
 - **Runs on the real arms**: the dance completed at one-third speed several times; the dual handover completed once;

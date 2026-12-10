@@ -62,6 +62,10 @@ class HardwareOptions:
     """Stop the run if an arm joint stays this far from its command for ``stall_ticks`` in a row. The PD lag of a
     healthy arm is under 0.4 rad even at the dance's top speed; a joint pushing on a stop is far beyond it."""
     stall_ticks: int = 25
+    joint1_range_deg: Tuple[float, float] = (-150.0, 85.0)
+    """The real arms' safe joint-1 range, degrees. Joint 1 on this rig was re-zeroed at "straight ahead", which moved
+    its real range to about [-241, +89]; +85 keeps a margin from the stop. With --hardware.enabled every plan is refused
+    if it leaves this range (or the model's own limits). A factory-zeroed YAM: -150 180."""
     grip_check: GripCheck = field(default_factory=GripCheck)
 
 
