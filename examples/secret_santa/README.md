@@ -424,7 +424,7 @@ The same commands run on the Jetson Orin Nano and on a PC; no flag differs. What
 A PC has more cores and a faster CPU, so it has more headroom for the control threads than the Jetson. The detector
 still runs in its own process: the GIL is shared within a process however many cores there are.
 
-### PC and Jetson over Ethernet (the hand handover, in progress)
+### PC and Jetson over Ethernet (the hand handover)
 
 The hand handover splits the work: the **PC** runs the wrist camera, the detectors and every position calculation;
 the **Jetson** runs the arm, the IK and every safety decision. They talk over a direct RJ45 cable, on
@@ -451,9 +451,34 @@ curl -L -o hand_landmarker.task \
   https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
 ```
 
-MediaPipe pulls in `opencv-contrib-python`; left unpinned it installs a newer OpenCV whose `cv2` shadows the repo's. Both need this repo installed, since the PC computes the camera's pose from the arm's joints with the same
+MediaPipe pulls in `opencv-contrib-python`; left unpinned it installs a newer OpenCV whose `cv2` shadows the repo's.
+
+Both machines need this repo installed, since the PC computes the camera's pose from the arm's joints with the same
 model. The wrist camera's calibration file is checked with
 `python examples/secret_santa/contracts.py validate-calibration wrist_camera.yml`.
+
+### The hand handover: `hand-handover` (one arm, in progress)
+
+The arm waits at the look pose for a person in the region of interest, picks the nearest gift it can reach, carries
+it back, checks the person is still there, then finds their open hand and follows it with the gift held level above
+the palm. Once the hand has been still for 5 s it opens the gripper, backs away and returns to the look pose; it
+waits for the region to clear before the next person. If the person leaves, no open hand shows up, or the hand is
+lost mid-follow, the gift goes back where it was picked up. Every pick, put-back and retreat is planned when it is
+needed and checked against the joint limits before it plays; the follow checks every tick.
+
+```bash
+python runner.py hand-handover --dry-run   # plan the fixed paths and check the handover zone is reachable
+python runner.py hand-handover --once      # simulated arm, scripted perception over a real localhost link
+```
+
+The default handover zone, `--follow.zone-min 0.26 -0.12 0.09 --follow.zone-max 0.36 0.12 0.16` (metres, arm base
+frame), is where a YAM can hold the gift level: measured on the model, the top-down grip reaches x <= 0.36 m up to
+16-17 cm above the table, and x <= 0.44 m only below 11 cm. So the person's hand must come within ~36 cm of the
+arm's base: put the arm at the table's edge facing them. A zone the arm cannot reach is refused at startup.
+
+What is missing before a real arm: the PC perception service (the `pc` source; today only `--perception scripted`
+exists, and it is refused on a real arm unless `--hardware.sim-robots`), and the wrist camera calibration tools.
+The simulated run uses a kinematic arm, so it tests the state machine, planning and following, not grasp physics.
 
 ### Wrist-camera frames of a run
 

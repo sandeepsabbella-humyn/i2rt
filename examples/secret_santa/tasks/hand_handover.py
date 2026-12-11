@@ -1,0 +1,608 @@
+"""Hand a gift to a person's open hand: the Jetson's side of the PC + Jetson handover (one arm).
+
+The loop, each step waiting on the PC's perception over the link (``link/``):
+
+1. **Look**: the arm waits at the look pose, wrist bent back so the camera sees the room, until a person has stood in the
+   region of interest for ``--person-confirm-seconds``.
+2. **Find the gifts**: it goes to the observe pose above the gift region and asks where the gifts are.
+3. **Pick** the nearest gift it can reach (each pick is planned now and checked against the joint limits before it
+   plays), and carry it back to the look pose.
+4. **Check the person** is still there. If they have gone for ``--person-return-seconds``, put the gift back.
+5. **Find the hand**: go to the watch pose above the handover zone and sweep sideways, so the PC can triangulate the
+   palm, until it reports a flat, open hand whose distance it has measured.
+6. **Follow the hand** (``core/hand_follow.py``) with the gift held level above the palm, and open the gripper once
+   the hand has been still for ``--follow.still-seconds-to-release``. A hand lost for ``--follow.give-up-after-seconds``
+   ends the follow: the arm backs away and puts the gift back.
+7. Back away, return to the look pose, and wait until the region is clear before the next person.
+
+The Jetson owns every safety decision: perception older than ``--link.perception-max-age-seconds`` counts as nothing
+seen. Without ``--hardware.enabled`` the arm is a kinematic simulated robot and ``--perception scripted`` stands in for
+the PC (``link/scripted_perception.py``) over a real localhost link. A real arm needs ``--hardware.enabled
+--perception pc`` and the PC running the perception service.
+
+Positions are metres in the arm base frame, which in ``scene_1`` sits on the table top (table_z = 0).
+"""
+
+import time
+from dataclasses import dataclass, field, replace
+from typing import Annotated, Callable, List, Literal, Optional
+
+import numpy as np
+import tyro
+from core.arm_profile import get_arm_profile
+from core.dual_hardware import ArmStalled, open_robots, play_together, require_yam
+from core.execution import ramp_to
+from core.hand_follow import FollowConfig, FollowStatus, HandFollower
+from core.joint_limits import model_joint_limits, rig_joint_limits
+from core.planning import IKPlanner, PlannedTrajectory, Waypoint
+from link.arm_server import ArmLinkServer, PerceptionInbox, StateBoard
+from link.perception_client import JetsonLink
+from link.protocol import DEFAULT_PORT, GiftSighting, PerceptionMessage, Phase
+from link.scripted_perception import PerceptionScript, ScriptedPerception
+
+from i2rt.robots.robot import Robot
+from i2rt.robots.utils import GripperType
+from tasks.common_args import CommonArgs, check_flag_combinations, check_plan_joint_limits
+from tasks.gift_handover import (
+    PARK_RAMP_SECONDS,
+    WRIST_PITCH_JOINT_INDEX,
+    TaskConfig,
+    build_observe_waypoints,
+    park_rotation,
+    park_xyz,
+    top_down_rotation,
+)
+
+UP = np.array([0.0, 0.0, 1.0])
+GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION = 0.4
+"""``grasp_site`` closes 0.4 of the gift's height above its bottom (``pick_xyz``), so the gift hangs that far below."""
+WRIST_RAMP_SECONDS = 1.5
+RETREAT_OFFSET = np.array([-0.08, 0.0, 0.02])
+"""After the release (or a lost hand) the gripper backs 8 cm toward the arm and 2 cm up, away from the hand."""
+
+
+def default_follow_config() -> FollowConfig:
+    """A zone in front of the arm where the YAM can hold the gift level (top-down): measured on the model, that grip
+    reaches x <= 0.36 m up to z = 0.17 m and x <= 0.44 m up to z = 0.11 m. The person's hand has to come this close
+    to the arm's base, so place the arm at the table's edge facing the person."""
+    return FollowConfig(zone_min=(0.26, -0.12, 0.09), zone_max=(0.36, 0.12, 0.16))
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)  # looked up at call time, so a test that replaces time.sleep reaches this too
+
+
+@dataclass
+class LinkOptions:
+    port: int = DEFAULT_PORT
+    """TCP port the Jetson serves the link on."""
+    perception_max_age_seconds: float = 0.3
+    """Perception about a frame older than this counts as nothing seen (except while following, which uses
+    --follow.stale-after-seconds)."""
+
+
+@dataclass
+class Args(CommonArgs):
+    task: TaskConfig = field(default_factory=TaskConfig)
+    """The look pose, the table, the observe pose and the gripper (shared with gift-handover)."""
+    follow: FollowConfig = field(default_factory=default_follow_config)
+    link: LinkOptions = field(default_factory=LinkOptions)
+    perception: Literal["scripted", "pc"] = "scripted"
+    """Where perception comes from: ``scripted`` (a stand-in for the PC, for the simulation and rehearsals with
+    --hardware.sim-robots) or ``pc`` (the PC's perception service, over the Ethernet link)."""
+    person_confirm_seconds: float = 0.5
+    """A person must stand in the region of interest this long before the arm moves."""
+    person_return_seconds: float = 10.0
+    """With the gift picked, how long to wait for the person to be back in view before putting it back."""
+    find_gifts_timeout_seconds: float = 5.0
+    find_hand_timeout_seconds: float = 20.0
+    settle_seconds: float = 0.5
+    """After arriving at a pose, ignore frames this long (the camera is still shaking)."""
+    hand_hover_clearance: float = 0.03
+    """Gap between the gift's bottom and the palm while following, metres. The gift drops this far on release."""
+    sweep_metres: float = 0.10
+    """Sideways sweep at the watch pose, so the PC sees the palm from two camera positions."""
+    clear_seconds: float = 2.0
+    """Before the next person, the region of interest must be empty this long."""
+    cooldown_seconds: float = 3.0
+    once: bool = False
+    """One handover, then stop."""
+
+
+@dataclass
+class FixedPlans:
+    """Everything planned once at startup."""
+
+    planner: IKPlanner
+    park_joint_positions: np.ndarray
+    to_observe: PlannedTrajectory
+    to_watch: PlannedTrajectory
+    sweep: PlannedTrajectory
+
+    @property
+    def observe_joint_positions(self) -> np.ndarray:
+        return self.to_observe.joint_positions[-1, :6]
+
+    @property
+    def watch_joint_positions(self) -> np.ndarray:
+        return self.to_watch.joint_positions[-1, :6]
+
+
+def _with_gripper(trajectory: PlannedTrajectory, gripper: float) -> PlannedTrajectory:
+    joint_positions = trajectory.joint_positions.copy()
+    joint_positions[:, 6] = gripper
+    return replace(trajectory, joint_positions=joint_positions)
+
+
+def _reversed(trajectory: PlannedTrajectory) -> PlannedTrajectory:
+    """The same path backwards: the same poses, so the same checks hold."""
+    return PlannedTrajectory(
+        trajectory.joint_positions[::-1].copy(), trajectory.labels[::-1], trajectory.timestep_seconds
+    )
+
+
+def watch_xyz(follow: FollowConfig) -> np.ndarray:
+    """Above the handover zone's centre, at its top: the gripper starts looking for the hand from here."""
+    return np.array(
+        [
+            (follow.zone_min[0] + follow.zone_max[0]) / 2,
+            (follow.zone_min[1] + follow.zone_max[1]) / 2,
+            follow.zone_max[2],
+        ]
+    )
+
+
+def _seed_towards(profile_tail: np.ndarray, xyz: np.ndarray) -> np.ndarray:
+    return np.concatenate([[np.arctan2(xyz[1], xyz[0])], profile_tail])
+
+
+def plan_fixed(args: Args) -> FixedPlans:
+    """Plan the paths that never change, check them and the handover zone, and refuse to start if anything fails."""
+    task, follow = args.task, args.follow
+    profile = get_arm_profile(args.arm_type, GripperType(args.gripper))
+    planner = IKPlanner(profile, args.planner)
+    floor_z = task.table_z + task.table_clearance
+    park_joint_positions = planner.solve(park_xyz(task), park_rotation(task), profile.park_seed)
+    if park_joint_positions is None:
+        raise SystemExit(f"the look pose {np.round(park_xyz(task), 3)} is unreachable")
+    park_pose = planner.fk(park_joint_positions)
+    hold, level = task.grasp_gripper, top_down_rotation(0.0)
+    watch = watch_xyz(follow)
+    try:
+        to_observe = planner.plan(build_observe_waypoints(task, profile, park_pose), park_joint_positions, floor_z)
+        to_watch = planner.plan(
+            [
+                Waypoint("look", park_pose[:3, 3], park_pose[:3, :3], hold),
+                Waypoint(
+                    "watch",
+                    watch,
+                    level,
+                    hold,
+                    joint_space=True,
+                    ik_seed=_seed_towards(profile.top_down_seed_tail, watch),
+                ),
+            ],
+            np.append(park_joint_positions, hold),
+            floor_z,
+        )
+        sideways = np.array([0.0, args.sweep_metres / 2, 0.0])
+        sweep = planner.plan(
+            [
+                Waypoint("watch", watch, level, hold),
+                Waypoint("sweep_left", watch + sideways, level, hold),
+                Waypoint("sweep_right", watch - sideways, level, hold),
+                Waypoint("watch_again", watch, level, hold),
+            ],
+            to_watch.joint_positions[-1],
+            floor_z,
+        )
+    except ValueError as error:
+        raise SystemExit(f"cannot plan the fixed paths: {error}") from None
+    to_watch, sweep = _with_gripper(to_watch, hold), _with_gripper(sweep, hold)
+    failures = check_plan_joint_limits(
+        args,
+        planner.xml_path,
+        [to_observe.joint_positions, to_watch.joint_positions, sweep.joint_positions],
+        [to_observe.labels, to_watch.labels, sweep.labels],
+        ["to observe: ", "to watch: ", "sweep: "],
+        to_observe.timestep_seconds,
+    )
+    failures += _unreachable_zone_corners(planner, follow, to_watch.joint_positions[-1, :6], level)
+    if follow.zone_min[2] < floor_z:
+        failures.append(
+            f"the handover zone's floor {follow.zone_min[2]:.3f} m is below the table floor {floor_z:.3f} m"
+        )
+    if failures:
+        for failure in failures:
+            print("  PLAN REJECTED:", failure)
+        raise SystemExit(1)
+    return FixedPlans(planner, park_joint_positions, to_observe, to_watch, sweep)
+
+
+def _unreachable_zone_corners(
+    planner: IKPlanner, follow: FollowConfig, seed: np.ndarray, rotation: np.ndarray
+) -> List[str]:
+    failures = []
+    for x in (follow.zone_min[0], follow.zone_max[0]):
+        for y in (follow.zone_min[1], follow.zone_max[1]):
+            for z in (follow.zone_min[2], follow.zone_max[2]):
+                if planner.solve(np.array([x, y, z]), rotation, seed) is None:
+                    failures.append(
+                        f"the handover zone's corner ({x:.2f}, {y:.2f}, {z:.2f}) is out of reach with the gift level"
+                    )
+    return failures
+
+
+class HandHandover:
+    """The state machine. ``clock`` and ``sleep`` are injectable so tests can drive it."""
+
+    def __init__(
+        self,
+        args: Args,
+        plans: FixedPlans,
+        robot: Robot,
+        inbox: PerceptionInbox,
+        board: StateBoard,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Optional[Callable[[float], None]] = None,
+    ) -> None:
+        self.args, self.plans, self.robot, self.inbox, self.board = args, plans, robot, inbox, board
+        self._clock = clock
+        self._sleep = sleep or _sleep
+        task = args.task
+        self._open, self._hold = task.open_gripper, task.grasp_gripper
+        self._park = plans.park_joint_positions
+        self._tilt = np.zeros(6)
+        self._tilt[WRIST_PITCH_JOINT_INDEX] = np.radians(task.park_wrist_tilt_deg)
+        self._rig_limits = rig_joint_limits(model_joint_limits(plans.planner.xml_path), args.hardware.joint1_range_deg)
+        self.phases_visited: List[Phase] = []
+
+    # --- motion -------------------------------------------------------------------------------------------------
+    def _play(self, trajectory: PlannedTrajectory) -> None:
+        hardware = self.args.hardware
+        play_together(
+            [self.robot],
+            [trajectory.joint_positions],
+            trajectory.timestep_seconds,
+            hardware.playback_slowdown,
+            stall_lag_radians=hardware.stall_lag_radians,
+            stall_ticks=hardware.stall_ticks,
+        )
+
+    def _to_waiting_pose(self, gripper: float) -> None:
+        ramp_to(self.robot, np.append(self._park + self._tilt, gripper), WRIST_RAMP_SECONDS)
+
+    def _straighten_wrist(self, gripper: float) -> None:
+        ramp_to(self.robot, np.append(self._park, gripper), WRIST_RAMP_SECONDS)
+
+    def _plan_checked(self, waypoints: List[Waypoint], start: np.ndarray, name: str) -> Optional[PlannedTrajectory]:
+        """Plan now and check against the joint limits; None (with the reason printed) if either fails."""
+        task = self.args.task
+        try:
+            trajectory = self.plans.planner.plan(waypoints, start, task.table_z + task.table_clearance)
+        except ValueError as error:
+            print(f"  cannot plan {name}: {error}")
+            return None
+        failures = check_plan_joint_limits(
+            self.args, self.plans.planner.xml_path, [trajectory.joint_positions], [trajectory.labels], [f"{name}: "],
+            trajectory.timestep_seconds,
+        )  # fmt: skip
+        for failure in failures:
+            print(f"  refused {name}: {failure}")
+        return None if failures else trajectory
+
+    def plan_pick(self, gift: GiftSighting) -> Optional[PlannedTrajectory]:
+        """observe pose -> above the gift -> grasp -> lift -> carry back to the look pose, holding it."""
+        task, planner = self.args.task, self.plans.planner
+        pick = self._grasp_point(gift)
+        rotation = top_down_rotation(np.degrees(gift.yaw_radians))
+        observe_pose = planner.fk(self.plans.observe_joint_positions)
+        park_pose = planner.fk(self._park)
+        waypoints = [
+            Waypoint("observe", observe_pose[:3, 3], observe_pose[:3, :3], self._open),
+            Waypoint("above_pick", pick + UP * task.approach_height, rotation, self._open),
+            Waypoint("grasp", pick, rotation, self._hold, task.dwell_seconds),
+            Waypoint("lift", np.array([pick[0], pick[1], task.table_z + task.transit_height]), rotation, self._hold),
+            Waypoint("carry_to_look", park_pose[:3, 3], park_pose[:3, :3], self._hold, joint_space=True,
+                     joint_positions=self._park),
+        ]  # fmt: skip
+        return self._plan_checked(waypoints, np.append(self.plans.observe_joint_positions, self._open), "pick")
+
+    def plan_put_back(self, gift: GiftSighting) -> Optional[PlannedTrajectory]:
+        """look pose -> above the gift's spot -> set it down -> release -> back to the look pose."""
+        task, planner = self.args.task, self.plans.planner
+        pick = self._grasp_point(gift)
+        rotation = top_down_rotation(np.degrees(gift.yaw_radians))
+        park_pose = planner.fk(self._park)
+        above = pick + UP * task.approach_height
+        seed = _seed_towards(self.plans.planner.profile.top_down_seed_tail, pick)
+        waypoints = [
+            Waypoint("look", park_pose[:3, 3], park_pose[:3, :3], self._hold),
+            Waypoint("above_spot", above, rotation, self._hold, joint_space=True, ik_seed=seed),
+            Waypoint("set_down", pick, rotation, self._hold),
+            Waypoint("release", pick, rotation, self._open, task.dwell_seconds),
+            Waypoint("retreat", above, rotation, self._open),
+            Waypoint("look_return", park_pose[:3, 3], park_pose[:3, :3], self._open, joint_space=True,
+                     joint_positions=self._park),
+        ]  # fmt: skip
+        return self._plan_checked(waypoints, np.append(self._park, self._hold), "put back")
+
+    def plan_retreat(self, joint_positions: np.ndarray, gripper: float) -> Optional[PlannedTrajectory]:
+        """From over the hand: back away and up, then return to the look pose."""
+        planner = self.plans.planner
+        here, park_pose = planner.fk(joint_positions), planner.fk(self._park)
+        waypoints = [
+            Waypoint("over_hand", here[:3, 3], here[:3, :3], gripper),
+            Waypoint("back_away", here[:3, 3] + RETREAT_OFFSET, here[:3, :3], gripper),
+            Waypoint("look_return", park_pose[:3, 3], park_pose[:3, :3], gripper, joint_space=True,
+                     joint_positions=self._park),
+        ]  # fmt: skip
+        return self._plan_checked(waypoints, np.append(joint_positions, gripper), "retreat")
+
+    def _grasp_point(self, gift: GiftSighting) -> np.ndarray:
+        gift_height = gift.position[2] - self.args.task.table_z
+        return np.array([gift.position[0], gift.position[1], self.args.task.table_z + 0.4 * gift_height])
+
+    # --- perception ---------------------------------------------------------------------------------------------
+    def _set_phase(self, phase: Phase) -> None:
+        self.board.set_phase(phase)
+        self.phases_visited.append(phase)
+
+    def _latest(self, phase: Phase, newer_than: float, max_age: Optional[float] = None) -> Optional[PerceptionMessage]:
+        message = self.inbox.latest(phase, self.args.link.perception_max_age_seconds if max_age is None else max_age)
+        return message if message is not None and message.frame_time_jetson_seconds >= newer_than else None
+
+    def _wait_for(
+        self, phase: Phase, is_answer: Callable[[PerceptionMessage], bool], timeout_seconds: Optional[float]
+    ) -> Optional[PerceptionMessage]:
+        """The first fresh message for ``phase`` that answers, from frames taken after the settle time; None on
+        timeout (None: wait forever)."""
+        self._set_phase(phase)
+        started = self._clock()
+        newer_than = started + self.args.settle_seconds
+        while timeout_seconds is None or self._clock() - started < timeout_seconds:
+            message = self._latest(phase, newer_than)
+            if message is not None and is_answer(message):
+                return message
+            self._sleep(0.02)
+        return None
+
+    def _person_stays(self, phase: Phase, timeout_seconds: Optional[float]) -> bool:
+        """True once a person has been in the region continuously for ``--person-confirm-seconds``."""
+        self._set_phase(phase)
+        started = self._clock()
+        present_since: Optional[float] = None
+        while timeout_seconds is None or self._clock() - started < timeout_seconds:
+            message = self._latest(phase, started)
+            if message is not None and message.person_in_roi:
+                present_since = present_since if present_since is not None else self._clock()
+                if self._clock() - present_since >= self.args.person_confirm_seconds:
+                    return True
+            else:
+                present_since = None
+            self._sleep(0.02)
+        return False
+
+    def _wait_until_clear(self) -> None:
+        self._set_phase(Phase.WAIT_FOR_PERSON)
+        started = self._clock()
+        clear_since: Optional[float] = None
+        while True:
+            message = self._latest(Phase.WAIT_FOR_PERSON, started)
+            if message is not None and message.person_in_roi is False:
+                clear_since = clear_since if clear_since is not None else self._clock()
+                if self._clock() - clear_since >= self.args.clear_seconds:
+                    return
+            else:
+                clear_since = None
+            self._sleep(0.02)
+
+    # --- the handover -------------------------------------------------------------------------------------------
+    def handover_once(self) -> str:
+        """One person, start to finish. Returns how it ended: delivered, no_gifts, unreachable, person_left, no_hand,
+        hand_lost."""
+        self._to_waiting_pose(self._open)
+        print("waiting for a person in the region of interest ...", flush=True)
+        self._person_stays(Phase.WAIT_FOR_PERSON, timeout_seconds=None)
+        print("person -> looking for gifts")
+        self._straighten_wrist(self._open)
+        self._play(self.plans.to_observe)
+
+        answer = self._wait_for(
+            Phase.FIND_GIFTS, lambda message: message.gifts is not None, self.args.find_gifts_timeout_seconds
+        )
+        gifts = answer.gifts if answer is not None and answer.gifts else []
+        pick, gift = None, None
+        for candidate in gifts:
+            pick = self.plan_pick(candidate)
+            if pick is not None:
+                gift = candidate
+                break
+        if pick is None or gift is None:
+            print("no gift found" if not gifts else "no gift is within reach")
+            self._set_phase(Phase.IDLE)
+            self._play(_reversed(self.plans.to_observe))
+            return "no_gifts" if not gifts else "unreachable"
+        print(f"picking the gift at {np.round(gift.position, 3).tolist()}")
+        self._set_phase(Phase.IDLE)
+        self._play(pick)
+
+        self._to_waiting_pose(self._hold)
+        if not self._person_stays(Phase.CHECK_PERSON, self.args.person_return_seconds):
+            print("the person has gone: putting the gift back")
+            self._put_back(gift)
+            return "person_left"
+        print("person still here -> looking for their hand")
+        self._straighten_wrist(self._hold)
+        self._set_phase(Phase.FIND_HAND)
+        self._play(self.plans.to_watch)
+        self._play(self.plans.sweep)
+        hand_message = self._wait_for(
+            Phase.FIND_HAND,
+            lambda message: (
+                message.hand is not None
+                and message.hand.is_flat_open
+                and message.hand.depth_source != "assumed_palm_width"
+            ),
+            self.args.find_hand_timeout_seconds,
+        )
+        if hand_message is None:
+            print("no open hand seen: putting the gift back")
+            self._set_phase(Phase.IDLE)
+            self._play(_reversed(self.plans.to_watch))
+            self._put_back(gift)
+            return "no_hand"
+
+        print("open hand -> following it")
+        status, joint_positions = self._follow_hand(gift)
+        gripper = self._open if status == FollowStatus.RELEASE else self._hold
+        retreat = self.plan_retreat(joint_positions, gripper)
+        if retreat is not None:
+            self._play(retreat)
+        else:
+            ramp_to(self.robot, np.append(self._park, gripper), PARK_RAMP_SECONDS)
+        if status != FollowStatus.RELEASE:
+            print("lost the hand: putting the gift back")
+            self._put_back(gift)
+            return "hand_lost"
+        print("delivered")
+        return "delivered"
+
+    def _put_back(self, gift: GiftSighting) -> None:
+        self._set_phase(Phase.IDLE)
+        self._straighten_wrist(self._hold)
+        put_back = self.plan_put_back(gift)
+        if put_back is None:
+            raise RuntimeError("cannot plan putting the gift back where it was; lower the arm and take the gift")
+        self._play(put_back)
+
+    def _follow_hand(self, gift: GiftSighting) -> tuple:
+        """Follow until release or lost; returns the final status and the arm's joints then."""
+        args, task = self.args, self.args.task
+        timestep_seconds = 1.0 / args.planner.control_hz
+        start = np.asarray(self.robot.get_joint_pos(), float)[:6]
+        follower = HandFollower(
+            self.plans.planner, start, self._rig_limits, args.planner.max_joint_speed, timestep_seconds, args.follow,
+            task.table_z + task.table_clearance,
+        )  # fmt: skip
+        gift_height = gift.position[2] - task.table_z
+        hover = UP * (GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION * gift_height + args.hand_hover_clearance)
+        self._set_phase(Phase.FOLLOW_HAND)
+        lagging_ticks = 0
+        next_tick = self._clock()
+        while True:
+            message = self._latest(Phase.FOLLOW_HAND, newer_than=-np.inf, max_age=args.follow.stale_after_seconds)
+            hand = message.hand if message is not None else None
+            if hand is not None and hand.is_flat_open:
+                target = np.array(hand.palm_position) + hover
+                age = self._clock() - message.frame_time_jetson_seconds  # type: ignore[union-attr]
+                step = follower.step(target, age, hand.still_for_seconds)
+            else:
+                step = follower.step(None)
+            if step.status == FollowStatus.REFUSED and step.reason:
+                print(f"  holding: {step.reason}")
+            self.robot.command_joint_pos(np.append(step.joint_command, self._hold))
+            measured = np.asarray(self.robot.get_joint_pos(), float)[:6]
+            lagging_ticks = (
+                lagging_ticks + 1
+                if np.max(np.abs(measured - step.joint_command)) > args.hardware.stall_lag_radians
+                else 0
+            )
+            if lagging_ticks >= args.hardware.stall_ticks:
+                raise ArmStalled("a joint is not following the hand-follow commands")
+            if step.status == FollowStatus.RELEASE:
+                print("hand still -> releasing")
+                for _ in range(max(int(task.dwell_seconds / timestep_seconds), 1)):
+                    self.robot.command_joint_pos(np.append(step.joint_command, self._open))
+                    self._sleep(timestep_seconds)
+                return step.status, step.joint_command
+            if step.status == FollowStatus.LOST:
+                return step.status, step.joint_command
+            next_tick += timestep_seconds
+            self._sleep(max(0.0, next_tick - self._clock()))
+
+    def run(self) -> bool:
+        """Handover after handover (one with ``--once``). True if every one ended without an error."""
+        while True:
+            outcome = self.handover_once()
+            print(f"handover: {outcome}")
+            if self.args.once:
+                return True
+            self._to_waiting_pose(self._open)
+            self._sleep(self.args.cooldown_seconds)
+            print("waiting for the region of interest to clear ...")
+            self._wait_until_clear()
+
+
+def default_script(args: Args) -> PerceptionScript:
+    """Two gifts near the nominal pick spot and a hand that drifts in the handover zone, for the simulation."""
+    task = args.task
+    top = task.table_z + task.gift_size[2]
+    nominal = np.array([task.pick_radius * np.cos(np.radians(task.pick_bearing_deg)),
+                        task.pick_radius * np.sin(np.radians(task.pick_bearing_deg))])  # fmt: skip
+    gifts = [
+        GiftSighting(position=(float(nominal[0] + 0.03), float(nominal[1] + 0.02), top), yaw_radians=0.2,
+                     size_metres=(0.06, 0.04)),
+        GiftSighting(position=(float(nominal[0] - 0.05), float(nominal[1] - 0.04), top), yaw_radians=-0.4,
+                     size_metres=(0.06, 0.04)),
+    ]  # fmt: skip
+    centre = watch_xyz(args.follow)
+    palm_height = args.follow.zone_min[2] - 0.01
+    return PerceptionScript(
+        gifts=gifts,
+        hand_start=(float(centre[0] - 0.03), float(centre[1] + 0.05), palm_height),
+        hand_rest=(float(centre[0] + 0.02), float(centre[1] - 0.03), palm_height - 0.01),
+    )
+
+
+def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
+    check_flag_combinations(args, arm_count=1)
+    hardware = args.hardware
+    if args.scene != "scene_1":
+        raise SystemExit("hand-handover supports scene_1 for now")
+    if args.viewer or args.video:
+        raise SystemExit("hand-handover has no viewer or video yet: it runs a kinematic simulated arm")
+    if hardware.enabled:
+        require_yam(args.arm_type)
+        if args.perception == "scripted" and not hardware.sim_robots:
+            raise SystemExit("a real arm needs --perception pc: scripted perception would move it for no one")
+    elif args.perception == "pc":
+        raise SystemExit("--perception pc needs --hardware.enabled (add --hardware.sim-robots to rehearse)")
+    plans = plan_fixed(args)
+    print(
+        f"planned: to observe {len(plans.to_observe.labels)} samples, to watch {len(plans.to_watch.labels)}, "
+        f"sweep {len(plans.sweep.labels)}; handover zone {args.follow.zone_min} .. {args.follow.zone_max}"
+    )
+    if args.dry_run:
+        return
+    robot_options = hardware if hardware.enabled else replace(hardware, enabled=True, sim_robots=True)
+    inbox = PerceptionInbox()
+    completed = False
+    with open_robots(robot_options, GripperType(args.gripper), arm_count=1) as [robot]:
+        board = StateBoard(robot.get_joint_pos)
+        server = ArmLinkServer(board.state, inbox, port=args.link.port)
+        link: Optional[JetsonLink] = None
+        scripted: Optional[ScriptedPerception] = None
+        try:
+            if args.perception == "scripted":
+                link = JetsonLink("localhost", port=args.link.port)
+                scripted = ScriptedPerception(
+                    default_script(args), link.latest_state, link.publish, link.to_jetson_time
+                )
+                scripted.start()
+            ramp_to(robot, np.append(plans.park_joint_positions, args.task.open_gripper), PARK_RAMP_SECONDS)
+            if hardware.enabled:
+                input("The arm is at its look pose. Clear the workspace, hand on the power switch. Press Enter: ")
+            completed = HandHandover(args, plans, robot, inbox, board).run()
+        except ArmStalled as stall:
+            print(f"FAIL: {stall}; stopping and lowering the arm")
+        except KeyboardInterrupt:
+            print("interrupted; lowering the arm")
+            completed = True
+        finally:
+            if scripted is not None:
+                scripted.stop()
+            if link is not None:
+                link.close()
+            server.close()
+    raise SystemExit(0 if completed else 1)

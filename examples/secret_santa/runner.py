@@ -9,7 +9,7 @@ python runner.py --help
 """
 
 import tyro
-from tasks import cooperative_lift, dance, dual_gift_handover, gift_handover
+from tasks import cooperative_lift, dance, dual_gift_handover, gift_handover, hand_handover
 
 SCENARIOS = {
     "gift-handover": gift_handover.run,
@@ -20,6 +20,7 @@ SCENARIOS = {
     "cooperative-lift-piper": cooperative_lift.run_piper,
     "dance": dance.run,
     "dance-piper": dance.run_piper,
+    "hand-handover": hand_handover.run,
 }
 
 if __name__ == "__main__":

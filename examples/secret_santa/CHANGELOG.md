@@ -5,6 +5,18 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 
 ## Unreleased
 
+### Added
+- **The hand handover task, `hand-handover`** (`tasks/hand_handover.py`, one arm). The Jetson's side: a state machine
+  that waits for a person in the region of interest, picks the nearest reachable gift (planned online, joint limits
+  checked before it plays), carries it back, re-checks the person, finds the open hand after a 10 cm sideways sweep
+  (so the PC can triangulate it), follows it with `HandFollower` and releases once it has been still. A person who
+  leaves, a hand that never appears or is lost mid-follow all end with the gift put back where it was picked. The
+  handover zone defaults to where the YAM can hold a gift level (x 0.26-0.36 m, z 0.09-0.16 m, measured on the model)
+  and an unreachable zone is refused at startup. Perception comes from `--perception scripted`
+  (`link/scripted_perception.py`, a stand-in for the PC over a real localhost link; refused on a real arm) or `pc`
+  (the perception service, not written yet). Tested on a fake arm through every ending; the full simulated run
+  delivers. Not run on a real arm.
+
 ### Changed
 - **The person detector runs in its own process** (`perception/person_trigger_process.py`). `gift-handover
   --trigger camera` used to read frames and run YOLO in the arm's process, where they shared one GIL with
