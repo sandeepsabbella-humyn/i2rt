@@ -63,6 +63,14 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   a second.
 
 ### Added
+- **Finding the gifts from the wrist camera** (`perception/gift_finder.py`). Groundwork for the hand handover, not yet
+  used by a task. No trained detector: a gift is whatever differs (CIE Lab) from a photo of the empty table taken from
+  the same observe pose, inside the pick region. With one camera every gift is taken to be `gift_height` tall; its
+  outline is projected onto both the top-face plane and the table, and the overlap of the two is the footprint, which
+  cancels the bias of the visible side faces (a box 34 degrees off the camera's axis: 0.2 mm, against ~1-2 cm from one
+  plane). Gifts come back nearest to the arm base first, with their yaw and size. Outlines cut by the image edge, too
+  small or too large are ignored; touching gifts merge, so keep them apart. Tested on synthetic images projected
+  through the camera model; not yet on real footage.
 - **Following a hand, one control tick at a time** (`core/hand_follow.py`). Groundwork for the hand handover, not yet
   used by a task. `HandFollower.step` takes the newest hand target (or none) and returns the next joint command: it
   clamps the target into a handover-zone box, low-pass filters it, caps the tool's speed (0.12 m/s), solves one
