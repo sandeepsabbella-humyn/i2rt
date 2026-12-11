@@ -1,4 +1,4 @@
-# The i2rt contract, v1.3.0
+# The i2rt contract, v1.4.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -110,6 +110,29 @@ only). All four share `CommonArgs` ([common_args.py](../examples/secret_santa/ta
 Geometry is in metres and degrees, in each arm's **base frame**: origin on the base plate, `+X` toward the person,
 `+Y` left, `+Z` up. In the two-arm scenarios the world frame is on the table between the arms, arm A at `y = +d`.
 
+### 6. The secret santa PC <-> Jetson link: `examples/secret_santa/link/protocol.py`
+
+For the hand handover (in progress), the PC runs the wrist camera and the detectors and the Jetson runs the arm. The
+Jetson serves `portal` on TCP port `11480`; the PC calls two methods, each taking and returning one JSON string:
+
+| method | argument | returns |
+|---|---|---|
+| `get_state` | `"{}"` | `StateMessage`: `protocol_version`, `sequence`, `jetson_time_seconds`, `phase`, `joint_positions` (6, rad), `gripper_position` (0 closed .. 1 open) |
+| `publish` | `PerceptionMessage`: `protocol_version`, `sequence`, `phase`, `frame_time_jetson_seconds`, optional `person_in_roi`, `gifts` (nearest first: top-face centre, yaw, size), `hand` (palm centre and normal, flat/open, palm width, how depth was found, seconds still, confidence) | `LinkReply`: `accepted`, `reason` |
+
+`phase` is one of `idle`, `wait_for_person`, `find_gifts`, `check_person`, `find_hand`, `follow_hand`. Positions are
+metres in the arm base frame (the arm MJCF's frame); times are seconds on the **Jetson's** monotonic clock (the PC
+converts each frame's capture time, latency taken off, using the clock offset from its fastest `get_state` round
+trips). Protocol version: **1**.
+
+### 7. The wrist camera calibration file
+
+YAML, `WristCameraCalibration` (`examples/secret_santa/perception/camera_model.py`): `format_version` (1),
+`image_width`, `image_height`, `camera_matrix` (3x3, pixels), `distortion` (OpenCV, 4/5/8/12/14 coefficients),
+`camera_in_tool` (4x4: the camera's OpenCV optical frame, `+X` right, `+Y` down, `+Z` out of the lens, in the
+`grasp_site` tool frame, metres), `latency_seconds`, and optionally `reprojection_error_pixels` and
+`hand_eye_error_metres`. Unknown keys are refused.
+
 ## Outputs
 
 ### 1. Robot state
@@ -145,6 +168,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | hardware YAMLs | `python -m i2rt.contract validate <files>`; `test_config_contract.py` runs it over every shipped file, every `ArmType` and every `GripperType`, and checks that broken files are refused |
 | robot models | the alignment tests listed in Inputs, section 2 |
 | motors at startup | `run_startup_checks` ([motor_check.py](../i2rt/motor_drivers/motor_check.py)): motor types from the read-only `Gr` register, then `CTRL_MODE` / `PMAX` / `VMAX` / `TMAX` and any `motor_registers` |
+| link messages, calibration file | `python examples/secret_santa/contracts.py schema state\|perception\|reply\|calibration` prints the JSON Schema; `contracts.py validate-calibration FILE` exits 1 on an invalid file; `tests/test_link.py` and `tests/test_camera_model.py` |
 | demo plans | every planned sample is posed and checked for collisions before anything moves; the planner refuses unreachable, out-of-limit, too-fast and below-the-table samples; every trajectory about to run, mirrored arms included, is checked against the model's joint limits and the speed limit, and with `--hardware.enabled` against `--hardware.joint1-range-deg` (`examples/secret_santa/core/joint_limits.py`) |
 
 ## Error behaviour
@@ -160,6 +184,8 @@ The printed lines are for people, not a stable machine format (see open items).
 | a demo plan that collides, leaves the joint limits, moves too fast or dips below the table | `PLAN REJECTED: <reason>`, exit 1, before anything moves |
 | with `--hardware.enabled`, a demo plan whose joint 1 leaves `--hardware.joint1-range-deg` | `PLAN REJECTED: real arms (--hardware.joint1-range-deg): <arm>: joint 1 reaches <deg> at '<segment>' ...`, exit 1; without it, a `note:` line and the simulation runs |
 | with `--trigger camera`, a camera or person detector that fails to start, raises, crashes, or takes over 300 s to start | `DetectorProcessError` (a `RuntimeError`) with the detector process's traceback, exit 1; a real arm already up is lowered to home first |
+| a `publish` the Jetson cannot use: invalid JSON or fields, another protocol version, a frame time in the Jetson's future, a sequence not newer than the one held | `LinkReply(accepted=false, reason=...)`; the message is dropped and the Jetson acts on the last fresh one, or on none |
+| a link message older than the phase's freshness limit, or for another phase | ignored, as if nothing had arrived |
 | demo flags that conflict (`--viewer` with `--hardware.enabled`, `--hardware.channels` without it, the wrong channel count, a Piper on hardware, `--trigger sim` on hardware, `--roi` without a camera trigger, a malformed `--roi`) | `SystemExit` with the reason |
 
 ## Compatibility
@@ -184,6 +210,8 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
 
 ## Changelog
 
+- **1.4.0** (2026-12-11): adds the secret santa PC <-> Jetson link protocol (version 1) and the wrist camera
+  calibration file, with schemas and a validator. New formats only; nothing existing changes.
 - **1.3.0** (2026-12-11): `gift-handover` takes an optional person region of interest, `--roi` (4 numbers: a rectangle
   `x0 y0 x1 y1`; 6 or more: polygon corners; all fractions of the image) and `--roi-min-overlap` (default 0.5).
   Without `--roi` nothing changes.

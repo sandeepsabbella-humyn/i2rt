@@ -63,6 +63,15 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   a second.
 
 ### Added
+- **The PC <-> Jetson link and the wrist camera's geometry** (`link/`, `perception/camera_model.py`,
+  `contracts.py`). Groundwork for the hand handover, not yet used by a task. `link/protocol.py` defines versioned
+  pydantic messages; the Jetson serves `portal` (`link/arm_server.py`: arm state out, perception in, refusing
+  invalid, wrong-version, future-dated or out-of-order messages); the PC (`link/perception_client.py`) polls the arm
+  state into a short history, estimates the clock offset from its fastest round trips, and sends only its newest
+  frame. All times are on the Jetson's clock, so the Jetson judges freshness itself. `perception/camera_model.py`
+  turns pixels into rays in the arm base frame (intrinsics, distortion, the camera's pose on the tool), intersects
+  rays with the table plane, triangulates rays from two camera positions, and validates the calibration file.
+  `contracts.py` prints the schemas and validates a calibration file. Contract 1.4.0.
 - **A person region of interest for `gift-handover`, `--roi`** (`perception/roi.py`). The camera trigger counted a
   person anywhere in the frame, so someone walking past behind the table could start a handover. `--roi` takes a
   rectangle or polygon in fractions of the image; a person counts when their box's bottom centre is inside and at least

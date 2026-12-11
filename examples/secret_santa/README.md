@@ -424,6 +424,30 @@ The same commands run on the Jetson Orin Nano and on a PC; no flag differs. What
 A PC has more cores and a faster CPU, so it has more headroom for the control threads than the Jetson. The detector
 still runs in its own process: the GIL is shared within a process however many cores there are.
 
+### PC and Jetson over Ethernet (the hand handover, in progress)
+
+The hand handover splits the work: the **PC** runs the wrist camera, the detectors and every position calculation;
+the **Jetson** runs the arm, the IK and every safety decision. They talk over a direct RJ45 cable, on
+[link/protocol.py](link/protocol.py)'s messages (`portal` on TCP port 11480, described in `docs/CONTRACT.md`). The
+Jetson never waits on the PC: perception older than its limit counts as nothing seen, and the arm holds or backs out.
+
+A direct cable needs no switch: give each end a fixed address on its own subnet. Find each machine's Ethernet
+interface with `ip link` (on the Jetson Orin Nano it is often not `eth0`), then:
+
+```bash
+# on the Jetson
+sudo nmcli connection add type ethernet ifname <interface> con-name robot-link ipv4.method manual ipv4.addresses 192.168.50.2/24
+sudo ufw allow from 192.168.50.1 to any port 11480 proto tcp   # only if ufw is enabled
+# on the PC
+sudo nmcli connection add type ethernet ifname <interface> con-name robot-link ipv4.method manual ipv4.addresses 192.168.50.1/24
+ping 192.168.50.2
+```
+
+Only the PC needs the camera and detector packages (`ultralytics`, later `mediapipe`); only the Jetson needs the CAN
+adapters. Both need this repo installed, since the PC computes the camera's pose from the arm's joints with the same
+model. The wrist camera's calibration file is checked with
+`python examples/secret_santa/contracts.py validate-calibration wrist_camera.yml`.
+
 ### Wrist-camera frames of a run
 
 `--snaps DIR` (in the simulation; `--snap-period-seconds`, default 1 s) saves what the wrist camera sees during the run,
