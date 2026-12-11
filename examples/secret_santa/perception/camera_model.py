@@ -14,12 +14,12 @@ service reads it.
 """
 
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Literal, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 CALIBRATION_FORMAT_VERSION = 1
 
@@ -48,7 +48,10 @@ class WristCameraCalibration(BaseModel):
     camera_matrix: List[List[float]]
     """3x3 OpenCV camera matrix, in pixels: [[fx, 0, cx], [0, fy, cy], [0, 0, 1]]."""
     distortion: List[float]
-    """OpenCV distortion coefficients (k1, k2, p1, p2[, k3 ...])."""
+    """OpenCV distortion coefficients: (k1, k2, p1, p2[, k3 ...]) for ``pinhole``, exactly (k1, k2, k3, k4) for
+    ``fisheye``."""
+    lens_model: Literal["pinhole", "fisheye"] = "pinhole"
+    """``fisheye`` is OpenCV's ``cv2.fisheye`` model (the Trinet wrist cameras); ``pinhole`` is ``cv2.calibrateCamera``'s."""
     camera_in_tool: List[List[float]]
     """4x4 pose of the camera's optical frame in the tool frame (grasp_site), metres."""
     latency_seconds: float = Field(default=0.0, ge=0.0)
@@ -65,6 +68,12 @@ class WristCameraCalibration(BaseModel):
     @classmethod
     def _distortion_length(cls, value: List[float]) -> List[float]:
         return check_distortion(value)
+
+    @model_validator(mode="after")
+    def _fisheye_takes_four_coefficients(self) -> "WristCameraCalibration":
+        if self.lens_model == "fisheye" and len(self.distortion) != 4:
+            raise ValueError(f"a fisheye lens takes 4 distortion coefficients, got {len(self.distortion)}")
+        return self
 
     @field_validator("camera_in_tool")
     @classmethod
@@ -137,7 +146,10 @@ class WristCamera:
     def directions_in_camera(self, pixels: np.ndarray) -> np.ndarray:
         """Unit ray directions in the camera frame for (N, 2) pixels, with lens distortion removed."""
         pixels = np.asarray(pixels, dtype=float).reshape(-1, 1, 2)
-        normalised = cv2.undistortPoints(pixels, self.camera_matrix, self.distortion).reshape(-1, 2)
+        if self.calibration.lens_model == "fisheye":
+            normalised = cv2.fisheye.undistortPoints(pixels, self.camera_matrix, self.distortion).reshape(-1, 2)
+        else:
+            normalised = cv2.undistortPoints(pixels, self.camera_matrix, self.distortion).reshape(-1, 2)
         directions = np.column_stack([normalised, np.ones(len(normalised))])
         return directions / np.linalg.norm(directions, axis=1, keepdims=True)
 
@@ -152,7 +164,14 @@ class WristCamera:
         points = np.asarray(points, dtype=float).reshape(-1, 3)
         base_in_camera = np.linalg.inv(self.camera_pose(tool_pose))
         points_in_camera = points @ base_in_camera[:3, :3].T + base_in_camera[:3, 3]
-        pixels, _ = cv2.projectPoints(points_in_camera, np.zeros(3), np.zeros(3), self.camera_matrix, self.distortion)
+        if self.calibration.lens_model == "fisheye":
+            pixels, _ = cv2.fisheye.projectPoints(
+                points_in_camera.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), self.camera_matrix, self.distortion
+            )
+        else:
+            pixels, _ = cv2.projectPoints(
+                points_in_camera, np.zeros(3), np.zeros(3), self.camera_matrix, self.distortion
+            )
         pixels = pixels.reshape(-1, 2)
         pixels[points_in_camera[:, 2] <= 0] = np.nan
         return pixels

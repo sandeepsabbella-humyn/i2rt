@@ -6,6 +6,16 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **Fisheye wrist cameras and `import-rig-calibration`** (`perception/camera_model.py`, `calibration/from_rig.py`).
+  The real wrist cameras are fisheye lenses (1920x1080, focal ~590 px), which the pinhole model cannot describe:
+  `WristCameraCalibration` gains `lens_model` (``pinhole`` by default, so existing files load; ``fisheye`` takes
+  exactly 4 coefficients) and `WristCamera` unprojects and projects with `cv2.fisheye`. `import-rig-calibration`
+  builds `wrist_camera.yml` from the rig's `rig.json` (intrinsics and the camera's pose on the flange, validated on
+  a wall board to 3-4 mm) instead of running `calibrate-intrinsics` and `calibrate-hand-eye`: the rig's flange is
+  `tcp_site`, whose axes are the tool axes, so only the origin moves (to `grasp_site`, 14.7 cm ahead). The rig file
+  has no latency, so `--latency-seconds` is required. The converted cameras look 4-6 deg off the fingertips and
+  59-72 deg off the approach axis, which is what the real camera does. The MediaPipe and YOLO detectors still see the
+  raw fisheye image. Tested with a synthetic fisheye camera and the offset arithmetic; not run with a real arm.
 - **Wrist camera calibration** (`calibration/`, `tasks/calibration_moves.py`). One ChArUco board for everything
   (the plan said a chessboard for the intrinsics; ChArUco also works with the board partly out of view).
   `print-board` writes it; `calibrate-intrinsics` keeps views where the board is somewhere new and runs

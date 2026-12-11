@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 import pytest
 from calibration.board import BoardConfig, BoardDetector
+from calibration.from_rig import calibration_from_rig
 from calibration.hand_eye import HandEyeCollector
 from calibration.solve import LaggedFrame, calibrate_intrinsics, estimate_latency, solve_hand_eye
 from link.protocol import Phase, StateMessage
@@ -233,3 +234,28 @@ def test_the_jetson_calibration_poses_are_reachable_and_varied() -> None:
 def test_too_few_reachable_poses_is_refused() -> None:
     with pytest.raises(SystemExit, match="reachable"):
         plan_calibration(CalibrationArgs(board_centre=(0.55, 0.0)))
+
+
+def test_the_rig_calibration_is_moved_from_the_tcp_to_the_fingertips() -> None:
+    camera_on_the_tcp_axis = np.eye(4)
+    camera_on_the_tcp_axis[2, 3] = 0.05
+    rig = {
+        "arms": {
+            "right": {
+                "wrist_camera": {
+                    "model": "opencv_fisheye",
+                    "image_size": [1920, 1080],
+                    "K": [[580.0, 0, 960.0], [0, 580.0, 540.0], [0, 0, 1]],
+                    "D": [0.1, 0.0, 0.0, 0.0],
+                    "T_flange_camera": camera_on_the_tcp_axis.tolist(),
+                    "intrinsics_rms_px": 0.3,
+                    "validation_mm": 3.0,
+                }
+            }
+        }
+    }
+    tcp_behind_the_fingertips = np.eye(4)
+    tcp_behind_the_fingertips[2, 3] = -0.15
+    calibration = calibration_from_rig(rig, "right", 0.1, tcp_behind_the_fingertips)
+    assert calibration.lens_model == "fisheye"
+    assert np.asarray(calibration.camera_in_tool)[2, 3] == pytest.approx(-0.10)

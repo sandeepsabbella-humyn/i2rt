@@ -50,6 +50,26 @@ def test_a_pixel_ray_passes_through_the_point_that_made_the_pixel() -> None:
     assert miss.max() < 1e-6
 
 
+def test_a_fisheye_ray_passes_through_the_point_that_made_the_pixel() -> None:
+    calibration = make_calibration(distortion=(0.15, 0.015, -0.014, -0.012)).model_copy(
+        update={"lens_model": "fisheye"}
+    )
+    camera = WristCamera(WristCameraCalibration.model_validate(calibration.model_dump()))
+    tool_pose = tool_looking_down(0.3, 0.0, 0.35)
+    points = np.array([[0.3, 0.0, 0.0], [0.2, -0.1, 0.05], [0.4, 0.12, 0.02]])
+    origin, directions = camera.rays(camera.project(points, tool_pose), tool_pose)
+    offsets = points - origin
+    miss = np.linalg.norm(offsets - (offsets * directions).sum(axis=1, keepdims=True) * directions, axis=1)
+    assert miss.max() < 1e-6
+
+
+def test_a_fisheye_lens_takes_exactly_four_coefficients() -> None:
+    with pytest.raises(ValidationError, match="4 distortion coefficients"):
+        WristCameraCalibration(
+            **{**make_calibration().model_dump(), "lens_model": "fisheye", "distortion": [0.1, 0.0, 0.0, 0.0, 0.0]}
+        )
+
+
 def test_a_gift_on_the_table_is_found_where_it_is() -> None:
     camera = WristCamera(make_calibration())
     tool_pose = tool_looking_down(0.3, -0.1, 0.30)
