@@ -23,8 +23,10 @@ the PC (``link/scripted_perception.py``) over a real localhost link. A real arm 
 Positions are metres in the arm base frame, which in ``scene_1`` sits on the table top (table_z = 0).
 """
 
+import threading
 import time
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Annotated, Callable, List, Literal, Optional
 
 import numpy as np
@@ -39,6 +41,7 @@ from link.arm_server import ArmLinkServer, PerceptionInbox, StateBoard
 from link.perception_client import JetsonLink
 from link.protocol import DEFAULT_PORT, GiftSighting, PerceptionMessage, Phase
 from link.scripted_perception import PerceptionScript, ScriptedPerception
+from perception.camera_model import WristCameraCalibration
 
 from i2rt.robots.robot import Robot
 from i2rt.robots.utils import GripperType
@@ -81,17 +84,16 @@ class LinkOptions:
     --follow.stale-after-seconds)."""
 
 
-LOOK_WRIST_TILT_DEGREES = 60.0
-"""The wrist bends back this far while the arm waits, so the wrist camera looks at the room and not at the floor
-(the same as ``scene_2``'s ``look_wrist_tilt_deg``); ``--task.park-wrist-tilt-deg 0`` turns it off."""
-
-
 @dataclass
 class Args(CommonArgs):
-    task: TaskConfig = field(default_factory=lambda: replace(TaskConfig(), park_wrist_tilt_deg=LOOK_WRIST_TILT_DEGREES))
+    task: TaskConfig = field(default_factory=TaskConfig)
     """The look pose, the table, the observe pose and the gripper (shared with gift-handover)."""
     follow: FollowConfig = field(default_factory=default_follow_config)
     link: LinkOptions = field(default_factory=LinkOptions)
+    calibration: Optional[Path] = None
+    """The wrist camera's ``wrist_camera.yml`` (the PC's perception service reads the same file). The arm waits with
+    its wrist bent back just far enough that this camera looks level, straight ahead; needed with ``--perception pc``.
+    An explicit ``--task.park-wrist-tilt-deg`` overrides the computed tilt."""
     perception: Literal["scripted", "pc"] = "scripted"
     """Where perception comes from: ``scripted`` (a stand-in for the PC, for the simulation and rehearsals with
     --hardware.sim-robots) or ``pc`` (the PC's perception service, over the Ethernet link)."""
@@ -126,6 +128,8 @@ class FixedPlans:
     to_observe: PlannedTrajectory
     to_watch: PlannedTrajectory
     sweep: PlannedTrajectory
+    waiting_joint_positions: np.ndarray
+    """The look pose with the wrist bent back so the camera looks ahead: where the arm starts and waits."""
 
     @property
     def observe_joint_positions(self) -> np.ndarray:
@@ -164,6 +168,27 @@ def _seed_towards(profile_tail: np.ndarray, xyz: np.ndarray) -> np.ndarray:
     return np.concatenate([[np.arctan2(xyz[1], xyz[0])], profile_tail])
 
 
+def level_camera_wrist_tilt(planner: IKPlanner, park_joint_positions: np.ndarray, camera_in_tool: np.ndarray) -> float:
+    """How far (radians) to bend the wrist back from the look pose so the camera's optical axis is horizontal.
+
+    Found on the arm's own kinematics, so it follows the camera's real mounting: a camera that looks 72 degrees off the
+    approach axis needs more tilt than one that looks 59."""
+    tilts = np.radians(np.arange(0.0, 120.5, 0.5))
+
+    def optical_axis_height(tilt: float) -> float:
+        joint_positions = park_joint_positions.copy()
+        joint_positions[WRIST_PITCH_JOINT_INDEX] += tilt
+        return float((planner.fk(joint_positions) @ camera_in_tool)[2, 2])
+
+    heights = np.array([optical_axis_height(tilt) for tilt in tilts])
+    rising = np.flatnonzero((heights[:-1] < 0.0) & (heights[1:] >= 0.0))
+    if len(rising) == 0:
+        raise SystemExit("no wrist tilt up to 120 degrees makes the camera look level: check the calibration file")
+    index = rising[0]
+    fraction = -heights[index] / (heights[index + 1] - heights[index])
+    return float(tilts[index] + fraction * (tilts[index + 1] - tilts[index]))
+
+
 def plan_fixed(args: Args) -> FixedPlans:
     """Plan the paths that never change, check them and the handover zone, and refuse to start if anything fails."""
     task, follow = args.task, args.follow
@@ -174,6 +199,13 @@ def plan_fixed(args: Args) -> FixedPlans:
     if park_joint_positions is None:
         raise SystemExit(f"the look pose {np.round(park_xyz(task), 3)} is unreachable")
     park_pose = planner.fk(park_joint_positions)
+    waiting_joint_positions = park_joint_positions.copy()
+    waiting_joint_positions[WRIST_PITCH_JOINT_INDEX] += np.radians(task.park_wrist_tilt_deg)
+    if args.calibration is not None and task.park_wrist_tilt_deg == 0.0:
+        camera_in_tool = np.asarray(WristCameraCalibration.load(args.calibration).camera_in_tool)
+        waiting_joint_positions[WRIST_PITCH_JOINT_INDEX] += level_camera_wrist_tilt(
+            planner, park_joint_positions, camera_in_tool
+        )
     hold, level = task.grasp_gripper, top_down_rotation(0.0)
     watch = watch_xyz(follow)
     try:
@@ -210,9 +242,9 @@ def plan_fixed(args: Args) -> FixedPlans:
     failures = check_plan_joint_limits(
         args,
         planner.xml_path,
-        [to_observe.joint_positions, to_watch.joint_positions, sweep.joint_positions],
-        [to_observe.labels, to_watch.labels, sweep.labels],
-        ["to observe: ", "to watch: ", "sweep: "],
+        [to_observe.joint_positions, to_watch.joint_positions, sweep.joint_positions, waiting_joint_positions[None, :]],
+        [to_observe.labels, to_watch.labels, sweep.labels, ["waiting"]],
+        ["to observe: ", "to watch: ", "sweep: ", "waiting pose: "],
         to_observe.timestep_seconds,
     )
     failures += _unreachable_zone_corners(planner, follow, to_watch.joint_positions[-1, :6], level)
@@ -224,7 +256,7 @@ def plan_fixed(args: Args) -> FixedPlans:
         for failure in failures:
             print("  PLAN REJECTED:", failure)
         raise SystemExit(1)
-    return FixedPlans(planner, park_joint_positions, to_observe, to_watch, sweep)
+    return FixedPlans(planner, park_joint_positions, to_observe, to_watch, sweep, waiting_joint_positions)
 
 
 def _unreachable_zone_corners(
@@ -260,8 +292,6 @@ class HandHandover:
         task = args.task
         self._open, self._hold = task.open_gripper, task.grasp_gripper
         self._park = plans.park_joint_positions
-        self._tilt = np.zeros(6)
-        self._tilt[WRIST_PITCH_JOINT_INDEX] = np.radians(task.park_wrist_tilt_deg)
         self._rig_limits = rig_joint_limits(model_joint_limits(plans.planner.xml_path), args.hardware.joint1_range_deg)
         self.phases_visited: List[Phase] = []
 
@@ -278,7 +308,7 @@ class HandHandover:
         )
 
     def _to_waiting_pose(self, gripper: float) -> None:
-        ramp_to(self.robot, np.append(self._park + self._tilt, gripper), WRIST_RAMP_SECONDS)
+        ramp_to(self.robot, np.append(self.plans.waiting_joint_positions, gripper), WRIST_RAMP_SECONDS)
 
     def _straighten_wrist(self, gripper: float) -> None:
         ramp_to(self.robot, np.append(self._park, gripper), WRIST_RAMP_SECONDS)
@@ -545,6 +575,38 @@ class HandHandover:
             self._wait_until_clear()
 
 
+def start_viewer(robot: Robot) -> Callable[[], None]:
+    """Open MuJoCo's viewer on a simulated arm and keep it in step with the arm's joints from a thread. Returns the
+    function that closes it. The arm only: the table, gifts and person are not modelled (this arm is kinematic)."""
+    import mujoco
+    import mujoco.viewer
+
+    model, arm_data = getattr(robot, "_model", None), getattr(robot, "_data", None)
+    if model is None or arm_data is None:
+        raise SystemExit("--viewer needs a simulated arm: leave --hardware.enabled off, or add --hardware.sim-robots")
+    drawn_data = mujoco.MjData(model)  # the viewer copies its data from another thread, so it gets its own
+    handle = mujoco.viewer.launch_passive(model, drawn_data)
+    stop = threading.Event()
+
+    def keep_in_step() -> None:
+        while handle.is_running() and not stop.is_set():
+            with handle.lock():
+                drawn_data.qpos[:] = arm_data.qpos
+                mujoco.mj_forward(model, drawn_data)
+            handle.sync()
+            time.sleep(1 / 30)
+
+    thread = threading.Thread(target=keep_in_step, daemon=True)
+    thread.start()
+
+    def close() -> None:
+        stop.set()
+        thread.join(timeout=1.0)
+        handle.close()
+
+    return close
+
+
 def default_script(args: Args) -> PerceptionScript:
     """Two gifts near the nominal pick spot and a hand that drifts in the handover zone, for the simulation."""
     task = args.task
@@ -571,16 +633,22 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
     hardware = args.hardware
     if args.scene != "scene_1":
         raise SystemExit("hand-handover supports scene_1 for now")
-    if args.viewer or args.video:
-        raise SystemExit("hand-handover has no viewer or video yet: it runs a kinematic simulated arm")
+    if args.video:
+        raise SystemExit("hand-handover has no video yet: it runs a kinematic simulated arm")
+    if args.viewer and hardware.enabled and not hardware.sim_robots:
+        raise SystemExit("--viewer shows a simulated arm: it cannot be combined with real arms")
     if hardware.enabled:
         require_yam(args.arm_type)
         if args.perception == "scripted" and not hardware.sim_robots:
             raise SystemExit("a real arm needs --perception pc: scripted perception would move it for no one")
     elif args.perception == "pc":
         raise SystemExit("--perception pc needs --hardware.enabled (add --hardware.sim-robots to rehearse)")
+    if args.perception == "pc" and args.calibration is None and args.task.park_wrist_tilt_deg == 0.0:
+        raise SystemExit("--perception pc needs --calibration wrist_camera.yml: the arm waits with the camera level")
     plans = plan_fixed(args)
     print(
+        f"waiting pose: wrist bent back "
+        f"{np.degrees(plans.waiting_joint_positions[WRIST_PITCH_JOINT_INDEX] - plans.park_joint_positions[WRIST_PITCH_JOINT_INDEX]):.1f} deg\n"
         f"planned: to observe {len(plans.to_observe.labels)} samples, to watch {len(plans.to_watch.labels)}, "
         f"sweep {len(plans.sweep.labels)}; handover zone {args.follow.zone_min} .. {args.follow.zone_max}"
     )
@@ -594,6 +662,7 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
         server = ArmLinkServer(board.state, inbox, port=args.link.port)
         link: Optional[JetsonLink] = None
         scripted: Optional[ScriptedPerception] = None
+        close_viewer = start_viewer(robot) if args.viewer else None
         try:
             if args.perception == "scripted":
                 link = JetsonLink("localhost", port=args.link.port)
@@ -601,7 +670,7 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
                     default_script(args), link.latest_state, link.publish, link.to_jetson_time
                 )
                 scripted.start()
-            ramp_to(robot, np.append(plans.park_joint_positions, args.task.open_gripper), PARK_RAMP_SECONDS)
+            ramp_to(robot, np.append(plans.waiting_joint_positions, args.task.open_gripper), PARK_RAMP_SECONDS)
             if hardware.enabled:
                 input("The arm is at its look pose. Clear the workspace, hand on the power switch. Press Enter: ")
             completed = HandHandover(args, plans, robot, inbox, board).run()
@@ -611,6 +680,8 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
             print("interrupted; lowering the arm")
             completed = True
         finally:
+            if close_viewer is not None:
+                close_viewer()
             if scripted is not None:
                 scripted.stop()
             if link is not None:

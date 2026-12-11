@@ -236,9 +236,9 @@ def test_too_few_reachable_poses_is_refused() -> None:
         plan_calibration(CalibrationArgs(board_centre=(0.55, 0.0)))
 
 
-def test_the_rig_calibration_is_moved_from_the_tcp_to_the_fingertips() -> None:
+def test_the_rig_calibration_is_rolled_and_moved_from_the_tcp_to_the_fingertips() -> None:
     camera_on_the_tcp_axis = np.eye(4)
-    camera_on_the_tcp_axis[2, 3] = 0.05
+    camera_on_the_tcp_axis[:3, 3] = [0.10, 0.0, 0.05]
     rig = {
         "arms": {
             "right": {
@@ -258,4 +258,4 @@ def test_the_rig_calibration_is_moved_from_the_tcp_to_the_fingertips() -> None:
     tcp_behind_the_fingertips[2, 3] = -0.15
     calibration = calibration_from_rig(rig, "right", 0.1, tcp_behind_the_fingertips)
     assert calibration.lens_model == "fisheye"
-    assert np.asarray(calibration.camera_in_tool)[2, 3] == pytest.approx(-0.10)
+    assert np.asarray(calibration.camera_in_tool)[:3, 3] == pytest.approx([0.0, 0.10, -0.10])  # the rig's x is the tool's y

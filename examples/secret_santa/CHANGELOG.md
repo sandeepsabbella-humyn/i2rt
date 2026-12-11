@@ -6,9 +6,16 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Fixed
-- **`hand-handover` waited with its camera facing the floor.** The wrist tilt of the waiting pose is set per scene
-  (`look_wrist_tilt_deg`, 60 deg in `scene_2` only) and `hand-handover` runs `scene_1`, so its tilt was 0. Its task
-  now defaults to a 60 deg tilt (`LOOK_WRIST_TILT_DEGREES`); `--task.park-wrist-tilt-deg` still overrides it.
+- **`hand-handover` waited with its camera facing the floor, and the rig calibration's frame was wrong.** The waiting
+  tilt was 0 (it is only set by `scene_2`'s layout), and it is now derived: `--calibration wrist_camera.yml` makes the
+  arm wait with its wrist bent back just far enough that the camera's optical axis is level (`level_camera_wrist_tilt`,
+  on the arm's own kinematics: 62.5 deg for the right camera, 48.5 deg for the left), and the arm goes there at startup,
+  before the Enter prompt, on hardware too. `--perception pc` requires the file; `--task.park-wrist-tilt-deg` still
+  overrides. Getting there exposed a mistake in `import-rig-calibration` below: it used the rig's flange frame as the
+  tool frame, which put the camera at the gripper's side looking along the wrist's pitch axis (no tilt could level it).
+  The rig's flange is rolled 90 deg about the approach axis from the tool frame (`RIG_FLANGE_ROLL_DEGREES`, inferred:
+  it puts the camera 8 cm above the gripper and looking 62 deg down at the look pose, as the real camera does); the
+  converter now applies it. Confirm on the arm before trusting positions from it.
 
 ### Added
 - **A live preview with confidence scores, and `--skip-person-wait`.** `perception --preview` draws each person box
@@ -25,10 +32,10 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   `WristCameraCalibration` gains `lens_model` (``pinhole`` by default, so existing files load; ``fisheye`` takes
   exactly 4 coefficients) and `WristCamera` unprojects and projects with `cv2.fisheye`. `import-rig-calibration`
   builds `wrist_camera.yml` from the rig's `rig.json` (intrinsics and the camera's pose on the flange, validated on
-  a wall board to 3-4 mm) instead of running `calibrate-intrinsics` and `calibrate-hand-eye`: the rig's flange is
-  `tcp_site`, whose axes are the tool axes, so only the origin moves (to `grasp_site`, 14.7 cm ahead). The rig file
-  has no latency, so `--latency-seconds` is required. The converted cameras look 4-6 deg off the fingertips and
-  59-72 deg off the approach axis, which is what the real camera does. The MediaPipe and YOLO detectors still see the
+  a wall board to 3-4 mm) instead of running `calibrate-intrinsics` and `calibrate-hand-eye`: the pose is rolled 90 deg about
+  the approach axis into the tool frame and moved to `grasp_site` (14.7 cm ahead of `tcp_site`); see Fixed above for why
+  the roll. The rig file has no latency, so `--latency-seconds` is required. The converted cameras are 59-72 deg off
+  the approach axis. The MediaPipe and YOLO detectors still see the
   raw fisheye image. Tested with a synthetic fisheye camera and the offset arithmetic; not run with a real arm.
 - **Wrist camera calibration** (`calibration/`, `tasks/calibration_moves.py`). One ChArUco board for everything
   (the plan said a chessboard for the intrinsics; ChArUco also works with the board partly out of view).

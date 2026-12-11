@@ -7,8 +7,11 @@
 validated on a wall board to 3-4 mm), so nothing here is re-measured. What this converts:
 
 * the lens: ``K``/``D`` become a ``fisheye`` calibration (OpenCV's ``cv2.fisheye`` model);
-* the frame: the rig's flange frame is ``tcp_site``, whose axes are this repo's tool axes (+X right, +Y down, +Z
-  forward; the camera's optical axis points at the fingertips, as the real camera does), so the pose is used as it is;
+* the frame: the rig's flange frame (``tcp_site``) is rolled 90 degrees about the approach axis from this repo's tool
+  frame (+X right, +Y down, +Z forward), so ``T_flange_camera`` is first turned by ``RIG_FLANGE_ROLL_DEGREES``. This was
+  inferred, not read from a file: with the roll the camera sits 8 cm above the gripper and looks 62 degrees down at
+  the look pose (the real camera faces the floor there, and about 60 degrees of wrist tilt levels it); without it the
+  camera would sit at the gripper's side and look across it. Confirm on the arm (see the README's calibration section);
 * the origin: ``grasp_site`` is the fingertip midpoint, ``tcp_site`` is at the gripper's root, and the offset between
   them is read off the composed model (translation only: the two sites share their axes).
 
@@ -26,6 +29,19 @@ import tyro
 from perception.camera_model import WristCameraCalibration
 
 from i2rt.robots.utils import ArmType, GripperType, combine_arm_and_gripper_xml
+
+RIG_FLANGE_ROLL_DEGREES = 90.0
+
+_ROLL = np.radians(RIG_FLANGE_ROLL_DEGREES)
+TOOL_FROM_RIG_FLANGE = np.array(
+    [
+        [np.cos(_ROLL), -np.sin(_ROLL), 0.0, 0.0],
+        [np.sin(_ROLL), np.cos(_ROLL), 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+)
+"""The rig's flange frame written in the tool frame: a roll about the approach axis."""
 
 
 @dataclass
@@ -69,7 +85,7 @@ def calibration_from_rig(
         camera_matrix=camera["K"],
         distortion=camera["D"],
         lens_model="fisheye",
-        camera_in_tool=(tcp_in_grasp @ np.asarray(camera["T_flange_camera"])).tolist(),
+        camera_in_tool=(tcp_in_grasp @ TOOL_FROM_RIG_FLANGE @ np.asarray(camera["T_flange_camera"])).tolist(),
         latency_seconds=latency_seconds,
         reprojection_error_pixels=camera["intrinsics_rms_px"],
         hand_eye_error_metres=camera["validation_mm"] / 1000.0,
@@ -78,12 +94,12 @@ def calibration_from_rig(
 
 def describe_mounting(calibration: WristCameraCalibration) -> str:
     pose = np.asarray(calibration.camera_in_tool)
-    to_fingertips = -pose[:3, 3] / np.linalg.norm(pose[:3, 3])
-    angle_to_fingertips = np.degrees(np.arccos(np.clip(to_fingertips @ pose[:3, 2], -1.0, 1.0)))
+    right, down, forward = pose[:3, 3] * 100
     angle_to_approach = np.degrees(np.arccos(np.clip(pose[2, 2], -1.0, 1.0)))
     return (
-        f"camera is {np.linalg.norm(pose[:3, 3]) * 100:.1f} cm from the fingertips, its optical axis "
-        f"{angle_to_fingertips:.0f} deg off the fingertips and {angle_to_approach:.0f} deg off the approach axis"
+        f"camera is {abs(down):.1f} cm {'below' if down > 0 else 'above'} and {abs(forward):.1f} cm "
+        f"{'ahead of' if forward > 0 else 'behind'} the fingertips, {abs(right):.1f} cm "
+        f"{'right' if right > 0 else 'left'}; its optical axis is {angle_to_approach:.0f} deg off the approach axis"
     )
 
 
