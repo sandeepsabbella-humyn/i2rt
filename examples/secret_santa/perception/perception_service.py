@@ -39,6 +39,9 @@ from perception.hand_tracker import INDEX_KNUCKLE, LITTLE_KNUCKLE, HandLandmarks
 
 REFERENCE_SETTLE_SECONDS = 1.0
 STATUS_EVERY_SECONDS = 2.0
+DEFAULT_YOLO_MODEL = Path(__file__).resolve().parent / "models" / "yolov8n_int8_openvino_model"
+"""``yolo export model=yolov8n.pt format=openvino int8=True``: on the right wrist camera, 16 ms a frame on 4 cores against
+30 ms on 8 for the PyTorch weights, with every person frame scoring the same or higher."""
 JETSON_SILENCE_SECONDS = 2.0
 """The Jetson counts as gone after this long without an answer: frames are not processed and the preview closes."""
 
@@ -65,7 +68,9 @@ class PerceptionArgs:
     gripper: Literal["linear_4310", "linear_3507", "crank_4310"] = "linear_4310"
     """Must match the Jetson's: forward kinematics runs on the same model."""
     detector: Literal["hog", "yolo"] = "yolo"
-    yolo_model: str = "yolov8n.pt"
+    yolo_model: str = str(DEFAULT_YOLO_MODEL)
+    """YOLO weights: the INT8 OpenVINO export of YOLOv8n by default (half the CPU of ``yolov8n.pt`` at the same person
+    confidence; needs ``openvino``), or any Ultralytics model file."""
     yolo_confidence: float = 0.85
     yolo_device: str = "cpu"
     min_person_height_fraction: float = 0.60
@@ -133,7 +138,7 @@ class PerceptionService:
         self._hand_detector, self._hand_tracker = hand_detector, hand_tracker
         self._reference_path = reference_path
         self.reference_saved = False
-        self._sequence = 0
+        self._sequence = int(time.time() * 1000)  # past any number a previous run sent, so a restart is not refused
         self._phase: Optional[Phase] = None
         self._phase_entered_jetson_time = 0.0
         self._last_hand_timestamp_milliseconds = -1
@@ -263,6 +268,8 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     )
     print(f"connecting to the Jetson at {args.jetson}:{args.port} ...", flush=True)
     preview_is_open = False
+    ages_at_send: List[float] = []
+    person_answers: List[bool] = []
     last_status, accepted_before, refused_before, reported_error = time.monotonic(), 0, 0, ""
     try:
         while True:
@@ -279,6 +286,11 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                 message = service.handle_frame(image_bgr, arrival_pc_time)
                 if message is not None:
                     link.publish(message)
+                    sent_jetson_time = link.to_jetson_time(time.monotonic())
+                    if sent_jetson_time is not None:
+                        ages_at_send.append(sent_jetson_time - message.frame_time_jetson_seconds)
+                    if message.person_in_roi is not None:
+                        person_answers.append(message.person_in_roi)
                 if args.preview:
                     state = link.latest_state()
                     phase = state.phase if state is not None else None
@@ -299,6 +311,15 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                     notes.append(link.last_error)
                     reported_error = link.last_error
                 summary = f"[{phase}] accepted {accepted / STATUS_EVERY_SECONDS:.0f}/s, refused {refused}"
+                if ages_at_send:
+                    summary += (
+                        f", frame age at send {np.median(ages_at_send) * 1000:.0f} ms median "
+                        f"{max(ages_at_send) * 1000:.0f} ms max"
+                    )
+                if person_answers:
+                    summary += f", person in {sum(person_answers)}/{len(person_answers)}"
+                ages_at_send.clear()
+                person_answers.clear()
                 print(summary + "".join(f"; {note}" for note in notes), flush=True)
                 last_status, accepted_before, refused_before = (
                     time.monotonic(),

@@ -446,12 +446,13 @@ ping 192.168.50.2
 Only the PC needs the camera and detector packages; only the Jetson needs the CAN adapters. On the PC:
 
 ```bash
-uv pip install ultralytics "mediapipe==0.10.35" "opencv-contrib-python==4.11.0.86"   # contrib at the repo's OpenCV version
+uv pip install ultralytics openvino "mediapipe==0.10.35" "opencv-contrib-python==4.11.0.86"   # contrib at the repo's OpenCV version
 curl -L -o hand_landmarker.task \
   https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
 ```
 
-MediaPipe pulls in `opencv-contrib-python`; left unpinned it installs a newer OpenCV whose `cv2` shadows the repo's.
+The perception service runs YOLOv8n as an INT8 OpenVINO model by default (`perception/models/`, made with `yolo export
+model=yolov8n.pt format=openvino int8=True`), hence `openvino`. MediaPipe pulls in `opencv-contrib-python`; left unpinned it installs a newer OpenCV whose `cv2` shadows the repo's.
 
 Both machines need this repo installed, since the PC computes the camera's pose from the arm's joints with the same
 model. The wrist camera's calibration file is checked with

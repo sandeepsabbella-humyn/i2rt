@@ -6,6 +6,14 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **The perception service runs YOLOv8n as an INT8 OpenVINO model** (`perception/models/yolov8n_int8_openvino_model`,
+  the default `--yolo-model`, resolved next to the service so any working directory finds it; needs `openvino`). The
+  PyTorch weights ran in float32 on 8 cores, competing with the camera's 1080p H.264 decode, and the live service
+  managed 4-6 frames a second. On 28 frames from the right wrist camera the INT8 export takes 16 ms a frame on 4 cores
+  against 30 ms on 8, and scores every frame with a person the same or higher (mean +0.013); both pass 21 of 22 at
+  0.85. `--yolo-model yolov8n.pt` goes back to PyTorch.
+- **The service's status line reports the person answers and the frames' age** (`person in N/M`, `frame age at send`
+  median and max), which the Jetson's 0.3 s staleness limit is judged against.
 - **The PC perception service is stricter about a person, and its preview always runs the detector.**
   `--yolo-confidence` now defaults to 0.85 (was 0.5) and `--min-person-height-fraction` to 0.60 (was 0.35). On 28
   frames of a person standing in front of the right wrist camera, YOLOv8n gave 0.77-0.91 with the box 57-62 % of the
@@ -14,6 +22,8 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   image and looked as if nothing was detected; it now draws the boxes in every phase, labelled with the phase.
 
 ### Fixed
+- **A restarted perception service was refused by a running Jetson.** Its message numbers started from 0 again, below
+  the last one the Jetson held, so every message was refused as not newer. Numbers now start from the wall clock in ms.
 - **The perception preview stayed open with no Jetson running.** The service now processes frames and shows the preview
   only while the Jetson answers (`JETSON_SILENCE_SECONDS`, 2 s); when it goes silent the window closes, and it opens
   again when the Jetson returns.
