@@ -63,6 +63,13 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   a second.
 
 ### Added
+- **Following a hand, one control tick at a time** (`core/hand_follow.py`). Groundwork for the hand handover, not yet
+  used by a task. `HandFollower.step` takes the newest hand target (or none) and returns the next joint command: it
+  clamps the target into a handover-zone box, low-pass filters it, caps the tool's speed (0.12 m/s), solves one
+  warm-started IK step keeping the gift level, and refuses a step past the joint limits (the rig's) or the joint speed
+  limit. Without a fresh target it holds, and after 3 s reports LOST; it reports RELEASE once the hand has been still
+  for 5 s with the gift above it. No I/O, so every rule is tested tick by tick on the real model. One warm-started IK
+  step took 0.06 ms median (0.23 ms worst) on a Mac following a 5 cm circle at 0.1 m/s; not yet timed on the Jetson.
 - **The PC <-> Jetson link and the wrist camera's geometry** (`link/`, `perception/camera_model.py`,
   `contracts.py`). Groundwork for the hand handover, not yet used by a task. `link/protocol.py` defines versioned
   pydantic messages; the Jetson serves `portal` (`link/arm_server.py`: arm state out, perception in, refusing
