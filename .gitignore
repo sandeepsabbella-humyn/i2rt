@@ -95,3 +95,4 @@ scripts/temp_*/
 *.mjb
 # YOLO weights downloaded on first use by examples/secret_santa
 yolov8n.pt
+MUJOCO_LOG.TXT
