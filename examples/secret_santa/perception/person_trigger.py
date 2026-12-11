@@ -298,7 +298,7 @@ class CameraPersonTrigger:
             and (self._region_of_interest is None or self._region_of_interest.accepts(box, frame_width, frame_height))
         ]
 
-    def _person_present(self, frame: np.ndarray) -> bool:
+    def _person_present(self, frame: np.ndarray, label: str = "") -> bool:
         scored_boxes = self._scored_boxes(frame)
         counted = self.counted_boxes([box for box, _ in scored_boxes], frame.shape[0], frame.shape[1])
         if self._preview:
@@ -311,13 +311,16 @@ class CameraPersonTrigger:
                 self._cv2.rectangle(frame, (left, top), (right, bottom), colour, 3)
                 label = f"person {confidence:.2f}" + ("" if is_counted else " (not counted)")
                 self._cv2.putText(frame, label, (left, max(top - 10, 30)), self._cv2.FONT_HERSHEY_SIMPLEX, 1.0, colour, 2)
+            if label:
+                self._cv2.putText(frame, label, (20, 40), self._cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 0), 2)
             self._cv2.imshow("person trigger", self._cv2.resize(frame, None, fx=0.5, fy=0.5))
             self._cv2.waitKey(1)
         return bool(counted)
 
-    def person_in_frame(self, frame: np.ndarray) -> bool:
-        """Whether this one frame shows a person who counts (tall enough, inside the ROI); no confirmation over frames."""
-        return self._person_present(frame)
+    def person_in_frame(self, frame: np.ndarray, label: str = "") -> bool:
+        """Whether this one frame shows a person who counts (tall enough, inside the ROI); no confirmation over frames.
+        ``label`` is written on the preview window, if there is one."""
+        return self._person_present(frame, label)
 
     def wait(self, should_stop: Callable[[], bool] = _never_stop) -> bool:
         """True once a person has been seen in ``confirm_frames`` frames in a row; False if ``should_stop()`` first."""

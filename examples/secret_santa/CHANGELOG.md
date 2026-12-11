@@ -5,6 +5,14 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 
 ## Unreleased
 
+### Changed
+- **The PC perception service is stricter about a person, and its preview always runs the detector.**
+  `--yolo-confidence` now defaults to 0.85 (was 0.5) and `--min-person-height-fraction` to 0.60 (was 0.35). On 28
+  frames of a person standing in front of the right wrist camera, YOLOv8n gave 0.77-0.91 with the box 57-62 % of the
+  frame, so a person close enough passes with little margin: lower either flag if the arm does not trigger. The
+  preview used to show detections only in the person phases, so a run with `--skip-person-wait` showed a bare camera
+  image and looked as if nothing was detected; it now draws the boxes in every phase, labelled with the phase.
+
 ### Fixed
 - **`hand-handover` waited with its camera facing the floor, and the rig calibration's frame was wrong.** The waiting
   tilt was 0 (it is only set by `scene_2`'s layout), and it is now derived: `--calibration wrist_camera.yml` makes the
