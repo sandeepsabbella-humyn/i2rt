@@ -267,20 +267,24 @@ class CameraPersonTrigger:
             time.sleep(0.005)
         return None
 
-    def _boxes(self, frame: np.ndarray) -> List[Tuple[int, int, int, int]]:
-        """Person boxes (x0, y0, x1, y1) in pixels."""
+    def _scored_boxes(self, frame: np.ndarray) -> List[Tuple[Tuple[int, int, int, int], float]]:
+        """Person boxes (x0, y0, x1, y1) in pixels, each with the detector's confidence."""
         if self._yolo_model is not None:
             result = self._yolo_model.predict(
                 frame, classes=[0], conf=self._yolo_confidence, device=self._yolo_device, verbose=False
             )[0]
-            return [tuple(int(coordinate) for coordinate in box) for box in result.boxes.xyxy.cpu().numpy()]  # type: ignore[misc]
+            boxes = [tuple(int(coordinate) for coordinate in box) for box in result.boxes.xyxy.cpu().numpy()]
+            return list(zip(boxes, result.boxes.conf.cpu().numpy().astype(float).tolist(), strict=True))  # type: ignore[arg-type]
         scale = 480.0 / frame.shape[0]
         small = self._cv2.resize(frame, None, fx=scale, fy=scale)
-        found, _ = self._hog_detector.detectMultiScale(small, winStride=(8, 8), padding=(8, 8), scale=1.05)  # type: ignore[union-attr]
+        found, weights = self._hog_detector.detectMultiScale(small, winStride=(8, 8), padding=(8, 8), scale=1.05)  # type: ignore[union-attr]
         return [
-            (int(left / scale), int(top / scale), int((left + width) / scale), int((top + height) / scale))
-            for left, top, width, height in found
+            ((int(left / scale), int(top / scale), int((left + width) / scale), int((top + height) / scale)), float(weight))
+            for (left, top, width, height), weight in zip(found, np.asarray(weights).ravel(), strict=True)
         ]
+
+    def _boxes(self, frame: np.ndarray) -> List[Tuple[int, int, int, int]]:
+        return [box for box, _ in self._scored_boxes(frame)]
 
     def counted_boxes(
         self, boxes: Sequence[Tuple[int, int, int, int]], frame_height: int, frame_width: int
@@ -295,17 +299,19 @@ class CameraPersonTrigger:
         ]
 
     def _person_present(self, frame: np.ndarray) -> bool:
-        boxes = self._boxes(frame)
-        counted = self.counted_boxes(boxes, frame.shape[0], frame.shape[1])
+        scored_boxes = self._scored_boxes(frame)
+        counted = self.counted_boxes([box for box, _ in scored_boxes], frame.shape[0], frame.shape[1])
         if self._preview:
             frame = frame.copy()
             if self._region_of_interest is not None:
                 self._region_of_interest.draw(frame)
-            for left, top, right, bottom in boxes:
+            for (left, top, right, bottom), confidence in scored_boxes:
                 is_counted = (left, top, right, bottom) in counted
                 colour = (0, 255, 0) if is_counted else (0, 165, 255)
-                self._cv2.rectangle(frame, (left, top), (right, bottom), colour, 2)
-            self._cv2.imshow("person trigger", frame)
+                self._cv2.rectangle(frame, (left, top), (right, bottom), colour, 3)
+                label = f"person {confidence:.2f}" + ("" if is_counted else " (not counted)")
+                self._cv2.putText(frame, label, (left, max(top - 10, 30)), self._cv2.FONT_HERSHEY_SIMPLEX, 1.0, colour, 2)
+            self._cv2.imshow("person trigger", self._cv2.resize(frame, None, fx=0.5, fy=0.5))
             self._cv2.waitKey(1)
         return bool(counted)
 

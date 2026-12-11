@@ -198,6 +198,19 @@ class PerceptionService:
         return self._hand_tracker.update(landmarks, tool_pose, frame_time)
 
 
+def show_phase_preview(image_bgr: np.ndarray, state: Optional[StateMessage]) -> None:
+    """The camera in a window outside the person phases, which draw their own boxes there; labelled with the phase."""
+    import cv2
+
+    phase = state.phase if state is not None else None
+    if phase in (Phase.WAIT_FOR_PERSON, Phase.CHECK_PERSON):
+        return
+    frame = cv2.resize(image_bgr, None, fx=0.5, fy=0.5)
+    cv2.putText(frame, str(phase.value if phase else "no link"), (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 0), 2)
+    cv2.imshow("person trigger", frame)
+    cv2.waitKey(1)
+
+
 def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     from core.arm_profile import get_arm_profile
     from core.planning import IKPlanner, PlannerConfig
@@ -274,6 +287,8 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
             message = service.handle_frame(image_bgr, arrival_pc_time)
             if message is not None:
                 link.publish(message)
+            if args.preview:
+                show_phase_preview(image_bgr, link.latest_state())
             if time.monotonic() - last_status >= STATUS_EVERY_SECONDS:
                 state = link.latest_state()
                 phase = state.phase.value if state is not None else "no link"

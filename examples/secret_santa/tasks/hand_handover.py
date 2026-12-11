@@ -107,6 +107,9 @@ class Args(CommonArgs):
     cooldown_seconds: float = 3.0
     once: bool = False
     """One handover, then stop."""
+    skip_person_wait: bool = False
+    """Go to the observe pose at once instead of waiting for a person (a rehearsal aid; the person is still required
+    later, when the arm has the gift and checks they are there)."""
 
 
 @dataclass
@@ -402,8 +405,11 @@ class HandHandover:
         """One person, start to finish. Returns how it ended: delivered, no_gifts, unreachable, person_left, no_hand,
         hand_lost."""
         self._to_waiting_pose(self._open)
-        print("waiting for a person in the region of interest ...", flush=True)
-        self._person_stays(Phase.WAIT_FOR_PERSON, timeout_seconds=None)
+        if self.args.skip_person_wait:
+            print("--skip-person-wait: not waiting for a person", flush=True)
+        else:
+            print("waiting for a person in the region of interest ...", flush=True)
+            self._person_stays(Phase.WAIT_FOR_PERSON, timeout_seconds=None)
         print("person -> looking for gifts")
         self._straighten_wrist(self._open)
         self._play(self.plans.to_observe)

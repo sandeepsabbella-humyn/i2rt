@@ -6,6 +6,10 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **A live preview with confidence scores, and `--skip-person-wait`.** `perception --preview` draws each person box
+  with the detector's confidence (green counted, orange not) and, outside the person phases, shows the raw frame
+  labelled with the phase. `hand-handover --skip-person-wait` goes to the observe pose at once, for rehearsals: the
+  person is still required later, when the arm holds the gift. Exercised on one PC (simulated arm, real camera).
 - **USB cameras by serial, and H.264 cameras** (`perception/person_trigger.py`). The Trinet wrist cameras deliver
   1920x1080 only as H.264 (their MJPEG mode returns no frames), which OpenCV's V4L2 reader cannot decode, so a
   `/dev/...` source is now read through ffmpeg at the calibrated size, asking for H.264 when the device offers it.
