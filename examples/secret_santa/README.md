@@ -495,9 +495,32 @@ the reason for a refusal. The gift finder's pick region (`--gifts.pick-region-mi
 y -0.42..-0.18) must cover the task's pick spot (`--task.pick-radius 0.30 --task.pick-bearing-deg -90`): move the two
 together.
 
-Still missing before a real arm: the wrist camera calibration tools (intrinsics, hand-eye, latency), so
-`wrist_camera.yml` has to be made by hand for now. The simulated run uses a kinematic arm, so it tests the state
+Before a real arm: calibrate the wrist camera (next section). The simulated run uses a kinematic arm, so it tests the state
 machine, planning and following, not grasp physics. Rehearse the pair with `--hardware.sim-robots` on the Jetson.
+
+### Calibrating the wrist camera (hand handover)
+
+Positions from a single camera are only as good as its calibration. Do it once per camera mount, and again whenever
+the camera, its mount, its resolution or its lens mode changes:
+
+```bash
+python runner.py print-board --output board.png      # print at 100 %, glue flat on card, measure one square
+# 1. intrinsics, on the PC: camera still, move the board around the whole image (tilted, near, far, corners)
+python runner.py calibrate-intrinsics --camera-source 0 --output wrist_camera_intrinsics.yml
+# 2. camera pose on the tool and latency: the board flat on the table, printed side up, at --board-centre
+python runner.py calibration-moves --hardware.enabled --board-centre 0.26 0.0        # Jetson: ~20 still poses
+python runner.py calibrate-hand-eye --jetson 192.168.50.2 --intrinsics wrist_camera_intrinsics.yml   # PC; Ctrl-C at the end
+python examples/secret_santa/contracts.py validate-calibration wrist_camera.yml
+# 3. on the Jetson, before the first real follow
+python runner.py ik-benchmark
+```
+
+The intrinsics should come out under 1 pixel of reprojection error, and the hand-eye spread (how far the fixed board
+appears to wander when seen from every pose) under 5 mm. The latency is measured from the moves between the poses:
+over ~200 ms, a hand that moves will be followed late, and a UVC camera on the wrist is the fix. If the measured square
+differs from 40 mm, pass `--board.square-metres` to both commands. `calibration-moves --dry-run` lists the poses
+without moving; without `--hardware.enabled` it runs a simulated arm, which `calibrate-hand-eye` can connect to (it
+will see no board).
 
 ### Wrist-camera frames of a run
 

@@ -11,8 +11,9 @@ python runner.py --help
 """
 
 import tyro
+from calibration import camera_intrinsics, hand_eye, ik_benchmark
 from perception import perception_service
-from tasks import cooperative_lift, dance, dual_gift_handover, gift_handover, hand_handover
+from tasks import calibration_moves, cooperative_lift, dance, dual_gift_handover, gift_handover, hand_handover
 
 SCENARIOS = {
     "gift-handover": gift_handover.run,
@@ -25,6 +26,11 @@ SCENARIOS = {
     "dance-piper": dance.run_piper,
     "hand-handover": hand_handover.run,
     "perception": perception_service.run,
+    "print-board": camera_intrinsics.print_board,
+    "calibrate-intrinsics": camera_intrinsics.run,
+    "calibration-moves": calibration_moves.run,
+    "calibrate-hand-eye": hand_eye.run,
+    "ik-benchmark": ik_benchmark.run,
 }
 
 if __name__ == "__main__":

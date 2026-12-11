@@ -6,6 +6,19 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **Wrist camera calibration** (`calibration/`, `tasks/calibration_moves.py`). One ChArUco board for everything
+  (the plan said a chessboard for the intrinsics; ChArUco also works with the board partly out of view).
+  `print-board` writes it; `calibrate-intrinsics` keeps views where the board is somewhere new and runs
+  `calibrateCamera`, writing a new intrinsics file (`CameraIntrinsics`). Hand-eye spans both machines: on the Jetson
+  `calibration-moves` steps the arm through ~20 poses aimed at the board (three tilts, three bearings, three rolls;
+  unreachable or out-of-limit ones dropped, each move planned and checked), holding at each, while on the PC
+  `calibrate-hand-eye` reads the joints over the existing link, keeps the frames taken while the arm was still, and
+  solves the camera's pose in the tool frame (`calibrateHandEye`, Park). It then measures the latency from all the
+  frames: the lag that makes the fixed board stand stillest, which only the moves' changes of speed can reveal. It
+  writes `wrist_camera.yml`. `ik-benchmark` times one warm-started follow step (this Mac: p99 0.08 ms of a 20 ms tick;
+  not yet run on the Jetson). Tested on synthetic renders of the board: pose within 2 mm, focal length within 1 %,
+  camera mount within 3 mm, latency within 20 ms through the PC collector against a moving fake arm. Not run with a
+  real camera or arm.
 - **The PC's perception service, `perception`** (`perception/perception_service.py`). For each wrist camera frame it
   reads the task's phase from the Jetson and runs only what that phase needs: the person detector in the region of
   interest, the gift finder, or the hand tracker. Every position uses the arm's pose when the frame was taken (arrival

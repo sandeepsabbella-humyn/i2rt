@@ -1,4 +1,4 @@
-# The i2rt contract, v1.6.0
+# The i2rt contract, v1.7.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -136,7 +136,16 @@ YAML, `WristCameraCalibration` (`examples/secret_santa/perception/camera_model.p
 `image_width`, `image_height`, `camera_matrix` (3x3, pixels), `distortion` (OpenCV, 4/5/8/12/14 coefficients),
 `camera_in_tool` (4x4: the camera's OpenCV optical frame, `+X` right, `+Y` down, `+Z` out of the lens, in the
 `grasp_site` tool frame, metres), `latency_seconds`, and optionally `reprojection_error_pixels` and
-`hand_eye_error_metres`. Unknown keys are refused.
+`hand_eye_error_metres`. Unknown keys are refused. `calibrate-hand-eye` writes it.
+
+The intrinsics file, `CameraIntrinsics` (same module), is the step before: `format_version`, `image_width`,
+`image_height`, `camera_matrix`, `distortion`, `reprojection_error_pixels`, `view_count` (at least 5). Written by
+`calibrate-intrinsics`, read by `calibrate-hand-eye`; perception refuses it (it has no `camera_in_tool`).
+
+The calibration board is a ChArUco board (`examples/secret_santa/calibration/board.py`; default 7 x 5 squares of
+40 mm, 30 mm markers, `DICT_5X5_100`, all set by `--board.*`). Board frame: origin at the top-left chessboard corner
+as printed, `+X` along the top edge, `+Y` down the left edge, `+Z` into the board, so a board lying face up on the
+table has `+Z` pointing down.
 
 ## Outputs
 
@@ -173,7 +182,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | hardware YAMLs | `python -m i2rt.contract validate <files>`; `test_config_contract.py` runs it over every shipped file, every `ArmType` and every `GripperType`, and checks that broken files are refused |
 | robot models | the alignment tests listed in Inputs, section 2 |
 | motors at startup | `run_startup_checks` ([motor_check.py](../i2rt/motor_drivers/motor_check.py)): motor types from the read-only `Gr` register, then `CTRL_MODE` / `PMAX` / `VMAX` / `TMAX` and any `motor_registers` |
-| link messages, calibration file | `python examples/secret_santa/contracts.py schema state\|perception\|reply\|calibration` prints the JSON Schema; `contracts.py validate-calibration FILE` exits 1 on an invalid file; `tests/test_link.py` and `tests/test_camera_model.py` |
+| link messages, calibration and intrinsics files | `python examples/secret_santa/contracts.py schema state\|perception\|reply\|calibration\|intrinsics` prints the JSON Schema; `contracts.py validate-calibration FILE` exits 1 on an invalid file; `tests/test_link.py` and `tests/test_camera_model.py` |
 | demo plans | every planned sample is posed and checked for collisions before anything moves; the planner refuses unreachable, out-of-limit, too-fast and below-the-table samples; every trajectory about to run, mirrored arms included, is checked against the model's joint limits and the speed limit, and with `--hardware.enabled` against `--hardware.joint1-range-deg` (`examples/secret_santa/core/joint_limits.py`) |
 
 ## Error behaviour
@@ -192,6 +201,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | a `publish` the Jetson cannot use: invalid JSON or fields, another protocol version, a frame time in the Jetson's future, a sequence not newer than the one held | `LinkReply(accepted=false, reason=...)`; the message is dropped and the Jetson acts on the last fresh one, or on none |
 | a link message older than the phase's freshness limit, or for another phase | ignored, as if nothing had arrived |
 | `hand-handover` with a handover zone (`--follow.zone-*`) the arm cannot reach with the gift level, or below the table floor | `PLAN REJECTED: <reason>`, exit 1, before anything moves |
+| `calibrate-intrinsics` with fewer than 5 board views, or photos of different sizes; `calibrate-hand-eye` with fewer than `--min-poses` still poses, or frames of another size than the intrinsics'; `calibration-moves` with fewer than `--min-poses` reachable poses | `SystemExit` with the reason |
 | `perception` (the PC service) with a calibration file that fails validation, a camera whose frames are not the calibrated size, a hand model it cannot load, a malformed `--roi`, or both `--gift-reference` and `--save-gift-reference` | `SystemExit` with the reason |
 | `hand-handover --perception scripted` on a real arm (without `--hardware.sim-robots`), `--perception pc` without `--hardware.enabled`, `--viewer`/`--video`, or `scene_2` | `SystemExit` with the reason |
 | demo flags that conflict (`--viewer` with `--hardware.enabled`, `--hardware.channels` without it, the wrong channel count, a Piper on hardware, `--trigger sim` on hardware, `--roi` without a camera trigger, a malformed `--roi`) | `SystemExit` with the reason |
@@ -218,6 +228,10 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
 
 ## Changelog
 
+- **1.7.0** (2026-12-11): adds the wrist camera calibration commands (`print-board`, `calibrate-intrinsics`,
+  `calibration-moves` on the Jetson, `calibrate-hand-eye` on the PC, `ik-benchmark`), the intrinsics file and the
+  board frame (Inputs §7), and `contracts.py schema intrinsics`. New formats and commands only; nothing existing
+  changes.
 - **1.6.0** (2026-12-11): adds `runner.py perception`, the PC side of `hand-handover`: it reads `--calibration` (the
   wrist camera calibration file, §7) and `--gift-reference` (an `.npz` with `image_bgr` and the 4x4 `tool_pose` it
   was taken from, written by `--save-gift-reference`), and publishes link messages (§6). It is not a `CommonArgs`

@@ -24,6 +24,19 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 CALIBRATION_FORMAT_VERSION = 1
 
 
+def check_camera_matrix(value: List[List[float]]) -> List[List[float]]:
+    matrix = np.asarray(value, dtype=float)
+    if matrix.shape != (3, 3) or matrix[0, 0] <= 0 or matrix[1, 1] <= 0 or not np.allclose(matrix[2], [0, 0, 1]):
+        raise ValueError("camera_matrix must be 3x3 [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] with fx, fy > 0")
+    return value
+
+
+def check_distortion(value: List[float]) -> List[float]:
+    if len(value) not in (4, 5, 8, 12, 14):
+        raise ValueError(f"distortion has {len(value)} coefficients; OpenCV takes 4, 5, 8, 12 or 14")
+    return value
+
+
 class WristCameraCalibration(BaseModel):
     """The wrist camera's intrinsics, its pose on the arm, and its stream latency."""
 
@@ -46,17 +59,12 @@ class WristCameraCalibration(BaseModel):
     @field_validator("camera_matrix")
     @classmethod
     def _camera_matrix_shape(cls, value: List[List[float]]) -> List[List[float]]:
-        matrix = np.asarray(value, dtype=float)
-        if matrix.shape != (3, 3) or matrix[0, 0] <= 0 or matrix[1, 1] <= 0 or not np.allclose(matrix[2], [0, 0, 1]):
-            raise ValueError("camera_matrix must be 3x3 [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] with fx, fy > 0")
-        return value
+        return check_camera_matrix(value)
 
     @field_validator("distortion")
     @classmethod
     def _distortion_length(cls, value: List[float]) -> List[float]:
-        if len(value) not in (4, 5, 8, 12, 14):
-            raise ValueError(f"distortion has {len(value)} coefficients; OpenCV takes 4, 5, 8, 12 or 14")
-        return value
+        return check_distortion(value)
 
     @field_validator("camera_in_tool")
     @classmethod
@@ -71,6 +79,38 @@ class WristCameraCalibration(BaseModel):
 
     @classmethod
     def load(cls, path: Path) -> "WristCameraCalibration":
+        return cls.model_validate(yaml.safe_load(Path(path).read_text()))
+
+    def save(self, path: Path) -> None:
+        Path(path).write_text(yaml.safe_dump(self.model_dump(), sort_keys=False))
+
+
+class CameraIntrinsics(BaseModel):
+    """The wrist camera's intrinsics alone (``calibrate-intrinsics``), before its pose on the arm is known. Not usable
+    for perception: ``calibrate-hand-eye`` reads it and writes the full ``WristCameraCalibration``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    format_version: int = CALIBRATION_FORMAT_VERSION
+    image_width: int = Field(gt=0)
+    image_height: int = Field(gt=0)
+    camera_matrix: List[List[float]]
+    distortion: List[float]
+    reprojection_error_pixels: float = Field(ge=0.0)
+    view_count: int = Field(ge=5)
+
+    @field_validator("camera_matrix")
+    @classmethod
+    def _camera_matrix_shape(cls, value: List[List[float]]) -> List[List[float]]:
+        return check_camera_matrix(value)
+
+    @field_validator("distortion")
+    @classmethod
+    def _distortion_length(cls, value: List[float]) -> List[float]:
+        return check_distortion(value)
+
+    @classmethod
+    def load(cls, path: Path) -> "CameraIntrinsics":
         return cls.model_validate(yaml.safe_load(Path(path).read_text()))
 
     def save(self, path: Path) -> None:

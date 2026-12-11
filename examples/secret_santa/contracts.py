@@ -1,6 +1,6 @@
 """JSON Schemas of the secret santa demo's own formats, and a validator for the wrist camera calibration file.
 
-    python examples/secret_santa/contracts.py schema perception      # or: state, reply, calibration
+    python examples/secret_santa/contracts.py schema perception      # or: state, reply, calibration, intrinsics
     python examples/secret_santa/contracts.py validate-calibration wrist_camera.yml
 
 The formats are described in docs/CONTRACT.md. Exit code 1 when a file is not valid.
@@ -18,13 +18,14 @@ from pydantic import ValidationError
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from link.protocol import LinkReply, PerceptionMessage, StateMessage
-from perception.camera_model import WristCameraCalibration
+from perception.camera_model import CameraIntrinsics, WristCameraCalibration
 
 FORMATS = {
     "state": StateMessage,
     "perception": PerceptionMessage,
     "reply": LinkReply,
     "calibration": WristCameraCalibration,
+    "intrinsics": CameraIntrinsics,
 }
 
 
@@ -32,7 +33,7 @@ FORMATS = {
 class Schema:
     """Print one format's JSON Schema."""
 
-    format_name: Annotated[Literal["state", "perception", "reply", "calibration"], tyro.conf.Positional]
+    format_name: Annotated[Literal["state", "perception", "reply", "calibration", "intrinsics"], tyro.conf.Positional]
 
 
 @dataclass
