@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Callable, List, Literal, Optional, Protocol, Sequence, Tuple
 
+import cv2
 import numpy as np
 import tyro
 from link.protocol import DEFAULT_PORT, HandSighting, PerceptionMessage, Phase, StateMessage
@@ -38,6 +39,8 @@ from perception.hand_tracker import INDEX_KNUCKLE, LITTLE_KNUCKLE, HandLandmarks
 
 REFERENCE_SETTLE_SECONDS = 1.0
 STATUS_EVERY_SECONDS = 2.0
+JETSON_SILENCE_SECONDS = 2.0
+"""The Jetson counts as gone after this long without an answer: frames are not processed and the preview closes."""
 
 
 def default_gift_finder_config() -> GiftFinderConfig:
@@ -259,6 +262,7 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
         reference_path=args.save_gift_reference,
     )
     print(f"connecting to the Jetson at {args.jetson}:{args.port} ...", flush=True)
+    preview_is_open = False
     last_status, accepted_before, refused_before, reported_error = time.monotonic(), 0, 0, ""
     try:
         while True:
@@ -271,14 +275,19 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                     f"the camera gives {image_bgr.shape[1]}x{image_bgr.shape[0]} frames but the calibration is for "
                     f"{frame_size[0]}x{frame_size[1]}: recalibrate, or set the camera to the calibrated size"
                 )
-            message = service.handle_frame(image_bgr, arrival_pc_time)
-            if message is not None:
-                link.publish(message)
-            if args.preview:
-                state = link.latest_state()
-                phase = state.phase if state is not None else None
-                if phase not in (Phase.WAIT_FOR_PERSON, Phase.CHECK_PERSON):  # those phases draw the boxes themselves
-                    trigger.person_in_frame(image_bgr, label=phase.value if phase else "no link")
+            if link.is_connected(JETSON_SILENCE_SECONDS):
+                message = service.handle_frame(image_bgr, arrival_pc_time)
+                if message is not None:
+                    link.publish(message)
+                if args.preview:
+                    state = link.latest_state()
+                    phase = state.phase if state is not None else None
+                    if phase not in (Phase.WAIT_FOR_PERSON, Phase.CHECK_PERSON):  # these draw the boxes themselves
+                        trigger.person_in_frame(image_bgr, label=phase.value if phase else "no link")
+                    preview_is_open = True
+            elif preview_is_open:  # no Jetson, so nothing is being watched for: close the window
+                cv2.destroyAllWindows()
+                preview_is_open = False
             if time.monotonic() - last_status >= STATUS_EVERY_SECONDS:
                 state = link.latest_state()
                 phase = state.phase.value if state is not None else "no link"

@@ -14,6 +14,9 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   image and looked as if nothing was detected; it now draws the boxes in every phase, labelled with the phase.
 
 ### Fixed
+- **The perception preview stayed open with no Jetson running.** The service now processes frames and shows the preview
+  only while the Jetson answers (`JETSON_SILENCE_SECONDS`, 2 s); when it goes silent the window closes, and it opens
+  again when the Jetson returns.
 - **`hand-handover` waited with its camera facing the floor, and the rig calibration's frame was wrong.** The waiting
   tilt was 0 (it is only set by `scene_2`'s layout), and it is now derived: `--calibration wrist_camera.yml` makes the
   arm wait with its wrist bent back just far enough that the camera's optical axis is level (`level_camera_wrist_tilt`,
