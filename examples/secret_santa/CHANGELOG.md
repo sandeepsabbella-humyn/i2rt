@@ -6,6 +6,14 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **The person detector runs in its own process** (`perception/person_trigger_process.py`). `gift-handover
+  --trigger camera` used to read frames and run YOLO in the arm's process, where they shared one GIL with
+  `MotorChainRobot`'s 1 kHz control thread; on the Jetson that made motors fail to enable. `PersonTriggerProcess`
+  spawns a child that builds the same `CameraPersonTrigger` and serves `wait` / `wait_clear` over a pipe, so the arm's
+  process only waits on that pipe. A failure to start, an exception or a crash in the child is raised in the parent
+  as `DetectorProcessError`, never a hang. `CameraPersonTrigger.wait` and `wait_clear` take a `should_stop`
+  callable, so closing stops a wait in progress, even on a silent camera. ultralytics and torch are now imported
+  only in the child. Same flags, same behaviour; `tests/test_person_trigger_process.py` covers it with fake triggers.
 - **One set of flags for every scenario** (`tasks/common_args.py`). `gift-handover`, `dual-gift-handover`, `dance` and
   `cooperative-lift` now inherit `CommonArgs`: `--scene`, `--arm-type`, `--gripper`, `--dry-run`, `--viewer`, `--video`,
   `--planner.*`, `--control.*`, `--checks.*` and `--hardware.*`, with the same names, types and defaults everywhere (the

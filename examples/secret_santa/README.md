@@ -364,6 +364,13 @@ picks the person detector:
 A person counts after 5 consecutive frames whose box is at least `--min-person-height-fraction` (0.35) of the frame
 height, a proxy for "at the table". `--preview` shows the camera with the boxes (needs a display).
 
+The camera reader and the detector run in **their own process**
+([perception/person_trigger_process.py](perception/person_trigger_process.py)), never in the arm's: in one process
+they held the GIL often enough to starve the arm's 1 kHz control thread (see the CHANGELOG). Startup waits until the
+camera is open and the detector warmed up, and a camera or detector that fails to start, raises or crashes stops the
+run with its error rather than hanging. Ctrl-C reaches the arm's process, which lowers the arm and then closes the
+detector, even while it waits on a silent camera.
+
 **GoPro over USB (`--gopro`)**: no SD card, HDMI capture card or extra Linux packages beyond `ffmpeg`.
 
 ```bash
@@ -388,6 +395,21 @@ Notes from bring-up:
   for over 8 s.
 - `--video` is slow: rendering plus GIF encoding took about 55 s against 1.5 s for the physics itself, and the cooldown
   starts only after the GIF is written. Leave `--video` off for trigger testing.
+
+### Jetson or Linux PC
+
+The same commands run on the Jetson Orin Nano and on a PC; no flag differs. What the host must have:
+
+- **Linux.** The arms are driven over socketcan, and the startup motor checks refuse any other kind of CAN channel,
+  so macOS and Windows cannot drive the arms (the simulation runs anywhere). Give the CAN adapters fixed names, as in
+  [docs/guides/set-persistent-can-ids.md](../../docs/guides/set-persistent-can-ids.md), so `can0` is always the same arm.
+- **A CUDA build of PyTorch for `--yolo-device 0`**: on the Jetson, NVIDIA's JetPack wheel; on a PC with an NVIDIA
+  card, the CUDA wheel from pytorch.org. Without one the GPU request is refused at startup.
+- Prefer USB 3 ports for the cameras, and if the machine has more than one USB controller, keep the cameras off the
+  CAN adapters' controller.
+
+A PC has more cores and a faster CPU, so it has more headroom for the control threads than the Jetson. The detector
+still runs in its own process: the GIL is shared within a process however many cores there are.
 
 ### Wrist-camera frames of a run
 

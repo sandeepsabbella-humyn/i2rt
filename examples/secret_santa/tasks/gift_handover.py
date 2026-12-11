@@ -39,7 +39,8 @@ from core.recording import (
 from core.report import print_physics_report
 from core.station import ArmStation
 from perception.gopro import GoProStream
-from perception.person_trigger import CameraPersonTrigger, EnterTrigger
+from perception.person_trigger import EnterTrigger
+from perception.person_trigger_process import PersonTriggerProcess
 from perception.sim_camera import SimCamera, SimPersonOracle, SimWaitForPerson, WristInset
 from scipy.spatial.transform import Rotation
 
@@ -652,8 +653,9 @@ def plan_handover(args: Args) -> Tuple[IKPlanner, np.ndarray, PlannedTrajectory]
 def _build_trigger(args: Args, gopro: Optional[GoProStream]) -> Optional[object]:
     if args.trigger == "camera":
         source: Union[int, str] = int(args.camera_source) if args.camera_source.isdigit() else args.camera_source
-        return CameraPersonTrigger(
-            source,
+        print("starting the person detector in its own process ...", flush=True)
+        return PersonTriggerProcess(
+            source=source,
             detector=args.detector,
             min_box_height_fraction=args.min_person_height_fraction,
             yolo_model=args.yolo_model,

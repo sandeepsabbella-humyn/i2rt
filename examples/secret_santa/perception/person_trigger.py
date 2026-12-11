@@ -6,13 +6,17 @@ import subprocess
 import threading
 import time
 import urllib.request
-from typing import List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Tuple, Union
 
 import numpy as np
 
 SNAPSHOT_POLL_SECONDS = 0.1
 """At most 10 snapshots a second: polling flat out would hold the GIL and starve a robot control thread in the same
 process."""
+
+
+def _never_stop() -> bool:
+    return False
 
 
 class EnterTrigger:
@@ -188,9 +192,10 @@ class CameraPersonTrigger:
                 else:
                     time.sleep(0.01)
 
-    def _next_frame(self) -> np.ndarray:
-        """The newest frame not yet processed. Blocks (warning once) while the camera is silent."""
-        while True:
+    def _next_frame(self, should_stop: Callable[[], bool]) -> Optional[np.ndarray]:
+        """The newest frame not yet processed, or None once ``should_stop()``. Blocks (warning once) while the camera
+        is silent."""
+        while not should_stop():
             if self._frame_count != self._consumed_frame_count and self._frame is not None:
                 self._consumed_frame_count = self._frame_count
                 if self._stalled:
@@ -208,6 +213,7 @@ class CameraPersonTrigger:
                     print("restarting the video reader")
                     self._restart()
             time.sleep(0.005)
+        return None
 
     def _boxes(self, frame: np.ndarray) -> List[Tuple[int, int, int, int]]:
         """Person boxes (x0, y0, x1, y1) in pixels."""
@@ -237,18 +243,26 @@ class CameraPersonTrigger:
             self._cv2.waitKey(1)
         return bool(tall_boxes)
 
-    def wait(self) -> bool:
+    def wait(self, should_stop: Callable[[], bool] = _never_stop) -> bool:
+        """True once a person has been seen in ``confirm_frames`` frames in a row; False if ``should_stop()`` first."""
         seen = 0
         while True:
-            seen = seen + 1 if self._person_present(self._next_frame()) else 0
+            frame = self._next_frame(should_stop)
+            if frame is None:
+                return False
+            seen = seen + 1 if self._person_present(frame) else 0
             if seen >= self._confirm_frame_count:
                 return True
 
-    def wait_clear(self) -> None:
-        """Return once no person has been in view for ``clear_s`` seconds, so one person cannot trigger twice."""
+    def wait_clear(self, should_stop: Callable[[], bool] = _never_stop) -> None:
+        """Return once no person has been in view for ``clear_seconds`` seconds, so one person cannot trigger twice, or as
+        soon as ``should_stop()``."""
         clear_since: Optional[float] = None
         while True:
-            if self._person_present(self._next_frame()):
+            frame = self._next_frame(should_stop)
+            if frame is None:
+                return
+            if self._person_present(frame):
                 clear_since = None
             else:
                 clear_since = clear_since if clear_since is not None else time.monotonic()

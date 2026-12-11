@@ -1,4 +1,4 @@
-# The i2rt contract, v1.1.0
+# The i2rt contract, v1.2.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -159,6 +159,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | a motor whose `Gr` register or scaling registers disagree with the config | the startup check refuses to build the chain (opt-in, on for arms and the Flow Base) |
 | a demo plan that collides, leaves the joint limits, moves too fast or dips below the table | `PLAN REJECTED: <reason>`, exit 1, before anything moves |
 | with `--hardware.enabled`, a demo plan whose joint 1 leaves `--hardware.joint1-range-deg` | `PLAN REJECTED: real arms (--hardware.joint1-range-deg): <arm>: joint 1 reaches <deg> at '<segment>' ...`, exit 1; without it, a `note:` line and the simulation runs |
+| with `--trigger camera`, a camera or person detector that fails to start, raises, crashes, or takes over 300 s to start | `DetectorProcessError` (a `RuntimeError`) with the detector process's traceback, exit 1; a real arm already up is lowered to home first |
 | demo flags that conflict (`--viewer` with `--hardware.enabled`, `--hardware.channels` without it, the wrong channel count, a Piper on hardware, `--trigger sim` on hardware) | `SystemExit` with the reason |
 
 ## Compatibility
@@ -183,6 +184,9 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
 
 ## Changelog
 
+- **1.2.0** (2026-12-11): the secret santa demo runs its camera person detector in its own process. A camera or
+  detector failure now surfaces as `DetectorProcessError`, still exit 1; a detector process that crashes is reported
+  rather than waited on. Flags and outputs are unchanged.
 - **1.1.0** (2026-12-11): the secret santa demo checks every trajectory about to run, mirrored arms included, against
   the joint limits and speed limit, and adds `--hardware.joint1-range-deg`. With `--hardware.enabled` it refuses a
   plan that leaves that range, including the two-arm handover's default layout. A run that used to start can now be

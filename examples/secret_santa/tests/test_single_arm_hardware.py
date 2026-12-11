@@ -8,6 +8,7 @@ import pytest
 from core import dual_hardware
 from core.dual_hardware import HardwareOptions
 from core.planning import PlannedTrajectory
+from perception.person_trigger_process import DetectorProcessError
 from tasks.gift_handover import Args, _run_on_robot
 
 from i2rt.robots.utils import GripperType
@@ -54,6 +55,11 @@ class OneShotTrigger:
 
     def close(self) -> None:
         self.closed = True
+
+
+class TriggerWhoseDetectorDies(OneShotTrigger):
+    def wait(self) -> bool:
+        raise DetectorProcessError("the person detector process exited (code -9) while running wait")
 
 
 def handover_trajectory() -> PlannedTrajectory:
@@ -114,3 +120,13 @@ def test_ctrl_c_mid_carry_lowers_the_arm_holding_the_gift(robot_factory: List[Fa
     assert run(robot, robot_factory, trigger) is True
     assert trigger.closed
     assert_lowered_holding(robot, HOLDING)
+
+
+def test_a_detector_that_dies_stops_the_run_and_lowers_the_arm(robot_factory: List[FakeRobot]) -> None:
+    """The arm is at its look pose, gripper open, when the detector process dies: the error stops the run, and the arm
+    still goes down before its torque is released."""
+    robot, trigger = FakeRobot(), TriggerWhoseDetectorDies()
+    with pytest.raises(DetectorProcessError, match="exited"):
+        run(robot, robot_factory, trigger)
+    assert trigger.closed
+    assert_lowered_holding(robot, 1.0)
