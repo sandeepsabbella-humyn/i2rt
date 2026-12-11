@@ -34,6 +34,11 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   - The convention is recorded in `CLAUDE.md`. The README's commands were checked to parse when this changed.
 
 ### Fixed
+- **`--barrier-timeout-seconds` did nothing on real arms** (`run_on_hardware` in `core/dual_hardware.py`). The
+  cooperative lift passed it to the simulation only; on hardware the grip barrier always used `GripBarrier`'s built-in
+  5 s, so a longer wait for slow grippers could not be set. `run_on_hardware` now takes `barrier_timeout_seconds`, and
+  grip confirmation without it (or without `barrier_row`) is refused with a `ValueError`, so a default can never stand
+  in for the flag again.
 - **The single arm's real-arm path had no stall guard, and its way out dropped the gift** (`_run_on_robot` in
   `tasks/gift_handover.py`). It streamed the plan with no lag check, and on Ctrl-C or an error ramped back to the look
   pose with the gripper commanded open (dropping a carried gift, on a move that is not collision-checked) before the

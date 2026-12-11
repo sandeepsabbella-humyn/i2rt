@@ -13,6 +13,8 @@ from core.dual_hardware import (
     retreat_along_plan,
 )
 
+from i2rt.robots.utils import GripperType
+
 TIMESTEP_SECONDS = 0.001
 
 
@@ -163,3 +165,53 @@ def test_a_healthy_arm_never_trips_the_stall_guard() -> None:
         stall_ticks=10,
     )
     assert len(robots[0].commands) == 60
+
+
+class ClosableRobot(FakeRobot):
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize("barrier_timeout_seconds", [2.0, 7.0])
+def test_real_arms_give_up_on_the_grip_after_the_barrier_timeout_asked_for(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, barrier_timeout_seconds: float
+) -> None:
+    """``--barrier-timeout-seconds`` reaches the real arms' barrier: it used to be dropped there, so they always gave up
+    after the built-in 5 s. Fully closed grippers (0.0) never count as a grip, so the barrier never opens."""
+    import time
+
+    from core import dual_hardware
+    from core.dual_hardware import HardwareOptions, run_on_hardware
+
+    robots = [ClosableRobot(np.zeros(7), gripper_reading=0.0), ClosableRobot(np.zeros(7), gripper_reading=0.0)]
+    queued = list(robots)
+    monkeypatch.setattr(dual_hardware, "get_yam_robot", lambda **_: queued.pop(0))
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    trajectories = [make_trajectory(20, 0.0), make_trajectory(20, 0.0)]
+    completed = run_on_hardware(
+        HardwareOptions(enabled=True),
+        GripperType.LINEAR_4310,
+        trajectories,
+        timestep_seconds=0.01,
+        needs_grip_confirmation=True,
+        barrier_row=10,
+        barrier_timeout_seconds=barrier_timeout_seconds,
+    )
+    assert completed is False
+    assert f"grip not confirmed after {barrier_timeout_seconds:.1f} s" in capsys.readouterr().out
+    assert all(robot.closed for robot in robots)
+
+
+def test_grip_confirmation_without_a_timeout_is_refused() -> None:
+    from core.dual_hardware import HardwareOptions, run_on_hardware
+
+    with pytest.raises(ValueError, match="barrier_timeout_seconds"):
+        run_on_hardware(
+            HardwareOptions(enabled=True),
+            GripperType.LINEAR_4310,
+            [make_trajectory(5, 0.0)] * 2,
+            timestep_seconds=0.01,
+            needs_grip_confirmation=True,
+            barrier_row=2,
+        )

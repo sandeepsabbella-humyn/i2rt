@@ -385,6 +385,7 @@ def run(args: Annotated[CooperativeArgs, tyro.conf.arg(name="")]) -> None:
             plan.trajectories[0].timestep_seconds,
             needs_grip_confirmation=True,
             barrier_row=plan.barrier_index,
+            barrier_timeout_seconds=args.barrier_timeout_seconds,
         )
         raise SystemExit(0 if completed else 1)
     raise SystemExit(0 if run_physics(args, simulation, plan) else 1)

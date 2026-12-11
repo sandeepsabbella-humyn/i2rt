@@ -255,18 +255,24 @@ def run_on_hardware(
     timestep_seconds: float,
     needs_grip_confirmation: bool = False,
     barrier_row: Optional[int] = None,
+    barrier_timeout_seconds: Optional[float] = None,
 ) -> bool:
     """Run both plans on the arms; True if the run completed. Both arms are ramped to the first pose of their plan,
-    then (after Enter) play together; whatever ends the run, they descend to the home pose before release."""
+    then (after Enter) play together; whatever ends the run, they descend to the home pose before release.
+
+    With ``needs_grip_confirmation`` both arms hold at ``barrier_row`` until both grips are confirmed, and give up after
+    ``barrier_timeout_seconds``. Both are required then: a default would silently override the scenario's flag."""
+    if needs_grip_confirmation and (barrier_row is None or barrier_timeout_seconds is None):
+        raise ValueError("needs_grip_confirmation needs barrier_row and barrier_timeout_seconds")
     rest_commands = [trajectory[0] for trajectory in trajectories]
     channels = resolve_channels(options, len(trajectories))
     with open_robots(options, gripper, arm_count=len(trajectories)) as robots:
         barrier = None
         if needs_grip_confirmation:
-            assert barrier_row is not None
+            assert barrier_row is not None and barrier_timeout_seconds is not None
             condition = (lambda: True) if options.sim_robots else GripMonitor(robots, options.grip_check)
             describe = (lambda: "") if options.sim_robots else condition.describe  # type: ignore[attr-defined]
-            barrier = GripBarrier(barrier_row, condition, describe=describe)
+            barrier = GripBarrier(barrier_row, condition, barrier_timeout_seconds, describe)
         completed = False
         try:
             ramp_together(robots, rest_commands, PARK_RAMP_SECONDS)
