@@ -364,6 +364,19 @@ picks the person detector:
 A person counts after 5 consecutive frames whose box is at least `--min-person-height-fraction` (0.35) of the frame
 height, a proxy for "at the table". `--preview` shows the camera with the boxes (needs a display).
 
+**Region of interest (`--roi`)**: only a person standing in that part of the image counts, so people walking past
+behind or beside the table do not start a handover. Give fractions of the image (0..1, x right, y down): four numbers
+are a rectangle `x0 y0 x1 y1`, six or more are polygon corners `x y x y ...`. A person counts when the bottom centre
+of their box (where they meet the floor, or the table edge that hides their legs) is inside and at least
+`--roi-min-overlap` (0.5) of their box is. YOLO still runs on the whole frame, so a person partly in view is still
+recognised; the region only decides whether they count. Set it with `--preview` on, which outlines the region and
+draws counted people green and the rest orange.
+
+```bash
+# the middle half of the image, top to bottom
+python examples/secret_santa/runner.py gift-handover --trigger camera --detector yolo --roi 0.25 0 0.75 1 --preview
+```
+
 The camera reader and the detector run in **their own process**
 ([perception/person_trigger_process.py](perception/person_trigger_process.py)), never in the arm's: in one process
 they held the GIL often enough to starve the arm's 1 kHz control thread (see the CHANGELOG). Startup waits until the

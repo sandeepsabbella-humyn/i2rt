@@ -63,6 +63,12 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   a second.
 
 ### Added
+- **A person region of interest for `gift-handover`, `--roi`** (`perception/roi.py`). The camera trigger counted a
+  person anywhere in the frame, so someone walking past behind the table could start a handover. `--roi` takes a
+  rectangle or polygon in fractions of the image; a person counts when their box's bottom centre is inside and at least
+  `--roi-min-overlap` (0.5) of the box is. YOLO still runs on the whole frame. `--preview` outlines the region. A
+  malformed region, or `--roi` without a camera trigger, is refused before anything starts. First step of the hand
+  handover plan (person in ROI → pick the nearest gift → follow the hand → place it on the palm).
 - **`--yolo-device` for `gift-handover`** (`perception/person_trigger.py`). YOLO ran on the CPU, which on a Jetson can
   starve the arm's 1 kHz control thread: a motor then reports `loss communication` and the control thread dies. `0`
   runs it on the GPU; the default stays `cpu`. A GPU request is refused at startup when PyTorch has no CUDA, instead of

@@ -6,9 +6,11 @@ import subprocess
 import threading
 import time
 import urllib.request
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+
+from perception.roi import RegionOfInterest, parse_roi
 
 SNAPSHOT_POLL_SECONDS = 0.1
 """At most 10 snapshots a second: polling flat out would hold the GIL and starve a robot control thread in the same
@@ -40,6 +42,9 @@ class CameraPersonTrigger:
     restarted when the stream freezes. Frames are scaled to ``frame_size``. Without ``ffmpeg`` on PATH it falls back to
     OpenCV.
 
+    With ``roi`` (normalised numbers, see ``perception.roi.parse_roi``) a person counts only inside that region of the
+    image, with at least ``roi_min_overlap`` of their box inside it.
+
     ``detector`` is ``"yolo"`` (Ultralytics, COCO class 0 = person; install ``ultralytics`` yourself, it is AGPL-3.0
     and not a repo dependency) or ``"hog"`` (OpenCV's built-in full-body detector, no extra dependency, weak). With
     ``preview`` a window shows the boxes (needs a display).
@@ -62,6 +67,8 @@ class CameraPersonTrigger:
         stall_timeout_seconds: float = 3.0,
         clear_seconds: float = 2.0,
         frame_size: Tuple[int, int] = (1280, 720),
+        roi: Optional[Sequence[float]] = None,
+        roi_min_overlap: float = 0.5,
     ) -> None:
         import cv2
 
@@ -95,6 +102,7 @@ class CameraPersonTrigger:
                 raise RuntimeError(f"cannot open camera source {source!r}")
         self._confirm_frame_count = confirm_frames
         self._min_box_height_fraction = min_box_height_fraction
+        self._region_of_interest = RegionOfInterest(parse_roi(roi), roi_min_overlap) if roi is not None else None
         self._preview = preview
         self._stall_seconds, self._clear_seconds = stall_timeout_seconds, clear_seconds
         self._yolo_model = None
@@ -230,18 +238,32 @@ class CameraPersonTrigger:
             for left, top, width, height in found
         ]
 
+    def counted_boxes(
+        self, boxes: Sequence[Tuple[int, int, int, int]], frame_height: int, frame_width: int
+    ) -> List[Tuple[int, int, int, int]]:
+        """The boxes that count as a person at the table: tall enough (a tall box means the person is close to the
+        camera) and, with an ROI, inside it."""
+        return [
+            box
+            for box in boxes
+            if (box[3] - box[1]) / frame_height >= self._min_box_height_fraction
+            and (self._region_of_interest is None or self._region_of_interest.accepts(box, frame_width, frame_height))
+        ]
+
     def _person_present(self, frame: np.ndarray) -> bool:
         boxes = self._boxes(frame)
-        # A tall box means the person is close to the camera, i.e. actually at the table.
-        tall_boxes = [box for box in boxes if (box[3] - box[1]) / frame.shape[0] >= self._min_box_height_fraction]
+        counted = self.counted_boxes(boxes, frame.shape[0], frame.shape[1])
         if self._preview:
             frame = frame.copy()
+            if self._region_of_interest is not None:
+                self._region_of_interest.draw(frame)
             for left, top, right, bottom in boxes:
-                good = (left, top, right, bottom) in tall_boxes
-                self._cv2.rectangle(frame, (left, top), (right, bottom), (0, 255, 0) if good else (0, 165, 255), 2)
+                is_counted = (left, top, right, bottom) in counted
+                colour = (0, 255, 0) if is_counted else (0, 165, 255)
+                self._cv2.rectangle(frame, (left, top), (right, bottom), colour, 2)
             self._cv2.imshow("person trigger", frame)
             self._cv2.waitKey(1)
-        return bool(tall_boxes)
+        return bool(counted)
 
     def wait(self, should_stop: Callable[[], bool] = _never_stop) -> bool:
         """True once a person has been seen in ``confirm_frames`` frames in a row; False if ``should_stop()`` first."""

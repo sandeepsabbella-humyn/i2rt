@@ -1,4 +1,4 @@
-# The i2rt contract, v1.2.0
+# The i2rt contract, v1.3.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -160,7 +160,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | a demo plan that collides, leaves the joint limits, moves too fast or dips below the table | `PLAN REJECTED: <reason>`, exit 1, before anything moves |
 | with `--hardware.enabled`, a demo plan whose joint 1 leaves `--hardware.joint1-range-deg` | `PLAN REJECTED: real arms (--hardware.joint1-range-deg): <arm>: joint 1 reaches <deg> at '<segment>' ...`, exit 1; without it, a `note:` line and the simulation runs |
 | with `--trigger camera`, a camera or person detector that fails to start, raises, crashes, or takes over 300 s to start | `DetectorProcessError` (a `RuntimeError`) with the detector process's traceback, exit 1; a real arm already up is lowered to home first |
-| demo flags that conflict (`--viewer` with `--hardware.enabled`, `--hardware.channels` without it, the wrong channel count, a Piper on hardware, `--trigger sim` on hardware) | `SystemExit` with the reason |
+| demo flags that conflict (`--viewer` with `--hardware.enabled`, `--hardware.channels` without it, the wrong channel count, a Piper on hardware, `--trigger sim` on hardware, `--roi` without a camera trigger, a malformed `--roi`) | `SystemExit` with the reason |
 
 ## Compatibility
 
@@ -184,6 +184,9 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
 
 ## Changelog
 
+- **1.3.0** (2026-12-11): `gift-handover` takes an optional person region of interest, `--roi` (4 numbers: a rectangle
+  `x0 y0 x1 y1`; 6 or more: polygon corners; all fractions of the image) and `--roi-min-overlap` (default 0.5).
+  Without `--roi` nothing changes.
 - **1.2.0** (2026-12-11): the secret santa demo runs its camera person detector in its own process. A camera or
   detector failure now surfaces as `DetectorProcessError`, still exit 1; a detector process that crashes is reported
   rather than waited on. Flags and outputs are unchanged.
