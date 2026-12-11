@@ -101,7 +101,7 @@ def test_a_crashed_child_is_reported_instead_of_waiting_forever(tmp_path: Path) 
 def test_the_camera_trigger_stops_waiting_when_asked() -> None:
     """``should_stop`` ends a wait even while the camera sends nothing, which is when closing matters most."""
     trigger = CameraPersonTrigger.__new__(CameraPersonTrigger)
-    trigger._frame, trigger._frame_count, trigger._consumed_frame_count = None, 0, 0
+    trigger._stamped_frame, trigger._frame_count, trigger._consumed_frame_count = None, 0, 0
     trigger._last_frame_time = trigger._last_restart = time.monotonic()
     trigger._stall_seconds, trigger._stalled, trigger._uses_ffmpeg = 3.0, False, False
     stop_after = time.monotonic() + 0.2

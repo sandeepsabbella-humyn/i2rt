@@ -6,6 +6,16 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **The PC's perception service, `perception`** (`perception/perception_service.py`). For each wrist camera frame it
+  reads the task's phase from the Jetson and runs only what that phase needs: the person detector in the region of
+  interest, the gift finder, or the hand tracker. Every position uses the arm's pose when the frame was taken (arrival
+  time minus the calibrated latency, on the Jetson's clock, joints interpolated, forward kinematics on the same model);
+  a frame with no arm reading at its time is dropped. `--save-gift-reference` photographs the empty table from the
+  observe pose for the gift finder. `CameraPersonTrigger` now keeps each frame together with its arrival time
+  (`next_stamped_frame`) and can judge one frame (`person_in_frame`); `JetsonLink` counts accepted and refused
+  messages for the service's status line. Tested frame by frame with synthetic images and a fake link, and over a real
+  localhost link against `hand-handover --hardware.sim-robots --perception pc` (person phase only: 10 messages/s
+  accepted, none refused). Not run with a real camera, a real hand or a real arm.
 - **The hand handover task, `hand-handover`** (`tasks/hand_handover.py`, one arm). The Jetson's side: a state machine
   that waits for a person in the region of interest, picks the nearest reachable gift (planned online, joint limits
   checked before it plays), carries it back, re-checks the person, finds the open hand after a 10 cm sideways sweep

@@ -127,7 +127,9 @@ class CameraPersonTrigger:
         else:
             self._hog_detector = cv2.HOGDescriptor()
             self._hog_detector.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
-        self._frame: Optional[np.ndarray] = None
+        self._stamped_frame: Optional[Tuple[np.ndarray, float]] = None
+        """The newest frame with the ``time.monotonic()`` it arrived at, in one tuple so a reader never pairs a frame with
+        another frame's time."""
         self._frame_count, self._consumed_frame_count = 0, 0
         self._last_frame_time = self._last_restart = time.monotonic()
         self._stalled = False
@@ -165,6 +167,11 @@ class CameraPersonTrigger:
             old_process.wait()
         self._spawn()
 
+    def _store(self, frame: np.ndarray) -> None:
+        arrived = time.monotonic()
+        self._stamped_frame = (frame, arrived)
+        self._last_frame_time, self._frame_count = arrived, self._frame_count + 1
+
     def _read_loop(self) -> None:
         frame_width, frame_height = self._frame_size
         frame_byte_count = frame_width * frame_height * 3
@@ -172,8 +179,7 @@ class CameraPersonTrigger:
             if self._is_snapshot_source:
                 poll_started = time.monotonic()
                 try:
-                    self._frame = self._fetch_snapshot()
-                    self._last_frame_time, self._frame_count = time.monotonic(), self._frame_count + 1
+                    self._store(self._fetch_snapshot())
                 except (OSError, RuntimeError):
                     time.sleep(0.2)  # the server is busy or restarting: the stall warning covers a long outage
                 time.sleep(max(0.0, SNAPSHOT_POLL_SECONDS - (time.monotonic() - poll_started)))
@@ -185,31 +191,31 @@ class CameraPersonTrigger:
                     else b""
                 )
                 if len(frame_bytes) == frame_byte_count:
-                    self._frame = np.frombuffer(frame_bytes, np.uint8).reshape(frame_height, frame_width, 3).copy()
-                    self._last_frame_time, self._frame_count = time.monotonic(), self._frame_count + 1
+                    self._store(np.frombuffer(frame_bytes, np.uint8).reshape(frame_height, frame_width, 3).copy())
                 else:
                     time.sleep(0.05)  # EOF: ffmpeg exited or is being restarted
             else:
                 frame_read, frame = self._video_capture.read()  # type: ignore[union-attr]
                 if frame_read:
-                    self._frame, self._last_frame_time, self._frame_count = (
-                        frame,
-                        time.monotonic(),
-                        self._frame_count + 1,
-                    )
+                    self._store(frame)
                 else:
                     time.sleep(0.01)
 
     def _next_frame(self, should_stop: Callable[[], bool]) -> Optional[np.ndarray]:
-        """The newest frame not yet processed, or None once ``should_stop()``. Blocks (warning once) while the camera
-        is silent."""
+        stamped = self.next_stamped_frame(should_stop)
+        return stamped[0] if stamped is not None else None
+
+    def next_stamped_frame(self, should_stop: Callable[[], bool] = _never_stop) -> Optional[Tuple[np.ndarray, float]]:
+        """The newest frame not yet processed and the ``time.monotonic()`` it arrived at, or None once
+        ``should_stop()``. Blocks (warning once) while the camera is silent."""
         while not should_stop():
-            if self._frame_count != self._consumed_frame_count and self._frame is not None:
+            stamped = self._stamped_frame
+            if self._frame_count != self._consumed_frame_count and stamped is not None:
                 self._consumed_frame_count = self._frame_count
                 if self._stalled:
                     print("camera frames resumed")
                     self._stalled = False
-                return self._frame
+                return stamped
             current_time = time.monotonic()
             if current_time - self._last_frame_time > self._stall_seconds:
                 if not self._stalled:
@@ -264,6 +270,10 @@ class CameraPersonTrigger:
             self._cv2.imshow("person trigger", frame)
             self._cv2.waitKey(1)
         return bool(counted)
+
+    def person_in_frame(self, frame: np.ndarray) -> bool:
+        """Whether this one frame shows a person who counts (tall enough, inside the ROI); no confirmation over frames."""
+        return self._person_present(frame)
 
     def wait(self, should_stop: Callable[[], bool] = _never_stop) -> bool:
         """True once a person has been seen in ``confirm_frames`` frames in a row; False if ``should_stop()`` first."""

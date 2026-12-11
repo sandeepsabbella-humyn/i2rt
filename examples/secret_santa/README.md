@@ -476,9 +476,28 @@ frame), is where a YAM can hold the gift level: measured on the model, the top-d
 16-17 cm above the table, and x <= 0.44 m only below 11 cm. So the person's hand must come within ~36 cm of the
 arm's base: put the arm at the table's edge facing them. A zone the arm cannot reach is refused at startup.
 
-What is missing before a real arm: the PC perception service (the `pc` source; today only `--perception scripted`
-exists, and it is refused on a real arm unless `--hardware.sim-robots`), and the wrist camera calibration tools.
-The simulated run uses a kinematic arm, so it tests the state machine, planning and following, not grasp physics.
+On the real rig the PC runs the perception service and the Jetson the task:
+
+```bash
+# PC, once per setup, with the pick region cleared: photograph the empty table from the observe pose
+python runner.py perception --jetson 192.168.50.2 --calibration wrist_camera.yml --save-gift-reference empty_table.npz
+# PC, then
+python runner.py perception --jetson 192.168.50.2 --calibration wrist_camera.yml --gift-reference empty_table.npz \
+    --detector yolo --roi 0.2 0 0.8 1
+# Jetson
+python runner.py hand-handover --hardware.enabled --perception pc
+```
+
+For the photo, run one handover on the Jetson with the table empty: it finds no gift and returns, and the PC saves
+the frame taken 1 s after the arm reached the observe pose. Retake it when the camera, the table or the light
+changes. The service prints, every 2 s, the phase and how many of its messages the Jetson accepted and refused, with
+the reason for a refusal. The gift finder's pick region (`--gifts.pick-region-min/max`, default x -0.10..0.10,
+y -0.42..-0.18) must cover the task's pick spot (`--task.pick-radius 0.30 --task.pick-bearing-deg -90`): move the two
+together.
+
+Still missing before a real arm: the wrist camera calibration tools (intrinsics, hand-eye, latency), so
+`wrist_camera.yml` has to be made by hand for now. The simulated run uses a kinematic arm, so it tests the state
+machine, planning and following, not grasp physics. Rehearse the pair with `--hardware.sim-robots` on the Jetson.
 
 ### Wrist-camera frames of a run
 

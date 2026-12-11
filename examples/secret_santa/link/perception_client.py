@@ -44,6 +44,8 @@ class JetsonLink:
         self._pending: Optional[PerceptionMessage] = None
         self._pending_ready = threading.Event()
         self.last_reply: Optional[LinkReply] = None
+        self.accepted_count = 0
+        self.refused_count = 0
         self.version_problem = ""
         self.last_error = ""
         self._stop_requested = False
@@ -93,6 +95,10 @@ class JetsonLink:
             try:
                 answer = self._client.publish(message.model_dump_json()).result()
                 self.last_reply = LinkReply.model_validate_json(str(answer))
+                if self.last_reply.accepted:
+                    self.accepted_count += 1
+                else:
+                    self.refused_count += 1
             except Exception as error:  # the next frame is another chance; nothing is retried
                 self.last_error = f"publish: {type(error).__name__}: {error}"
 

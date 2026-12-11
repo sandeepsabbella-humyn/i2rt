@@ -1,4 +1,4 @@
-# The i2rt contract, v1.5.0
+# The i2rt contract, v1.6.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -95,7 +95,11 @@ hardware maintenance tools are under `i2rt/motor_config_tool/` (`set_zero.py`, `
 
 Scenarios: `gift-handover`, `dual-gift-handover`, `dance`, `cooperative-lift`, each with a `-piper` twin (simulation
 only), and `hand-handover` (one YAM; adds `--perception scripted|pc`, `--follow.*`, `--link.*`,
-`--person-return-seconds` and its own timings). All five share `CommonArgs` ([common_args.py](../examples/secret_santa/tasks/common_args.py)):
+`--person-return-seconds` and its own timings). All five share `CommonArgs`
+([common_args.py](../examples/secret_santa/tasks/common_args.py)). `perception` is the PC side of `hand-handover` and
+moves no arm, so it does not: it takes `--jetson`, `--port`, `--calibration`, `--camera-source`, the person-detector
+and `--roi` flags, `--hand-model`, `--gift-reference` / `--save-gift-reference`, `--gifts.*` and `--hands.*`. The
+shared flags:
 
 | flag | meaning |
 |---|---|
@@ -188,6 +192,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | a `publish` the Jetson cannot use: invalid JSON or fields, another protocol version, a frame time in the Jetson's future, a sequence not newer than the one held | `LinkReply(accepted=false, reason=...)`; the message is dropped and the Jetson acts on the last fresh one, or on none |
 | a link message older than the phase's freshness limit, or for another phase | ignored, as if nothing had arrived |
 | `hand-handover` with a handover zone (`--follow.zone-*`) the arm cannot reach with the gift level, or below the table floor | `PLAN REJECTED: <reason>`, exit 1, before anything moves |
+| `perception` (the PC service) with a calibration file that fails validation, a camera whose frames are not the calibrated size, a hand model it cannot load, a malformed `--roi`, or both `--gift-reference` and `--save-gift-reference` | `SystemExit` with the reason |
 | `hand-handover --perception scripted` on a real arm (without `--hardware.sim-robots`), `--perception pc` without `--hardware.enabled`, `--viewer`/`--video`, or `scene_2` | `SystemExit` with the reason |
 | demo flags that conflict (`--viewer` with `--hardware.enabled`, `--hardware.channels` without it, the wrong channel count, a Piper on hardware, `--trigger sim` on hardware, `--roi` without a camera trigger, a malformed `--roi`) | `SystemExit` with the reason |
 
@@ -213,6 +218,10 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
 
 ## Changelog
 
+- **1.6.0** (2026-12-11): adds `runner.py perception`, the PC side of `hand-handover`: it reads `--calibration` (the
+  wrist camera calibration file, §7) and `--gift-reference` (an `.npz` with `image_bgr` and the 4x4 `tool_pose` it
+  was taken from, written by `--save-gift-reference`), and publishes link messages (§6). It is not a `CommonArgs`
+  scenario: it moves no arm. New command only; nothing existing changes.
 - **1.5.0** (2026-12-11): adds the `hand-handover` scenario (one arm, the Jetson side of the PC + Jetson handover).
   New scenario only; nothing existing changes.
 - **1.4.0** (2026-12-11): adds the secret santa PC <-> Jetson link protocol (version 1) and the wrist camera
