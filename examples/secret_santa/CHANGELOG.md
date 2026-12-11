@@ -5,6 +5,11 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 
 ## Unreleased
 
+### Fixed
+- **`hand-handover` waited with its camera facing the floor.** The wrist tilt of the waiting pose is set per scene
+  (`look_wrist_tilt_deg`, 60 deg in `scene_2` only) and `hand-handover` runs `scene_1`, so its tilt was 0. Its task
+  now defaults to a 60 deg tilt (`LOOK_WRIST_TILT_DEGREES`); `--task.park-wrist-tilt-deg` still overrides it.
+
 ### Added
 - **A live preview with confidence scores, and `--skip-person-wait`.** `perception --preview` draws each person box
   with the detector's confidence (green counted, orange not) and, outside the person phases, shows the raw frame

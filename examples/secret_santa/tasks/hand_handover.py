@@ -81,9 +81,14 @@ class LinkOptions:
     --follow.stale-after-seconds)."""
 
 
+LOOK_WRIST_TILT_DEGREES = 60.0
+"""The wrist bends back this far while the arm waits, so the wrist camera looks at the room and not at the floor
+(the same as ``scene_2``'s ``look_wrist_tilt_deg``); ``--task.park-wrist-tilt-deg 0`` turns it off."""
+
+
 @dataclass
 class Args(CommonArgs):
-    task: TaskConfig = field(default_factory=TaskConfig)
+    task: TaskConfig = field(default_factory=lambda: replace(TaskConfig(), park_wrist_tilt_deg=LOOK_WRIST_TILT_DEGREES))
     """The look pose, the table, the observe pose and the gripper (shared with gift-handover)."""
     follow: FollowConfig = field(default_factory=default_follow_config)
     link: LinkOptions = field(default_factory=LinkOptions)
