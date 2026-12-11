@@ -443,8 +443,15 @@ sudo nmcli connection add type ethernet ifname <interface> con-name robot-link i
 ping 192.168.50.2
 ```
 
-Only the PC needs the camera and detector packages (`ultralytics`, later `mediapipe`); only the Jetson needs the CAN
-adapters. Both need this repo installed, since the PC computes the camera's pose from the arm's joints with the same
+Only the PC needs the camera and detector packages; only the Jetson needs the CAN adapters. On the PC:
+
+```bash
+uv pip install ultralytics "mediapipe==0.10.35" "opencv-contrib-python==4.11.0.86"   # contrib at the repo's OpenCV version
+curl -L -o hand_landmarker.task \
+  https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+```
+
+MediaPipe pulls in `opencv-contrib-python`; left unpinned it installs a newer OpenCV whose `cv2` shadows the repo's. Both need this repo installed, since the PC computes the camera's pose from the arm's joints with the same
 model. The wrist camera's calibration file is checked with
 `python examples/secret_santa/contracts.py validate-calibration wrist_camera.yml`.
 

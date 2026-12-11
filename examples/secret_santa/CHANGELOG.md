@@ -63,6 +63,16 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   a second.
 
 ### Added
+- **Tracking the person's open hand from the wrist camera** (`perception/hand_tracker.py`). Groundwork for the hand
+  handover, not yet used by a task. MediaPipe's hand landmarker (`MediaPipeHands`, current tasks API, model file
+  `hand_landmarker.task`) gives 21 landmarks; the rest is geometry: fingers straight in the image means open, and the
+  palm's depth comes from triangulating its five palm landmarks from two camera positions at least 6 cm apart, which
+  also measures this person's palm width (accepted only if the rays meet within 1 cm and the width is 6-11 cm). After
+  that one frame is enough (distance from apparent palm width); before it an 8 cm palm is assumed and the sighting
+  says so. A triangulated palm tipped more than 35 degrees is not flat. The stillness timer runs while the palm stays
+  within 1.5 cm. Tested on synthetic hands (2-view position within 3 mm, width within 2 mm); the adapter was only
+  smoke-tested on blank frames, not on real hands. MediaPipe 0.10.35 pulls in `opencv-contrib-python`; pin it to the
+  repo's OpenCV (4.11.0.86) so the two copies of `cv2` agree.
 - **Finding the gifts from the wrist camera** (`perception/gift_finder.py`). Groundwork for the hand handover, not yet
   used by a task. No trained detector: a gift is whatever differs (CIE Lab) from a photo of the empty table taken from
   the same observe pose, inside the pick region. With one camera every gift is taken to be `gift_height` tall; its
