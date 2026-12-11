@@ -55,7 +55,9 @@ class PerceptionArgs:
     """The wrist camera's calibration (intrinsics, camera-in-tool pose, latency); check it with ``contracts.py
     validate-calibration``."""
     camera_source: str = "0"
-    """Device index, ``/dev/video*``, an ``http://...jpg`` snapshot URL or a ``udp://`` / ``rtsp://`` stream."""
+    """Device index, ``/dev/...``, ``usb-serial:<serial>`` (the camera wherever it is plugged in), an ``http://...jpg``
+    snapshot URL or a ``udp://`` / ``rtsp://`` stream. A ``/dev`` camera is read at the calibrated image size through
+    ffmpeg, as H.264 when the camera offers it."""
     arm_type: Literal["yam"] = "yam"
     gripper: Literal["linear_4310", "linear_3507", "crank_4310"] = "linear_4310"
     """Must match the Jetson's: forward kinematics runs on the same model."""

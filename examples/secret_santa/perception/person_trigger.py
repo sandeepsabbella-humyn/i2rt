@@ -1,5 +1,6 @@
 """Triggers that start a handover: a key press, or a person seen by a camera."""
 
+import glob
 import os
 import shutil
 import subprocess
@@ -19,6 +20,35 @@ process."""
 
 def _never_stop() -> bool:
     return False
+
+
+
+def resolve_usb_serial(source: str) -> str:
+    """``usb-serial:<serial>`` becomes that camera's ``/dev/v4l/by-id`` path, which follows the camera to whichever
+    USB port it is plugged into (``/dev/videoN`` and ``by-path`` names do not). Any other source is returned as is."""
+    if not source.startswith("usb-serial:"):
+        return source
+    serial = source.removeprefix("usb-serial:")
+    matches = sorted(glob.glob(f"/dev/v4l/by-id/*{serial}*-video-index0"))
+    if len(matches) != 1:
+        found = sorted(glob.glob("/dev/v4l/by-id/*-video-index0"))
+        raise RuntimeError(f"{len(matches)} cameras match serial {serial!r}; cameras present: {found}")
+    return matches[0]
+
+
+def device_compressed_formats(device: str) -> List[str]:
+    """The compressed pixel formats a V4L2 device offers (``h264``, ``mjpeg``), asked of ffmpeg. Some UVC cameras (the
+    Trinet wrist cameras) deliver frames only as H.264, which OpenCV's own V4L2 reader cannot decode."""
+    listing = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-f", "v4l2", "-list_formats", "all", "-i", device],
+        capture_output=True, text=True, timeout=10, check=False,
+    )  # fmt: skip
+    formats = []
+    for line in listing.stderr.splitlines():
+        words = line.split()
+        if "Compressed:" in words:
+            formats.append(words[words.index("Compressed:") + 1])
+    return formats
 
 
 class EnterTrigger:
@@ -73,9 +103,12 @@ class CameraPersonTrigger:
         import cv2
 
         self._cv2 = cv2
+        source = resolve_usb_serial(source) if isinstance(source, str) else source
         self._source, self._frame_size = source, frame_size
         self._uses_ffmpeg = (
-            isinstance(source, str) and source.startswith(("udp://", "rtsp://")) and shutil.which("ffmpeg") is not None
+            isinstance(source, str)
+            and source.startswith(("udp://", "rtsp://", "/dev/"))
+            and shutil.which("ffmpeg") is not None
         )
         self._ffmpeg_process: Optional[subprocess.Popen] = None
         self._video_capture = None
@@ -142,10 +175,15 @@ class CameraPersonTrigger:
         if "?" not in url and url.startswith("udp://"):
             url += "?fifo_size=5000000&overrun_nonfatal=1"
         frame_width, frame_height = self._frame_size
+        input_options = ["-probesize", "100000", "-analyzeduration", "500000"]
+        if url.startswith("/dev/"):
+            input_options = ["-f", "v4l2", "-video_size", f"{frame_width}x{frame_height}"]
+            if "h264" in device_compressed_formats(url):
+                input_options += ["-input_format", "h264"]
         ffmpeg_command = [
             "ffmpeg", "-hide_banner", "-loglevel", "fatal",  # fatal: hides the harmless mid-GOP "non-existing PPS"
             "-fflags", "nobuffer", "-flags", "low_delay",
-            "-probesize", "100000", "-analyzeduration", "500000",
+            *input_options,
             "-i", url, "-vf", f"scale={frame_width}:{frame_height}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
         ]  # fmt: skip
         self._ffmpeg_process = subprocess.Popen(ffmpeg_command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)

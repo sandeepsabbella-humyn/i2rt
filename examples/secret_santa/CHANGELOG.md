@@ -6,6 +6,11 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **USB cameras by serial, and H.264 cameras** (`perception/person_trigger.py`). The Trinet wrist cameras deliver
+  1920x1080 only as H.264 (their MJPEG mode returns no frames), which OpenCV's V4L2 reader cannot decode, so a
+  `/dev/...` source is now read through ffmpeg at the calibrated size, asking for H.264 when the device offers it.
+  `--camera-source usb-serial:<serial>` finds the camera's `/dev/v4l/by-id` path, which follows it to whichever USB
+  port it is plugged into (`/dev/videoN` and `by-path` do not). Measured: the left Trinet, 1920x1080 at 23 fps.
 - **Fisheye wrist cameras and `import-rig-calibration`** (`perception/camera_model.py`, `calibration/from_rig.py`).
   The real wrist cameras are fisheye lenses (1920x1080, focal ~590 px), which the pinhole model cannot describe:
   `WristCameraCalibration` gains `lens_model` (``pinhole`` by default, so existing files load; ``fisheye`` takes
