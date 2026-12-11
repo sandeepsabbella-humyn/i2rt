@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from i2rt.motor_drivers.utils import MotorType
 
-CONTRACT_VERSION = "1.2.0"
+CONTRACT_VERSION = "1.7.0"
 """The version of docs/CONTRACT.md these schemas implement."""
 
 KNOWN_MOTOR_TYPES = frozenset(

@@ -5,6 +5,41 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 
 ## Unreleased
 
+### Added
+- **Wrist camera calibration** (`calibration/`, `tasks/calibration_moves.py`). One ChArUco board for everything
+  (the plan said a chessboard for the intrinsics; ChArUco also works with the board partly out of view).
+  `print-board` writes it; `calibrate-intrinsics` keeps views where the board is somewhere new and runs
+  `calibrateCamera`, writing a new intrinsics file (`CameraIntrinsics`). Hand-eye spans both machines: on the Jetson
+  `calibration-moves` steps the arm through ~20 poses aimed at the board (three tilts, three bearings, three rolls;
+  unreachable or out-of-limit ones dropped, each move planned and checked), holding at each, while on the PC
+  `calibrate-hand-eye` reads the joints over the existing link, keeps the frames taken while the arm was still, and
+  solves the camera's pose in the tool frame (`calibrateHandEye`, Park). It then measures the latency from all the
+  frames: the lag that makes the fixed board stand stillest, which only the moves' changes of speed can reveal. It
+  writes `wrist_camera.yml`. `ik-benchmark` times one warm-started follow step (this Mac: p99 0.08 ms of a 20 ms tick;
+  not yet run on the Jetson). Tested on synthetic renders of the board: pose within 2 mm, focal length within 1 %,
+  camera mount within 3 mm, latency within 20 ms through the PC collector against a moving fake arm. Not run with a
+  real camera or arm.
+- **The PC's perception service, `perception`** (`perception/perception_service.py`). For each wrist camera frame it
+  reads the task's phase from the Jetson and runs only what that phase needs: the person detector in the region of
+  interest, the gift finder, or the hand tracker. Every position uses the arm's pose when the frame was taken (arrival
+  time minus the calibrated latency, on the Jetson's clock, joints interpolated, forward kinematics on the same model);
+  a frame with no arm reading at its time is dropped. `--save-gift-reference` photographs the empty table from the
+  observe pose for the gift finder. `CameraPersonTrigger` now keeps each frame together with its arrival time
+  (`next_stamped_frame`) and can judge one frame (`person_in_frame`); `JetsonLink` counts accepted and refused
+  messages for the service's status line. Tested frame by frame with synthetic images and a fake link, and over a real
+  localhost link against `hand-handover --hardware.sim-robots --perception pc` (person phase only: 10 messages/s
+  accepted, none refused). Not run with a real camera, a real hand or a real arm.
+- **The hand handover task, `hand-handover`** (`tasks/hand_handover.py`, one arm). The Jetson's side: a state machine
+  that waits for a person in the region of interest, picks the nearest reachable gift (planned online, joint limits
+  checked before it plays), carries it back, re-checks the person, finds the open hand after a 10 cm sideways sweep
+  (so the PC can triangulate it), follows it with `HandFollower` and releases once it has been still. A person who
+  leaves, a hand that never appears or is lost mid-follow all end with the gift put back where it was picked. The
+  handover zone defaults to where the YAM can hold a gift level (x 0.26-0.36 m, z 0.09-0.16 m, measured on the model)
+  and an unreachable zone is refused at startup. Perception comes from `--perception scripted`
+  (`link/scripted_perception.py`, a stand-in for the PC over a real localhost link; refused on a real arm) or `pc`
+  (the perception service, not written yet). Tested on a fake arm through every ending; the full simulated run
+  delivers. Not run on a real arm.
+
 ### Changed
 - **The person detector runs in its own process** (`perception/person_trigger_process.py`). `gift-handover
   --trigger camera` used to read frames and run YOLO in the arm's process, where they shared one GIL with
@@ -63,6 +98,46 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   a second.
 
 ### Added
+- **Tracking the person's open hand from the wrist camera** (`perception/hand_tracker.py`). Groundwork for the hand
+  handover, not yet used by a task. MediaPipe's hand landmarker (`MediaPipeHands`, current tasks API, model file
+  `hand_landmarker.task`) gives 21 landmarks; the rest is geometry: fingers straight in the image means open, and the
+  palm's depth comes from triangulating its five palm landmarks from two camera positions at least 6 cm apart, which
+  also measures this person's palm width (accepted only if the rays meet within 1 cm and the width is 6-11 cm). After
+  that one frame is enough (distance from apparent palm width); before it an 8 cm palm is assumed and the sighting
+  says so. A triangulated palm tipped more than 35 degrees is not flat. The stillness timer runs while the palm stays
+  within 1.5 cm. Tested on synthetic hands (2-view position within 3 mm, width within 2 mm); the adapter was only
+  smoke-tested on blank frames, not on real hands. MediaPipe 0.10.35 pulls in `opencv-contrib-python`; pin it to the
+  repo's OpenCV (4.11.0.86) so the two copies of `cv2` agree.
+- **Finding the gifts from the wrist camera** (`perception/gift_finder.py`). Groundwork for the hand handover, not yet
+  used by a task. No trained detector: a gift is whatever differs (CIE Lab) from a photo of the empty table taken from
+  the same observe pose, inside the pick region. With one camera every gift is taken to be `gift_height` tall; its
+  outline is projected onto both the top-face plane and the table, and the overlap of the two is the footprint, which
+  cancels the bias of the visible side faces (a box 34 degrees off the camera's axis: 0.2 mm, against ~1-2 cm from one
+  plane). Gifts come back nearest to the arm base first, with their yaw and size. Outlines cut by the image edge, too
+  small or too large are ignored; touching gifts merge, so keep them apart. Tested on synthetic images projected
+  through the camera model; not yet on real footage.
+- **Following a hand, one control tick at a time** (`core/hand_follow.py`). Groundwork for the hand handover, not yet
+  used by a task. `HandFollower.step` takes the newest hand target (or none) and returns the next joint command: it
+  clamps the target into a handover-zone box, low-pass filters it, caps the tool's speed (0.12 m/s), solves one
+  warm-started IK step keeping the gift level, and refuses a step past the joint limits (the rig's) or the joint speed
+  limit. Without a fresh target it holds, and after 3 s reports LOST; it reports RELEASE once the hand has been still
+  for 5 s with the gift above it. No I/O, so every rule is tested tick by tick on the real model. One warm-started IK
+  step took 0.06 ms median (0.23 ms worst) on a Mac following a 5 cm circle at 0.1 m/s; not yet timed on the Jetson.
+- **The PC <-> Jetson link and the wrist camera's geometry** (`link/`, `perception/camera_model.py`,
+  `contracts.py`). Groundwork for the hand handover, not yet used by a task. `link/protocol.py` defines versioned
+  pydantic messages; the Jetson serves `portal` (`link/arm_server.py`: arm state out, perception in, refusing
+  invalid, wrong-version, future-dated or out-of-order messages); the PC (`link/perception_client.py`) polls the arm
+  state into a short history, estimates the clock offset from its fastest round trips, and sends only its newest
+  frame. All times are on the Jetson's clock, so the Jetson judges freshness itself. `perception/camera_model.py`
+  turns pixels into rays in the arm base frame (intrinsics, distortion, the camera's pose on the tool), intersects
+  rays with the table plane, triangulates rays from two camera positions, and validates the calibration file.
+  `contracts.py` prints the schemas and validates a calibration file. Contract 1.4.0.
+- **A person region of interest for `gift-handover`, `--roi`** (`perception/roi.py`). The camera trigger counted a
+  person anywhere in the frame, so someone walking past behind the table could start a handover. `--roi` takes a
+  rectangle or polygon in fractions of the image; a person counts when their box's bottom centre is inside and at least
+  `--roi-min-overlap` (0.5) of the box is. YOLO still runs on the whole frame. `--preview` outlines the region. A
+  malformed region, or `--roi` without a camera trigger, is refused before anything starts. First step of the hand
+  handover plan (person in ROI → pick the nearest gift → follow the hand → place it on the palm).
 - **`--yolo-device` for `gift-handover`** (`perception/person_trigger.py`). YOLO ran on the CPU, which on a Jetson can
   starve the arm's 1 kHz control thread: a motor then reports `loss communication` and the control thread dies. `0`
   runs it on the GPU; the default stays `cpu`. A GPU request is refused at startup when PyTorch has no CUDA, instead of

@@ -364,6 +364,19 @@ picks the person detector:
 A person counts after 5 consecutive frames whose box is at least `--min-person-height-fraction` (0.35) of the frame
 height, a proxy for "at the table". `--preview` shows the camera with the boxes (needs a display).
 
+**Region of interest (`--roi`)**: only a person standing in that part of the image counts, so people walking past
+behind or beside the table do not start a handover. Give fractions of the image (0..1, x right, y down): four numbers
+are a rectangle `x0 y0 x1 y1`, six or more are polygon corners `x y x y ...`. A person counts when the bottom centre
+of their box (where they meet the floor, or the table edge that hides their legs) is inside and at least
+`--roi-min-overlap` (0.5) of their box is. YOLO still runs on the whole frame, so a person partly in view is still
+recognised; the region only decides whether they count. Set it with `--preview` on, which outlines the region and
+draws counted people green and the rest orange.
+
+```bash
+# the middle half of the image, top to bottom
+python examples/secret_santa/runner.py gift-handover --trigger camera --detector yolo --roi 0.25 0 0.75 1 --preview
+```
+
 The camera reader and the detector run in **their own process**
 ([perception/person_trigger_process.py](perception/person_trigger_process.py)), never in the arm's: in one process
 they held the GIL often enough to starve the arm's 1 kHz control thread (see the CHANGELOG). Startup waits until the
@@ -410,6 +423,104 @@ The same commands run on the Jetson Orin Nano and on a PC; no flag differs. What
 
 A PC has more cores and a faster CPU, so it has more headroom for the control threads than the Jetson. The detector
 still runs in its own process: the GIL is shared within a process however many cores there are.
+
+### PC and Jetson over Ethernet (the hand handover)
+
+The hand handover splits the work: the **PC** runs the wrist camera, the detectors and every position calculation;
+the **Jetson** runs the arm, the IK and every safety decision. They talk over a direct RJ45 cable, on
+[link/protocol.py](link/protocol.py)'s messages (`portal` on TCP port 11480, described in `docs/CONTRACT.md`). The
+Jetson never waits on the PC: perception older than its limit counts as nothing seen, and the arm holds or backs out.
+
+A direct cable needs no switch: give each end a fixed address on its own subnet. Find each machine's Ethernet
+interface with `ip link` (on the Jetson Orin Nano it is often not `eth0`), then:
+
+```bash
+# on the Jetson
+sudo nmcli connection add type ethernet ifname <interface> con-name robot-link ipv4.method manual ipv4.addresses 192.168.50.2/24
+sudo ufw allow from 192.168.50.1 to any port 11480 proto tcp   # only if ufw is enabled
+# on the PC
+sudo nmcli connection add type ethernet ifname <interface> con-name robot-link ipv4.method manual ipv4.addresses 192.168.50.1/24
+ping 192.168.50.2
+```
+
+Only the PC needs the camera and detector packages; only the Jetson needs the CAN adapters. On the PC:
+
+```bash
+uv pip install ultralytics "mediapipe==0.10.35" "opencv-contrib-python==4.11.0.86"   # contrib at the repo's OpenCV version
+curl -L -o hand_landmarker.task \
+  https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+```
+
+MediaPipe pulls in `opencv-contrib-python`; left unpinned it installs a newer OpenCV whose `cv2` shadows the repo's.
+
+Both machines need this repo installed, since the PC computes the camera's pose from the arm's joints with the same
+model. The wrist camera's calibration file is checked with
+`python examples/secret_santa/contracts.py validate-calibration wrist_camera.yml`.
+
+### The hand handover: `hand-handover` (one arm, in progress)
+
+The arm waits at the look pose for a person in the region of interest, picks the nearest gift it can reach, carries
+it back, checks the person is still there, then finds their open hand and follows it with the gift held level above
+the palm. Once the hand has been still for 5 s it opens the gripper, backs away and returns to the look pose; it
+waits for the region to clear before the next person. If the person leaves, no open hand shows up, or the hand is
+lost mid-follow, the gift goes back where it was picked up. Every pick, put-back and retreat is planned when it is
+needed and checked against the joint limits before it plays; the follow checks every tick.
+
+```bash
+python runner.py hand-handover --dry-run   # plan the fixed paths and check the handover zone is reachable
+python runner.py hand-handover --once      # simulated arm, scripted perception over a real localhost link
+```
+
+The default handover zone, `--follow.zone-min 0.26 -0.12 0.09 --follow.zone-max 0.36 0.12 0.16` (metres, arm base
+frame), is where a YAM can hold the gift level: measured on the model, the top-down grip reaches x <= 0.36 m up to
+16-17 cm above the table, and x <= 0.44 m only below 11 cm. So the person's hand must come within ~36 cm of the
+arm's base: put the arm at the table's edge facing them. A zone the arm cannot reach is refused at startup.
+
+On the real rig the PC runs the perception service and the Jetson the task:
+
+```bash
+# PC, once per setup, with the pick region cleared: photograph the empty table from the observe pose
+python runner.py perception --jetson 192.168.50.2 --calibration wrist_camera.yml --save-gift-reference empty_table.npz
+# PC, then
+python runner.py perception --jetson 192.168.50.2 --calibration wrist_camera.yml --gift-reference empty_table.npz \
+    --detector yolo --roi 0.2 0 0.8 1
+# Jetson
+python runner.py hand-handover --hardware.enabled --perception pc
+```
+
+For the photo, run one handover on the Jetson with the table empty: it finds no gift and returns, and the PC saves
+the frame taken 1 s after the arm reached the observe pose. Retake it when the camera, the table or the light
+changes. The service prints, every 2 s, the phase and how many of its messages the Jetson accepted and refused, with
+the reason for a refusal. The gift finder's pick region (`--gifts.pick-region-min/max`, default x -0.10..0.10,
+y -0.42..-0.18) must cover the task's pick spot (`--task.pick-radius 0.30 --task.pick-bearing-deg -90`): move the two
+together.
+
+Before a real arm: calibrate the wrist camera (next section). The simulated run uses a kinematic arm, so it tests the state
+machine, planning and following, not grasp physics. Rehearse the pair with `--hardware.sim-robots` on the Jetson.
+
+### Calibrating the wrist camera (hand handover)
+
+Positions from a single camera are only as good as its calibration. Do it once per camera mount, and again whenever
+the camera, its mount, its resolution or its lens mode changes:
+
+```bash
+python runner.py print-board --output board.png      # print at 100 %, glue flat on card, measure one square
+# 1. intrinsics, on the PC: camera still, move the board around the whole image (tilted, near, far, corners)
+python runner.py calibrate-intrinsics --camera-source 0 --output wrist_camera_intrinsics.yml
+# 2. camera pose on the tool and latency: the board flat on the table, printed side up, at --board-centre
+python runner.py calibration-moves --hardware.enabled --board-centre 0.26 0.0        # Jetson: ~20 still poses
+python runner.py calibrate-hand-eye --jetson 192.168.50.2 --intrinsics wrist_camera_intrinsics.yml   # PC; Ctrl-C at the end
+python examples/secret_santa/contracts.py validate-calibration wrist_camera.yml
+# 3. on the Jetson, before the first real follow
+python runner.py ik-benchmark
+```
+
+The intrinsics should come out under 1 pixel of reprojection error, and the hand-eye spread (how far the fixed board
+appears to wander when seen from every pose) under 5 mm. The latency is measured from the moves between the poses:
+over ~200 ms, a hand that moves will be followed late, and a UVC camera on the wrist is the fix. If the measured square
+differs from 40 mm, pass `--board.square-metres` to both commands. `calibration-moves --dry-run` lists the poses
+without moving; without `--hardware.enabled` it runs a simulated arm, which `calibrate-hand-eye` can connect to (it
+will see no board).
 
 ### Wrist-camera frames of a run
 

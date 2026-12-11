@@ -1,0 +1,162 @@
+"""The hand handover's state machine end to end, on a fake arm with scripted perception: where the gripper opens, and
+how each way of ending puts the gift somewhere sensible. No CAN bus, camera or network."""
+
+import time
+from dataclasses import replace
+from typing import List, Optional
+
+import numpy as np
+import pytest
+from core.hand_follow import FollowConfig
+from link.arm_server import PerceptionInbox, StateBoard
+from link.protocol import Phase
+from link.scripted_perception import PerceptionScript, ScriptedPerception
+from tasks.hand_handover import (
+    GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION,
+    Args,
+    FixedPlans,
+    HandHandover,
+    default_script,
+    plan_fixed,
+)
+
+OPEN_THRESHOLD = 0.5
+
+
+class RecordingRobot:
+    """Goes exactly where it is told and remembers every command."""
+
+    def __init__(self, start: np.ndarray) -> None:
+        self.position = np.array(start, float)
+        self.commands: List[np.ndarray] = []
+
+    def command_joint_pos(self, command: np.ndarray) -> None:
+        self.position = np.array(command, float)
+        self.commands.append(self.position.copy())
+
+    def get_joint_pos(self) -> np.ndarray:
+        return self.position.copy()
+
+
+def fast_args() -> Args:
+    args = Args(once=True, settle_seconds=0.0, person_confirm_seconds=0.02, person_return_seconds=0.3,
+                find_gifts_timeout_seconds=0.5, find_hand_timeout_seconds=0.5)  # fmt: skip
+    args.follow = replace(args.follow, still_seconds_to_release=0.3, give_up_after_seconds=0.2)
+    return args
+
+
+@pytest.fixture(scope="module")
+def plans() -> FixedPlans:
+    return plan_fixed(fast_args())
+
+
+def run_handover(
+    plans: FixedPlans, monkeypatch: pytest.MonkeyPatch, script: PerceptionScript, args: Optional[Args] = None,
+    silence_from_phase: Optional[Phase] = None,
+) -> tuple:  # fmt: skip
+    """Run one handover. Every time the task (or the player) sleeps, the scripted PC sends one fresh message, so the
+    run takes real time only where the script does. ``silence_from_phase``: the PC goes quiet once it is reached."""
+    args = args or fast_args()
+    robot = RecordingRobot(np.append(plans.park_joint_positions, args.task.open_gripper))
+    inbox, board = PerceptionInbox(), StateBoard(robot.get_joint_pos)
+    perception = ScriptedPerception(script, board.state, lambda message: inbox.receive(message.model_dump_json()),
+                                    lambda pc_time: pc_time)  # fmt: skip
+    silenced = {"now": False}
+
+    def pump(seconds: float) -> None:
+        if silence_from_phase is not None and board.phase == silence_from_phase:
+            silenced["now"] = True
+        if not silenced["now"]:
+            message = perception.message_now()
+            if message is not None:
+                inbox.receive(message.model_dump_json())
+        if seconds > 0.005:
+            real_sleep(0.002)  # lets real time pass where the script needs it, without waiting out every plan
+
+    real_sleep = time.sleep
+    monkeypatch.setattr(time, "sleep", pump)
+    handover = HandHandover(args, plans, robot, inbox, board)
+    outcome = handover.handover_once()
+    return outcome, robot, handover
+
+
+def quick_script(args: Args, **changes: object) -> PerceptionScript:
+    return replace(default_script(args), person_arrival_seconds=0.0, hand_travel_seconds=0.2, **changes)
+
+
+def gripper_openings(robot: RecordingRobot) -> List[int]:
+    """Indices of the commands where the gripper went from closed to open."""
+    gripper = np.array([command[6] for command in robot.commands])
+    return [index for index in range(1, len(gripper)) if gripper[index] > OPEN_THRESHOLD >= gripper[index - 1]]
+
+
+def test_the_gift_is_released_just_above_the_resting_palm(plans: FixedPlans, monkeypatch: pytest.MonkeyPatch) -> None:
+    args = fast_args()
+    script = quick_script(args)
+    outcome, robot, handover = run_handover(plans, monkeypatch, script)
+    assert outcome == "delivered"
+    first_open_after_pick = gripper_openings(robot)[0]  # the pick closes; this is the first opening after it
+    tool = plans.planner.fk(robot.commands[first_open_after_pick][:6])[:3, 3]
+    gift_height = script.gifts[0].position[2] - args.task.table_z
+    expected = np.array(script.hand_rest) + [
+        0,
+        0,
+        GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION * gift_height + args.hand_hover_clearance,
+    ]
+    assert np.linalg.norm(tool - expected) < 0.01, (
+        f"released at {np.round(tool, 3)}, palm target {np.round(expected, 3)}"
+    )
+    assert handover.phases_visited[:3] == [Phase.WAIT_FOR_PERSON, Phase.FIND_GIFTS, Phase.IDLE]
+    assert Phase.FOLLOW_HAND in handover.phases_visited
+    assert np.allclose(robot.commands[-1][:6], plans.park_joint_positions, atol=1e-6), "back at the look pose"
+
+
+def test_a_person_who_walked_away_gets_their_gift_put_back(plans: FixedPlans, monkeypatch: pytest.MonkeyPatch) -> None:
+    args = fast_args()
+    script = quick_script(args)
+    outcome, robot, _ = run_handover(plans, monkeypatch, script, silence_from_phase=Phase.CHECK_PERSON)
+    assert outcome == "person_left"
+    release = gripper_openings(robot)[0]
+    tool = plans.planner.fk(robot.commands[release][:6])[:3, 3]
+    gift = script.gifts[0]
+    assert np.hypot(tool[0] - gift.position[0], tool[1] - gift.position[1]) < 0.005, "set down where it was picked"
+
+
+def test_no_open_hand_means_the_gift_goes_back(plans: FixedPlans, monkeypatch: pytest.MonkeyPatch) -> None:
+    outcome, robot, _ = run_handover(plans, monkeypatch, quick_script(fast_args()), silence_from_phase=Phase.FIND_HAND)
+    assert outcome == "no_hand"
+    assert len(gripper_openings(robot)) == 1
+
+
+def test_a_hand_lost_mid_follow_ends_with_the_gift_put_back(
+    plans: FixedPlans, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outcome, robot, _ = run_handover(
+        plans, monkeypatch, quick_script(fast_args()), silence_from_phase=Phase.FOLLOW_HAND
+    )
+    assert outcome == "hand_lost"
+    release = gripper_openings(robot)[0]
+    tool = plans.planner.fk(robot.commands[release][:6])[:3, 3]
+    gift = quick_script(fast_args()).gifts[0]
+    assert np.hypot(tool[0] - gift.position[0], tool[1] - gift.position[1]) < 0.005
+
+
+def test_an_empty_table_sends_the_arm_back_to_look(plans: FixedPlans, monkeypatch: pytest.MonkeyPatch) -> None:
+    outcome, robot, _ = run_handover(plans, monkeypatch, quick_script(fast_args(), gifts=[]))
+    assert outcome == "no_gifts"
+    assert gripper_openings(robot) == [] and all(command[6] > OPEN_THRESHOLD for command in robot.commands)
+
+
+def test_a_zone_out_of_reach_is_refused_at_startup() -> None:
+    args = fast_args()
+    args.follow = FollowConfig(zone_min=(0.40, -0.12, 0.12), zone_max=(0.48, 0.12, 0.18))
+    with pytest.raises(SystemExit):
+        plan_fixed(args)
+
+
+def test_scripted_perception_cannot_drive_a_real_arm() -> None:
+    from core.dual_hardware import HardwareOptions
+    from tasks.hand_handover import run
+
+    with pytest.raises(SystemExit, match="--perception pc"):
+        run(Args(hardware=HardwareOptions(enabled=True)))

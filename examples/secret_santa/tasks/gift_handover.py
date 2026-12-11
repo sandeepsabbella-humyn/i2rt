@@ -41,6 +41,7 @@ from core.station import ArmStation
 from perception.gopro import GoProStream
 from perception.person_trigger import EnterTrigger
 from perception.person_trigger_process import PersonTriggerProcess
+from perception.roi import RegionOfInterest, parse_roi
 from perception.sim_camera import SimCamera, SimPersonOracle, SimWaitForPerson, WristInset
 from scipy.spatial.transform import Rotation
 
@@ -321,6 +322,13 @@ class Args(CommonArgs):
     otherwise. On the GPU the CPU stays free for the arm's control thread."""
     min_person_height_fraction: float = 0.35
     """A person counts only when their box is at least this fraction of the frame height."""
+    roi: Optional[Tuple[float, ...]] = None
+    """With --trigger camera: the region of the image a person must stand in, as fractions of the image (0..1, x right,
+    y down). Four numbers are a rectangle ``x0 y0 x1 y1``; six or more are polygon corners ``x y x y ...``. A person
+    counts when their box's bottom centre is inside and at least --roi-min-overlap of the box is. None: the whole
+    frame."""
+    roi_min_overlap: float = 0.5
+    """With --roi: the fraction of a person's box that must lie inside the region."""
     preview: bool = False
     """Show the camera with detection boxes in a window (needs a display)."""
     snaps: Optional[str] = None
@@ -653,6 +661,11 @@ def plan_handover(args: Args) -> Tuple[IKPlanner, np.ndarray, PlannedTrajectory]
 def _build_trigger(args: Args, gopro: Optional[GoProStream]) -> Optional[object]:
     if args.trigger == "camera":
         source: Union[int, str] = int(args.camera_source) if args.camera_source.isdigit() else args.camera_source
+        if args.roi is not None:
+            try:
+                RegionOfInterest(parse_roi(args.roi), args.roi_min_overlap)
+            except ValueError as error:
+                raise SystemExit(str(error)) from None
         print("starting the person detector in its own process ...", flush=True)
         return PersonTriggerProcess(
             source=source,
@@ -663,6 +676,8 @@ def _build_trigger(args: Args, gopro: Optional[GoProStream]) -> Optional[object]
             yolo_device=args.yolo_device,
             preview=args.preview,
             frame_size=gopro.frame_size if gopro is not None else DEFAULT_FRAME_SIZE,
+            roi=args.roi,
+            roi_min_overlap=args.roi_min_overlap,
         )
     if args.trigger == "enter":
         return EnterTrigger()
@@ -766,6 +781,8 @@ def _print_plan_check(contact_monitor: ContactMonitor) -> None:
 def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
     logging.basicConfig(level=logging.WARNING)
     check_flag_combinations(args, arm_count=1)
+    if args.roi is not None and args.trigger != "camera" and not args.gopro:
+        raise SystemExit("--roi needs --trigger camera (or --gopro): it filters the camera's person detections")
     args = apply_scene(args)
     gripper = GripperType(args.gripper)
     planner, park_joint_positions, trajectory = plan_for_scene(args)
