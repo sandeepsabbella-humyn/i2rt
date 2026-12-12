@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from core.hand_follow import FollowConfig
 from link.arm_server import PerceptionInbox, StateBoard
-from link.protocol import Phase
+from link.protocol import HandSighting, Phase
 from link.scripted_perception import PerceptionScript, ScriptedPerception
 from tasks.hand_handover import (
     GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION,
@@ -41,7 +41,7 @@ class RecordingRobot:
 def fast_args() -> Args:
     args = Args(once=True, settle_seconds=0.0, person_confirm_seconds=0.02, person_return_seconds=0.3,
                 find_gifts_timeout_seconds=0.5, find_hand_timeout_seconds=0.5)  # fmt: skip
-    args.follow = replace(args.follow, still_seconds_to_release=0.3, give_up_after_seconds=0.2)
+    args.follow = replace(args.follow, still_seconds_to_place=0.3, give_up_after_seconds=0.2)
     return args
 
 
@@ -160,3 +160,64 @@ def test_scripted_perception_cannot_drive_a_real_arm() -> None:
 
     with pytest.raises(SystemExit, match="--perception pc"):
         run(Args(hardware=HardwareOptions(enabled=True)))
+
+
+def palm_sighting(position: np.ndarray, depth_source: str = "triangulated") -> HandSighting:
+    return HandSighting(palm_position=tuple(position), palm_normal=(0.0, 0.0, 1.0), is_flat_open=True,
+                        palm_width_metres=0.085, depth_source=depth_source, still_for_seconds=5.0, confidence=0.9)  # fmt: skip
+
+
+def follow_height_joints(plans: FixedPlans, args: Args, palm: np.ndarray, gift_height: float) -> np.ndarray:
+    above = palm + [0, 0, GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION * gift_height + args.follow_gap_metres]
+    joints = plans.planner.solve(
+        above, plans.planner.fk(plans.watch_joint_positions)[:3, :3], plans.watch_joint_positions
+    )
+    assert joints is not None
+    return joints
+
+
+def test_the_gift_is_lowered_onto_the_palm_no_faster_than_the_place_speed(plans: FixedPlans) -> None:
+    args = fast_args()
+    gift = default_script(args).gifts[0]
+    gift_height = gift.position[2] - args.task.table_z
+    palm = np.array([0.29, 0.0, 0.04])
+    handover = HandHandover(
+        args, plans, RecordingRobot(np.zeros(7)), PerceptionInbox(), StateBoard(lambda: np.zeros(7))
+    )
+    place = handover.plan_place(follow_height_joints(plans, args, palm, gift_height), palm, gift)
+    assert place is not None
+    tool = np.array([plans.planner.fk(row[:6])[:3, 3] for row in place.joint_positions])
+    speeds = np.linalg.norm(np.diff(tool, axis=0), axis=1) / place.timestep_seconds
+    assert speeds.max() <= args.place_speed * 1.05, f"peak {speeds.max():.3f} m/s"
+    expected = palm + [0, 0, GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION * gift_height + args.hand_hover_clearance]
+    assert np.linalg.norm(tool[-1] - expected) < 0.005
+    assert place.joint_positions[-1, 6] > OPEN_THRESHOLD, "released at the end"
+
+
+@pytest.mark.parametrize(
+    ("sightings", "expected"),
+    [
+        ([], "no_palm_depth"),
+        ([np.array([0.29, 0.0, 0.04])] * 3, "no_palm_depth"),
+        ([np.array([0.29, 0.0, 0.04]), np.array([0.29, 0.04, 0.04])], "hand_moved"),
+    ],
+)
+def test_a_palm_that_is_guessed_or_moving_is_not_placed_on(plans: FixedPlans, sightings: list, expected: str) -> None:
+    args = fast_args()
+    gift = default_script(args).gifts[0]
+    joints = follow_height_joints(plans, args, np.array([0.29, 0.0, 0.04]), gift.position[2] - args.task.table_z)
+    depth = "assumed_palm_width" if len(sightings) == 3 else "triangulated"
+    handover = HandHandover(
+        args, plans, RecordingRobot(np.zeros(7)), PerceptionInbox(), StateBoard(lambda: np.zeros(7))
+    )
+    outcome, after = handover._place(joints, [palm_sighting(palm, depth) for palm in sightings], gift)
+    assert outcome == expected
+    assert np.array_equal(after, joints), "the arm stays where it was"
+
+
+def test_a_palm_held_too_high_to_place_on_is_not_followed(plans: FixedPlans, monkeypatch: pytest.MonkeyPatch) -> None:
+    args = fast_args()
+    script = quick_script(args)
+    high = (script.hand_rest[0], script.hand_rest[1], args.follow.zone_max[2])
+    outcome, _, _ = run_handover(plans, monkeypatch, replace(script, hand_start=high, hand_rest=high))
+    assert outcome == "hand_lost"

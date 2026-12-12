@@ -6,6 +6,18 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **hand-handover follows the hand high and lowers the gift only once the hand is still.** The demo's gift is now an
+  8 x 8 x 7 cm box (`GIFT_SIZE_METRES`; `gift-handover` keeps its own). Held 3 cm above a palm, a box that size hides
+  most of the palm from the wrist camera, which sits on the gripper's side and looks back across it. The arm now
+  follows with the gift's bottom `--follow-gap-metres` (0.10) above the palm, in a narrower, higher zone (x 0.26-0.32,
+  z 0.09-0.18: a level grip reaches z 0.20 only up to x 0.28). When the palm has been still for 5 s
+  (`--follow.still-seconds-to-place`, was `still-seconds-to-release`; `FollowStatus.RELEASE` is now `PLACE`) the
+  arm lowers the gift straight down onto the mean palm position of that window at `--place-speed` (0.05 m/s peak),
+  opens at `--hand-hover-clearance` above it, and retreats. It does not lower when the palm's distance was only
+  guessed from an average width (`no_palm_depth`), when the palm moved more than
+  `--place-max-palm-spread-metres` (`hand_moved`), or when the descent cannot be planned (`unreachable_palm`); the
+  gift goes back. A palm too high to place on (above the zone's top less the gift and the clearance, z 0.122 m) is
+  not followed.
 - **The perception service has one preview window for the whole hand handover, and processes 15 frames a second.**
   `perception --preview` used to show the person trigger's window, which ran the person detector on every frame
   even while the arm looked for or followed the hand, and drew nothing for the gifts or the hand. The service now

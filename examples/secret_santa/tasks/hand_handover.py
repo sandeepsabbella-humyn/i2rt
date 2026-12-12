@@ -39,7 +39,7 @@ from core.joint_limits import model_joint_limits, rig_joint_limits
 from core.planning import IKPlanner, PlannedTrajectory, Waypoint
 from link.arm_server import ArmLinkServer, PerceptionInbox, StateBoard
 from link.perception_client import JetsonLink
-from link.protocol import DEFAULT_PORT, GiftSighting, PerceptionMessage, Phase
+from link.protocol import DEFAULT_PORT, GiftSighting, HandSighting, PerceptionMessage, Phase
 from link.scripted_perception import PerceptionScript, ScriptedPerception
 from perception.camera_model import WristCameraCalibration
 
@@ -62,13 +62,22 @@ GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION = 0.4
 WRIST_RAMP_SECONDS = 1.5
 RETREAT_OFFSET = np.array([-0.08, 0.0, 0.02])
 """After the release (or a lost hand) the gripper backs 8 cm toward the arm and 2 cm up, away from the hand."""
+MINIMUM_JERK_PEAK_TO_AVERAGE_SPEED = 1.875
+"""A planned move follows the minimum-jerk curve, whose peak speed is 1.875 times its average."""
+GIFT_SIZE_METRES = (0.08, 0.08, 0.07)
+"""The demo's gift: a kraft-wrapped box with a ribbon. The linear_4310's pads open to 94 mm, 7 mm spare a side."""
 
 
 def default_follow_config() -> FollowConfig:
     """A zone in front of the arm where the YAM can hold the gift level (top-down): measured on the model, that grip
-    reaches x <= 0.36 m up to z = 0.17 m and x <= 0.44 m up to z = 0.11 m. The person's hand has to come this close
-    to the arm's base, so place the arm at the table's edge facing the person."""
-    return FollowConfig(zone_min=(0.26, -0.12, 0.09), zone_max=(0.36, 0.12, 0.16))
+    reaches x <= 0.28 m up to z = 0.20 m and x <= 0.36 m up to z = 0.17 m. The zone is narrow and high so the gift can
+    be held well above the palm while the arm follows it. The person's hand has to come this close to the arm's base,
+    so place the arm at the table's edge facing the person."""
+    return FollowConfig(zone_min=(0.26, -0.12, 0.09), zone_max=(0.32, 0.12, 0.18))
+
+
+def hand_handover_task() -> TaskConfig:
+    return replace(TaskConfig(), gift_size=GIFT_SIZE_METRES)
 
 
 def _sleep(seconds: float) -> None:
@@ -86,7 +95,7 @@ class LinkOptions:
 
 @dataclass
 class Args(CommonArgs):
-    task: TaskConfig = field(default_factory=TaskConfig)
+    task: TaskConfig = field(default_factory=hand_handover_task)
     """The look pose, the table, the observe pose and the gripper (shared with gift-handover)."""
     follow: FollowConfig = field(default_factory=default_follow_config)
     link: LinkOptions = field(default_factory=LinkOptions)
@@ -105,8 +114,16 @@ class Args(CommonArgs):
     find_hand_timeout_seconds: float = 20.0
     settle_seconds: float = 0.5
     """After arriving at a pose, ignore frames this long (the camera is still shaking)."""
+    follow_gap_metres: float = 0.10
+    """Gap between the gift's bottom and the palm while following, metres. A held gift hides the palm from the wrist
+    camera when it is close, so the arm follows from this high and lowers the gift only once the hand is still."""
     hand_hover_clearance: float = 0.03
-    """Gap between the gift's bottom and the palm while following, metres. The gift drops this far on release."""
+    """Gap between the gift's bottom and the palm when the gripper opens, metres. The gift drops this far."""
+    place_speed: float = 0.05
+    """Fastest the gift moves while it is lowered onto the still palm, m/s (the camera cannot see it then)."""
+    place_max_palm_spread_metres: float = 0.015
+    """The palm positions seen while the hand was still must lie within this of their mean, or the gift is not
+    lowered."""
     sweep_metres: float = 0.10
     """Sideways sweep at the watch pose, so the PC sees the palm from two camera positions."""
     clear_seconds: float = 2.0
@@ -130,6 +147,8 @@ class FixedPlans:
     sweep: PlannedTrajectory
     waiting_joint_positions: np.ndarray
     """The look pose with the wrist bent back so the camera looks ahead: where the arm starts and waits."""
+    place_planner: IKPlanner
+    """Plans the blind descent onto the palm, at ``--place-speed`` at most."""
 
     @property
     def observe_joint_positions(self) -> np.ndarray:
@@ -242,7 +261,12 @@ def plan_fixed(args: Args) -> FixedPlans:
     failures = check_plan_joint_limits(
         args,
         planner.xml_path,
-        [to_observe.joint_positions, to_watch.joint_positions, sweep.joint_positions, waiting_joint_positions[None, :]],
+        [
+            to_observe.joint_positions,
+            to_watch.joint_positions,
+            sweep.joint_positions,
+            waiting_joint_positions[None, :],
+        ],
         [to_observe.labels, to_watch.labels, sweep.labels, ["waiting"]],
         ["to observe: ", "to watch: ", "sweep: ", "waiting pose: "],
         to_observe.timestep_seconds,
@@ -256,7 +280,12 @@ def plan_fixed(args: Args) -> FixedPlans:
         for failure in failures:
             print("  PLAN REJECTED:", failure)
         raise SystemExit(1)
-    return FixedPlans(planner, park_joint_positions, to_observe, to_watch, sweep, waiting_joint_positions)
+    place_planner = IKPlanner(
+        profile, replace(args.planner, lin_speed=args.place_speed / MINIMUM_JERK_PEAK_TO_AVERAGE_SPEED)
+    )
+    return FixedPlans(
+        planner, park_joint_positions, to_observe, to_watch, sweep, waiting_joint_positions, place_planner
+    )
 
 
 def _unreachable_zone_corners(
@@ -313,11 +342,13 @@ class HandHandover:
     def _straighten_wrist(self, gripper: float) -> None:
         ramp_to(self.robot, np.append(self._park, gripper), WRIST_RAMP_SECONDS)
 
-    def _plan_checked(self, waypoints: List[Waypoint], start: np.ndarray, name: str) -> Optional[PlannedTrajectory]:
+    def _plan_checked(
+        self, waypoints: List[Waypoint], start: np.ndarray, name: str, planner: Optional[IKPlanner] = None
+    ) -> Optional[PlannedTrajectory]:
         """Plan now and check against the joint limits; None (with the reason printed) if either fails."""
         task = self.args.task
         try:
-            trajectory = self.plans.planner.plan(waypoints, start, task.table_z + task.table_clearance)
+            trajectory = (planner or self.plans.planner).plan(waypoints, start, task.table_z + task.table_clearance)
         except ValueError as error:
             print(f"  cannot plan {name}: {error}")
             return None
@@ -376,6 +407,22 @@ class HandHandover:
                      joint_positions=self._park),
         ]  # fmt: skip
         return self._plan_checked(waypoints, np.append(joint_positions, gripper), "retreat")
+
+    def plan_place(
+        self, joint_positions: np.ndarray, palm: np.ndarray, gift: GiftSighting
+    ) -> Optional[PlannedTrajectory]:
+        """Straight down from the follow height onto the palm, slowly, then open the gripper there."""
+        here = self.plans.planner.fk(joint_positions)
+        place = palm + UP * self._gift_bottom_below_grasp(gift) + UP * self.args.hand_hover_clearance
+        waypoints = [
+            Waypoint("over_hand", here[:3, 3], here[:3, :3], self._hold),
+            Waypoint("on_palm", place, here[:3, :3], self._hold),
+            Waypoint("release", place, here[:3, :3], self._open, self.args.task.dwell_seconds),
+        ]
+        return self._plan_checked(waypoints, np.append(joint_positions, self._hold), "place", self.plans.place_planner)
+
+    def _gift_bottom_below_grasp(self, gift: GiftSighting) -> float:
+        return GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION * (gift.position[2] - self.args.task.table_z)
 
     def _grasp_point(self, gift: GiftSighting) -> np.ndarray:
         gift_height = gift.position[2] - self.args.task.table_z
@@ -438,7 +485,7 @@ class HandHandover:
     # --- the handover -------------------------------------------------------------------------------------------
     def handover_once(self) -> str:
         """One person, start to finish. Returns how it ended: delivered, no_gifts, unreachable, person_left, no_hand,
-        hand_lost."""
+        hand_lost, or, when the still hand could not be placed on, no_palm_depth, hand_moved or unreachable_palm."""
         self._to_waiting_pose(self._open)
         if self.args.skip_person_wait:
             print("--skip-person-wait: not waiting for a person", flush=True)
@@ -495,19 +542,40 @@ class HandHandover:
             return "no_hand"
 
         print("open hand -> following it")
-        status, joint_positions = self._follow_hand(gift)
-        gripper = self._open if status == FollowStatus.RELEASE else self._hold
+        status, joint_positions, still_palms = self._follow_hand(gift)
+        outcome = "hand_lost"
+        if status == FollowStatus.PLACE:
+            outcome, joint_positions = self._place(joint_positions, still_palms, gift)
+        gripper = self._open if outcome == "delivered" else self._hold
         retreat = self.plan_retreat(joint_positions, gripper)
         if retreat is not None:
             self._play(retreat)
         else:
             ramp_to(self.robot, np.append(self._park, gripper), PARK_RAMP_SECONDS)
-        if status != FollowStatus.RELEASE:
-            print("lost the hand: putting the gift back")
+        if outcome != "delivered":
+            print(f"{outcome.replace('_', ' ')}: putting the gift back")
             self._put_back(gift)
-            return "hand_lost"
+            return outcome
         print("delivered")
         return "delivered"
+
+    def _place(self, joint_positions: np.ndarray, still_palms: List[HandSighting], gift: GiftSighting) -> tuple:
+        """Lower the gift onto the palm the camera saw while the hand was still. Returns (outcome, the arm's joints)."""
+        if not still_palms or any(palm.depth_source == "assumed_palm_width" for palm in still_palms):
+            print("  not lowering: the palm's distance was only guessed from an average palm width")
+            return "no_palm_depth", joint_positions
+        positions = np.array([palm.palm_position for palm in still_palms])
+        palm = positions.mean(axis=0)
+        spread = float(np.max(np.linalg.norm(positions - palm, axis=1)))
+        if spread > self.args.place_max_palm_spread_metres:
+            print(f"  not lowering: the palm moved {spread * 100:.1f} cm while it was meant to be still")
+            return "hand_moved", joint_positions
+        place = self.plan_place(joint_positions, palm, gift)
+        if place is None:
+            return "unreachable_palm", joint_positions
+        print("hand still -> lowering the gift onto it")
+        self._play(place)
+        return "delivered", place.joint_positions[-1, :6].copy()
 
     def _put_back(self, gift: GiftSighting) -> None:
         self._set_phase(Phase.IDLE)
@@ -518,7 +586,8 @@ class HandHandover:
         self._play(put_back)
 
     def _follow_hand(self, gift: GiftSighting) -> tuple:
-        """Follow until release or lost; returns the final status and the arm's joints then."""
+        """Follow until the hand is still under the gift (PLACE) or lost. Returns the final status, the arm's joints
+        then, and the hand sightings of the still window (for PLACE)."""
         args, task = self.args, self.args.task
         timestep_seconds = 1.0 / args.planner.control_hz
         start = np.asarray(self.robot.get_joint_pos(), float)[:6]
@@ -526,14 +595,25 @@ class HandHandover:
             self.plans.planner, start, self._rig_limits, args.planner.max_joint_speed, timestep_seconds, args.follow,
             task.table_z + task.table_clearance,
         )  # fmt: skip
-        gift_height = gift.position[2] - task.table_z
-        hover = UP * (GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION * gift_height + args.hand_hover_clearance)
+        hover = UP * (self._gift_bottom_below_grasp(gift) + args.follow_gap_metres)
         self._set_phase(Phase.FOLLOW_HAND)
         lagging_ticks = 0
         next_tick = self._clock()
+        sightings: List[tuple] = []  # (frame time, hand), one per message
+        last_sequence = -1
+        warned_too_high = False
         while True:
             message = self._latest(Phase.FOLLOW_HAND, newer_than=-np.inf, max_age=args.follow.stale_after_seconds)
             hand = message.hand if message is not None else None
+            if message is not None and hand is not None and message.sequence != last_sequence:
+                sightings.append((message.frame_time_jetson_seconds, hand))
+                last_sequence = message.sequence
+            highest_palm = args.follow.zone_max[2] - self._gift_bottom_below_grasp(gift) - args.hand_hover_clearance
+            if hand is not None and hand.palm_position[2] > highest_palm:
+                if not warned_too_high:
+                    print(f"  holding: the palm is above z={highest_palm:.2f} m, too high to place the gift on")
+                    warned_too_high = True
+                hand = None
             if hand is not None and hand.is_flat_open:
                 target = np.array(hand.palm_position) + hover
                 age = self._clock() - message.frame_time_jetson_seconds  # type: ignore[union-attr]
@@ -551,14 +631,13 @@ class HandHandover:
             )
             if lagging_ticks >= args.hardware.stall_ticks:
                 raise ArmStalled("a joint is not following the hand-follow commands")
-            if step.status == FollowStatus.RELEASE:
-                print("hand still -> releasing")
-                for _ in range(max(int(task.dwell_seconds / timestep_seconds), 1)):
-                    self.robot.command_joint_pos(np.append(step.joint_command, self._open))
-                    self._sleep(timestep_seconds)
-                return step.status, step.joint_command
+            if step.status == FollowStatus.PLACE:
+                newest = sightings[-1][0]
+                still_seconds = args.follow.still_seconds_to_place
+                still = [hand for time, hand in sightings if time >= newest - still_seconds and hand.is_flat_open]
+                return step.status, step.joint_command, still
             if step.status == FollowStatus.LOST:
-                return step.status, step.joint_command
+                return step.status, step.joint_command, []
             next_tick += timestep_seconds
             self._sleep(max(0.0, next_tick - self._clock()))
 
@@ -615,12 +694,13 @@ def default_script(args: Args) -> PerceptionScript:
                         task.pick_radius * np.sin(np.radians(task.pick_bearing_deg))])  # fmt: skip
     gifts = [
         GiftSighting(position=(float(nominal[0] + 0.03), float(nominal[1] + 0.02), top), yaw_radians=0.2,
-                     size_metres=(0.06, 0.04)),
-        GiftSighting(position=(float(nominal[0] - 0.05), float(nominal[1] - 0.04), top), yaw_radians=-0.4,
-                     size_metres=(0.06, 0.04)),
+                     size_metres=task.gift_size[:2]),
+        GiftSighting(position=(float(nominal[0] - 0.06), float(nominal[1] - 0.06), top), yaw_radians=-0.4,
+                     size_metres=task.gift_size[:2]),
     ]  # fmt: skip
     centre = watch_xyz(args.follow)
-    palm_height = args.follow.zone_min[2] - 0.01
+    following_height = GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION * task.gift_size[2] + args.follow_gap_metres
+    palm_height = args.follow.zone_max[2] - following_height - 0.005
     return PerceptionScript(
         gifts=gifts,
         hand_start=(float(centre[0] - 0.03), float(centre[1] + 0.05), palm_height),

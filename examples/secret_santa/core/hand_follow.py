@@ -13,7 +13,8 @@ joint command. It does no I/O and never sleeps: the task calls it at ``control_h
    the follow (the gift stays level).
 5. **Check** the solution against the joint limits (the rig's, which may be narrower than the model's) and the joint
    speed limit. Anything that fails holds the last command, with the reason as the status.
-6. **Release** once the hand has been still for ``still_seconds_to_release`` and the arm has arrived above it.
+6. **Place** once the hand has been still for ``still_seconds_to_place`` and the arm has arrived above it: the task
+   then lowers the gift onto the palm without the camera (a held gift hides the palm) and releases it.
 
 Positions are metres in the arm base frame; the target is where ``grasp_site`` should go (the task adds the hover
 height above the palm).
@@ -34,8 +35,8 @@ class FollowStatus(enum.Enum):
     """No fresh target this tick; the arm stays where it is."""
     REFUSED = "refused"
     """The next step would break a limit or has no IK solution; the arm stays where it is."""
-    RELEASE = "release"
-    """The hand has been still long enough with the gift above it: open the gripper."""
+    PLACE = "place"
+    """The hand has been still long enough with the gift above it: lower the gift onto it."""
     LOST = "lost"
     """No usable target for too long: give up and back out."""
 
@@ -54,8 +55,8 @@ class FollowConfig:
     """A target older than this counts as no target."""
     give_up_after_seconds: float = 3.0
     """Without a usable target for this long, the follow ends as LOST."""
-    still_seconds_to_release: float = 5.0
-    """The hand must be still this long before the gripper opens."""
+    still_seconds_to_place: float = 5.0
+    """The hand must be still this long before the gift is lowered onto it."""
     arrived_within_metres: float = 0.01
     """The tool counts as above the hand when this close to the target."""
 
@@ -139,6 +140,6 @@ class HandFollower:
         self._tool_position = next_position
         self._seconds_without_target = 0.0
         has_arrived = float(np.linalg.norm(clamped - self._tool_position)) <= self._config.arrived_within_metres
-        if has_arrived and hand_still_seconds >= self._config.still_seconds_to_release:
-            return FollowStep(self._command.copy(), FollowStatus.RELEASE)
+        if has_arrived and hand_still_seconds >= self._config.still_seconds_to_place:
+            return FollowStep(self._command.copy(), FollowStatus.PLACE)
         return FollowStep(self._command.copy(), FollowStatus.FOLLOWING)

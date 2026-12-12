@@ -80,7 +80,7 @@ def test_the_gripper_opens_only_after_five_still_seconds_with_the_gift_above_the
     for _ in range(100):
         follower.step(target, hand_still_seconds=1.0)
     assert follower.step(target, hand_still_seconds=4.9).status == FollowStatus.FOLLOWING
-    assert follower.step(target, hand_still_seconds=5.0).status == FollowStatus.RELEASE
+    assert follower.step(target, hand_still_seconds=5.0).status == FollowStatus.PLACE
 
 
 def test_a_step_past_the_rig_joint_limit_is_refused(planner: IKPlanner) -> None:
