@@ -101,7 +101,8 @@ left|right` (every position flag is given for the right arm, at -y of the pair; 
 and picks from +70 deg instead of -70; the default link port is 11480 left, 11481 right), `--start-from` and its own
 timings), and `two-arm-handover` (both arms, one `hand-handover` process each: `hand-handover`'s flags for both, plus
 `--left.calibration`, `--right.calibration`, `--left.joint1-range-deg`, `--right.joint1-range-deg`;
-`--hardware.channels` names the left arm's channel first, default `can0 can1`; on real arms one Enter starts both;
+`--hardware.channels` names the left arm's channel first, default `can0 can1`; `--start-from enter`, the default on
+real arms, asks Enter once and starts both, `ui` leaves starting to the browser UI, `auto` starts at once;
 exit code the worse arm's). All share `CommonArgs`; `sim-viewer` (`--jetson`, `--arms`, `--frames-dir`,
 `--seconds`: both arms in MuJoCo's viewer, posed from the joints their Jetson processes report, `mjpython` on macOS)
 and `arm-console` (the browser UI without cameras) only read the link and move nothing

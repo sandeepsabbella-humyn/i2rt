@@ -6,6 +6,13 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **RUNBOOK.md: the hand handover on the real arms, step by step.** One-time setup (both machines, the PC's
+  packages, the cable, CAN names, joint-1 range, calibration import, empty-table photos), rehearsal, the first real run
+  (one arm, then two, at a third of the speed), driving it from the browser UI and from the terminal (including a
+  one-line run-control command), `sim-viewer`, what to measure, and what each error message means.
+- **`two-arm-handover --start-from enter` waits for Enter on the launcher.** The arms' processes have no terminal, so
+  `enter` now means the launcher's one Enter for both, as the default on real arms already did; before, it left both
+  arms waiting for the browser's Start.
 - **The pick region follows the arm.** `perception`'s default gift pick region moves to x 0.00..0.20,
   y -0.40..-0.16, around the right arm's new -70 deg pick spot (the old region, for -90 deg, missed it by 3 mm), and
   `for_camera` mirrors it for the left arm. The README covers the two arms, the browser UI, the CPU budget and

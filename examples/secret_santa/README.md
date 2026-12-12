@@ -464,6 +464,9 @@ model. The wrist camera's calibration file is checked with
 
 ### The hand handover: `hand-handover` (one arm) and `two-arm-handover`
 
+**To run it on the real arms, follow [RUNBOOK.md](RUNBOOK.md)**: setup, rehearsal, the first real run, and driving
+it from the browser and the terminal, in order.
+
 The arm waits at the look pose for a person in the region of interest, picks the nearest gift it can reach, carries
 it back, checks the person is still there, then finds their open hand and follows it with the gift held level 10 cm
 above the palm (`--follow-gap-metres`), high enough for the camera to keep seeing the hand. Once the hand has been

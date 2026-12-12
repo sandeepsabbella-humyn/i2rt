@@ -53,6 +53,17 @@ class Args(hand_handover.Args):
     right: SideOptions = field(default_factory=SideOptions)
 
 
+def starts_at_once(args: Args) -> bool:
+    """``--start-from auto``, or the simulation by default: both arms start without waiting."""
+    return args.start_from == "auto" or (args.start_from is None and not args.hardware.enabled)
+
+
+def asks_enter(args: Args) -> bool:
+    """``--start-from enter``, or real arms by default: this launcher asks Enter once and starts both arms. The arms'
+    own processes have no terminal to read Enter from, so they wait for the link's ``start`` (from here or the UI)."""
+    return args.start_from == "enter" or (args.start_from is None and args.hardware.enabled)
+
+
 def side_args(args: Args, side: Side) -> hand_handover.Args:
     """The ``hand-handover`` flags of one arm."""
     options = args.left if side == "left" else args.right
@@ -68,7 +79,7 @@ def side_args(args: Args, side: Side) -> hand_handover.Args:
         calibration=options.calibration,
         hardware=hardware,
         link=replace(args.link, port=SIDE_PORTS[side]),
-        start_from=args.start_from or ("ui" if args.hardware.enabled else "auto"),
+        start_from="auto" if starts_at_once(args) else "ui",
     )
     return hand_handover.Args(**shared)
 
@@ -143,7 +154,7 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
         try:
             for process in processes:
                 process.start()
-            if args.hardware.enabled and arm_args[0].start_from == "ui" and args.start_from is None:
+            if asks_enter(args):
                 _start_both_on_enter(processes)
             for process in processes:
                 process.join()

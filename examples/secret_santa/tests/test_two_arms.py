@@ -114,3 +114,23 @@ def test_every_line_says_which_arm_printed_it() -> None:
     stream.write("o\nthree\n")
     assert buffer.getvalue() == "[left] one\n[left] two\n[left] three\n"
     assert stream.getvalue() == buffer.getvalue(), "everything else is the underlying stream's"
+
+
+@pytest.mark.parametrize(
+    "start_from, hardware, arms_start, launcher_asks_enter",
+    [
+        (None, False, "auto", False),
+        (None, True, "ui", True),
+        ("enter", False, "ui", True),
+        ("enter", True, "ui", True),
+        ("ui", True, "ui", False),
+        ("auto", True, "auto", False),
+    ],
+)
+def test_what_starts_the_two_arms(
+    start_from: Optional[str], hardware: bool, arms_start: str, launcher_asks_enter: bool
+) -> None:
+    args = two_arm_handover.Args(start_from=start_from)  # type: ignore[arg-type]
+    args.hardware = replace(args.hardware, enabled=hardware)
+    assert two_arm_handover.side_args(args, "left").start_from == arms_start
+    assert two_arm_handover.asks_enter(args) == launcher_asks_enter
