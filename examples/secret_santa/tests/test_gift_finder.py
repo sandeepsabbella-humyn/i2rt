@@ -18,7 +18,7 @@ CONFIG = GiftFinderConfig(
 
 Gift = Tuple[float, float, float, float, float, Tuple[int, int, int]]
 """Centre x, y (m), length, width (m), yaw (rad), paper colour (BGR)."""
-GIFTS: List[Gift] = [  # nearest to the arm base first, at least 10 cm apart
+GIFTS: List[Gift] = [  # at least 10 cm apart
     (0.22, -0.18, 0.08, 0.06, math.radians(20), (40, 40, 200)),
     (0.30, -0.34, 0.12, 0.05, math.radians(-40), (40, 180, 40)),
     (0.44, -0.22, 0.10, 0.09, 0.0, (200, 60, 40)),
@@ -76,10 +76,14 @@ def yaw_difference(found: float, true: float) -> float:
 def test_every_gift_is_found_where_it_is_nearest_first() -> None:
     camera, tool_pose = make_camera(), observe_pose()
     finder = GiftFinder(camera, CONFIG)
-    finder.set_reference(render(camera, tool_pose, []), tool_pose)
     found = finder.find(render(camera, tool_pose, GIFTS + [OUTSIDE_THE_PICK_REGION]), tool_pose)
     assert len(found) == len(GIFTS), "the gift outside the pick region is ignored"
-    for sighting, gift in zip(found, GIFTS, strict=True):  # GIFTS is listed nearest to the base first
+    tool_centre = tool_pose[:3, 3]
+    nearest_first = sorted(
+        GIFTS, key=lambda gift: np.linalg.norm(np.array([gift[0], gift[1], GIFT_HEIGHT]) - tool_centre)
+    )
+    assert nearest_first != GIFTS, "the test needs an order that differs from the list's"
+    for sighting, gift in zip(found, nearest_first, strict=True):
         assert np.hypot(sighting.position[0] - gift[0], sighting.position[1] - gift[1]) < 0.01
         assert sighting.position[2] == pytest.approx(GIFT_HEIGHT)
         assert sighting.size_metres[0] == pytest.approx(gift[2], abs=0.012)
@@ -93,7 +97,6 @@ def test_the_side_faces_do_not_push_a_box_seen_at_an_angle_outward() -> None:
     camera, tool_pose = make_camera(), observe_pose(x=0.20, y=-0.15)  # the camera is at x = 0.15
     far_box: Gift = (0.34, -0.40, 0.08, 0.08, 0.0, (40, 40, 200))  # about 34 degrees off the camera axis
     finder = GiftFinder(camera, CONFIG)
-    finder.set_reference(render(camera, tool_pose, []), tool_pose)
     [sighting] = finder.find(render(camera, tool_pose, [far_box]), tool_pose)
     assert np.hypot(sighting.position[0] - far_box[0], sighting.position[1] - far_box[1]) < 0.006
     assert sighting.size_metres[0] == pytest.approx(0.08, abs=0.008)
@@ -101,28 +104,20 @@ def test_the_side_faces_do_not_push_a_box_seen_at_an_angle_outward() -> None:
 
 def test_an_empty_table_has_no_gifts() -> None:
     camera, tool_pose = make_camera(), observe_pose()
-    finder = GiftFinder(camera, CONFIG)
-    empty = render(camera, tool_pose, [])
-    finder.set_reference(empty, tool_pose)
-    assert finder.find(empty, tool_pose) == []
+    assert GiftFinder(camera, CONFIG).find(render(camera, tool_pose, []), tool_pose) == []
 
 
-def test_finding_from_another_pose_than_the_reference_is_refused() -> None:
-    camera = make_camera()
-    finder = GiftFinder(camera, CONFIG)
-    finder.set_reference(render(camera, observe_pose(), []), observe_pose())
-    with pytest.raises(ValueError, match="same observe pose"):
-        finder.find(render(camera, observe_pose(x=0.34), GIFTS), observe_pose(x=0.34))
-
-
-def test_finding_without_a_reference_is_refused() -> None:
-    with pytest.raises(ValueError, match="no reference"):
-        GiftFinder(make_camera(), CONFIG).find(np.zeros((720, 1280, 3), np.uint8), observe_pose())
+def test_an_outline_that_is_not_box_shaped_is_ignored() -> None:
+    camera, tool_pose = make_camera(), observe_pose()
+    image = render(camera, tool_pose, [GIFTS[0]])
+    centre = camera.project(np.array([[0.40, -0.40, 0.0]]), tool_pose)[0]
+    cv2.circle(image, tuple(int(value) for value in centre), 45, (40, 180, 40), -1)  # a round thing, ~7 cm across
+    [sighting] = GiftFinder(camera, CONFIG).find(image, tool_pose)
+    assert np.hypot(sighting.position[0] - GIFTS[0][0], sighting.position[1] - GIFTS[0][1]) < 0.01
 
 
 def test_a_gift_cut_by_the_image_edge_is_ignored() -> None:
     camera, tool_pose = make_camera(), observe_pose(x=0.20, y=-0.15)
     half_out_of_view: Gift = (0.45, -0.40, 0.08, 0.08, 0.0, (40, 40, 200))
     finder = GiftFinder(camera, CONFIG)
-    finder.set_reference(render(camera, tool_pose, []), tool_pose)
     assert finder.find(render(camera, tool_pose, [half_out_of_view]), tool_pose) == []

@@ -3,25 +3,21 @@
 Run it on the PC while the Jetson runs ``hand-handover --hardware.enabled --perception pc``:
 
     python runner.py perception --jetson 192.168.50.2 --calibration wrist_camera.yml --camera-source 0 \\
-        --gift-reference empty_table.npz --roi 0.2 0 0.8 1
+        --roi 0.2 0 0.8 1
 
 For each camera frame it asks the Jetson which phase the task is in, runs only what that phase needs, and publishes
 the answer (``link/protocol.py``):
 
 - ``wait_for_person`` / ``check_person``: is a person in the region of interest (YOLO or HOG, ``--roi``), and is
   that person holding a hand out (``perception/hand_pose.py``);
-- ``find_gifts``: where the gifts are (``perception/gift_finder.py``, against a photo of the empty table);
+- ``find_gifts``: where the gifts are, nearest the gripper first (``perception/gift_finder.py``: box-shaped edge
+  outlines on the table);
 - ``find_hand`` / ``follow_hand``: where the open palm is (``perception/hand_tracker.py``, MediaPipe).
 
 Positions need the camera's pose at the moment the frame was taken: the frame's arrival time, minus the camera's
 measured latency, is turned into Jetson time with the link's clock offset; the arm's joints at that time are
 interpolated from the states the link polls, and forward kinematics on the same model as the Jetson's gives the tool
 pose. The calibration file supplies the rest (``perception/camera_model.py``).
-
-**The empty-table photo.** The gift finder compares each frame with a photo of the empty pick region taken from the
-same observe pose. Take it once per setup: clear the gifts, run this with ``--save-gift-reference empty_table.npz``,
-and run one handover on the Jetson (it finds no gift and returns). The photo is saved 1 s after the arm reaches the
-observe pose. Retake it whenever the camera, the table or the lighting changes.
 """
 
 import time
@@ -32,15 +28,14 @@ from typing import Annotated, Callable, List, Literal, Optional, Protocol, Seque
 import cv2
 import numpy as np
 import tyro
-from link.protocol import DEFAULT_PORT, HandSighting, PerceptionMessage, Phase, StateMessage
+from link.protocol import DEFAULT_PORT, GiftSighting, HandSighting, PerceptionMessage, Phase, StateMessage
 
 from perception.camera_model import WristCamera, WristCameraCalibration
 from perception.gift_finder import GiftFinder, GiftFinderConfig
 from perception.hand_pose import HandPoseConfig
 from perception.hand_tracker import INDEX_KNUCKLE, LITTLE_KNUCKLE, HandLandmarks, HandTracker, HandTrackerConfig
-from perception.person_trigger import PersonView
+from perception.person_trigger import PREVIEW_WINDOW, PersonView
 
-REFERENCE_SETTLE_SECONDS = 1.0
 STATUS_EVERY_SECONDS = 2.0
 DEFAULT_YOLO_MODEL = Path(__file__).resolve().parent / "models" / "yolov8n_int8_openvino_model"
 """``yolo export model=yolov8n.pt format=openvino int8=True``: on the right wrist camera, 16 ms a frame on 4 cores against
@@ -85,11 +80,6 @@ class PerceptionArgs:
     roi_min_overlap: float = 0.5
     hand_model: Path = Path("hand_landmarker.task")
     """MediaPipe's hand landmarker model file (see the README for the download)."""
-    gift_reference: Optional[Path] = None
-    """Photo of the empty pick region from the observe pose (made with --save-gift-reference). Without it no gift is
-    ever reported."""
-    save_gift_reference: Optional[Path] = None
-    """Save the next observe-pose frame as the empty-table photo, here. Clear the table first."""
     gifts: GiftFinderConfig = field(default_factory=default_gift_finder_config)
     hands: HandTrackerConfig = field(default_factory=HandTrackerConfig)
     hand_pose: HandPoseConfig = field(default_factory=HandPoseConfig)
@@ -117,15 +107,6 @@ def choose_hand(hands: Sequence[HandLandmarks]) -> Optional[HandLandmarks]:
     return max(hands, key=lambda hand: float(np.linalg.norm(hand.pixels[INDEX_KNUCKLE] - hand.pixels[LITTLE_KNUCKLE])))
 
 
-def save_gift_reference(path: Path, image_bgr: np.ndarray, tool_pose: np.ndarray) -> None:
-    np.savez_compressed(path, image_bgr=image_bgr, tool_pose=tool_pose)
-
-
-def load_gift_reference(path: Path) -> Tuple[np.ndarray, np.ndarray]:
-    with np.load(path) as reference:
-        return reference["image_bgr"], reference["tool_pose"]
-
-
 class PerceptionService:
     """Turns one camera frame into one ``PerceptionMessage`` (or None). Holds no camera or socket, so tests drive it
     with synthetic frames and a fake link."""
@@ -139,16 +120,14 @@ class PerceptionService:
         gift_finder: GiftFinder,
         hand_detector: Optional[HandDetector],
         hand_tracker: HandTracker,
-        reference_path: Optional[Path] = None,
     ) -> None:
         self._link, self._forward_kinematics, self._latency_seconds = link, forward_kinematics, latency_seconds
         self._look_at_person, self._gift_finder = look_at_person, gift_finder
         self._hand_detector, self._hand_tracker = hand_detector, hand_tracker
-        self._reference_path = reference_path
-        self.reference_saved = False
+        self.last_gifts: Optional[Tuple[List[GiftSighting], np.ndarray]] = None
+        """The latest gifts found, with the tool pose they were found from (for the preview)."""
         self._sequence = int(time.time() * 1000)  # past any number a previous run sent, so a restart is not refused
         self._phase: Optional[Phase] = None
-        self._phase_entered_jetson_time = 0.0
         self._last_hand_timestamp_milliseconds = -1
         self.last_problem: Optional[str] = None
 
@@ -165,7 +144,7 @@ class PerceptionService:
         if phase != self._phase:
             if phase in (Phase.FIND_HAND, Phase.WAIT_FOR_PERSON):
                 self._hand_tracker.reset()  # a new person, or a new look for the hand: old sightings do not apply
-            self._phase, self._phase_entered_jetson_time = phase, state.jetson_time_seconds
+            self._phase = phase
         if phase == Phase.IDLE:
             return None
 
@@ -174,10 +153,8 @@ class PerceptionService:
             view = self._look_at_person(image_bgr)
             fields["person_in_roi"], fields["hand_held_out"] = view.person_present, view.hand_held_out
         elif phase == Phase.FIND_GIFTS:
-            gifts = self._find_gifts(image_bgr, tool_pose, frame_time)
-            if gifts is None:
-                return None
-            fields["gifts"] = gifts
+            fields["gifts"] = self._gift_finder.find(image_bgr, tool_pose)
+            self.last_gifts = (fields["gifts"], tool_pose)
         else:
             hand = self._find_hand(image_bgr, tool_pose, frame_time, arrival_pc_time)
             if hand is not None:
@@ -188,21 +165,6 @@ class PerceptionService:
 
     def _problem(self, reason: str) -> None:
         self.last_problem = reason
-
-    def _find_gifts(self, image_bgr: np.ndarray, tool_pose: np.ndarray, frame_time: float) -> Optional[list]:
-        if self._reference_path is not None:
-            if frame_time - self._phase_entered_jetson_time < REFERENCE_SETTLE_SECONDS:
-                return None
-            if not self.reference_saved:
-                save_gift_reference(self._reference_path, image_bgr, tool_pose)
-                self._gift_finder.set_reference(image_bgr, tool_pose)
-                self.reference_saved = True
-                print(f"saved the empty-table photo to {self._reference_path}")
-            return []
-        try:
-            return self._gift_finder.find(image_bgr, tool_pose)
-        except ValueError as error:
-            return self._problem(f"gift finder: {error}")
 
     def _find_hand(
         self, image_bgr: np.ndarray, tool_pose: np.ndarray, frame_time: float, arrival_pc_time: float
@@ -215,6 +177,16 @@ class PerceptionService:
         return self._hand_tracker.update(landmarks, tool_pose, frame_time)
 
 
+def show_gifts(
+    image_bgr: np.ndarray, gift_finder: GiftFinder, gifts: List[GiftSighting], tool_pose: np.ndarray
+) -> None:
+    frame = image_bgr.copy()
+    gift_finder.draw(frame, gifts, tool_pose)
+    cv2.putText(frame, f"find_gifts: {len(gifts)} found", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 0), 2)
+    cv2.imshow(PREVIEW_WINDOW, cv2.resize(frame, None, fx=0.5, fy=0.5))
+    cv2.waitKey(1)
+
+
 def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     from core.arm_profile import get_arm_profile
     from core.planning import IKPlanner, PlannerConfig
@@ -224,8 +196,6 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     from perception.person_trigger import CameraPersonTrigger
     from perception.roi import parse_roi
 
-    if args.gift_reference is not None and args.save_gift_reference is not None:
-        raise SystemExit("--gift-reference and --save-gift-reference are exclusive: take the photo first")
     if args.roi is not None:
         try:
             parse_roi(args.roi)
@@ -238,10 +208,6 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     camera = WristCamera(calibration)
     planner = IKPlanner(get_arm_profile(args.arm_type, GripperType(args.gripper)), PlannerConfig())
     gift_finder = GiftFinder(camera, args.gifts)
-    if args.gift_reference is not None:
-        gift_finder.set_reference(*load_gift_reference(args.gift_reference))
-    elif args.save_gift_reference is None:
-        print("WARNING: no --gift-reference: no gift will ever be reported")
     hand_detector = None
     try:
         from perception.hand_tracker import MediaPipeHands
@@ -283,13 +249,13 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
         gift_finder,
         hand_detector,
         HandTracker(camera, args.hands),
-        reference_path=args.save_gift_reference,
     )
     print(f"connecting to the Jetson at {args.jetson}:{args.port} ...", flush=True)
     preview_is_open = False
     ages_at_send: List[float] = []
     person_answers: List[bool] = []
     hand_held_out_answers: List[bool] = []
+    gift_counts: List[int] = []
     last_status, accepted_before, refused_before, reported_error = time.monotonic(), 0, 0, ""
     try:
         while True:
@@ -313,10 +279,14 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                         person_answers.append(message.person_in_roi)
                     if message.hand_held_out is not None:
                         hand_held_out_answers.append(message.hand_held_out)
+                    if message.gifts is not None:
+                        gift_counts.append(len(message.gifts))
                 if args.preview:
                     state = link.latest_state()
                     phase = state.phase if state is not None else None
-                    if phase not in (Phase.WAIT_FOR_PERSON, Phase.CHECK_PERSON):  # these draw the boxes themselves
+                    if phase == Phase.FIND_GIFTS and message is not None and service.last_gifts is not None:
+                        show_gifts(image_bgr, gift_finder, *service.last_gifts)
+                    elif phase not in (Phase.WAIT_FOR_PERSON, Phase.CHECK_PERSON):  # these draw the boxes themselves
                         trigger.person_in_frame(image_bgr, label=phase.value if phase else "no link")
                     preview_is_open = True
             elif preview_is_open:  # no Jetson, so nothing is being watched for: close the window
@@ -342,6 +312,9 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                     summary += f", person in {sum(person_answers)}/{len(person_answers)}"
                 if hand_held_out_answers:
                     summary += f", hand held out in {sum(hand_held_out_answers)}/{len(hand_held_out_answers)}"
+                if gift_counts:
+                    summary += f", gifts found {min(gift_counts)}-{max(gift_counts)}"
+                gift_counts.clear()
                 ages_at_send.clear()
                 person_answers.clear()
                 hand_held_out_answers.clear()
@@ -351,9 +324,6 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                     link.accepted_count,
                     link.refused_count,
                 )
-            if args.save_gift_reference is not None and service.reference_saved:
-                print("done: rerun with --gift-reference", args.save_gift_reference)
-                return
     except KeyboardInterrupt:
         print("stopped")
     finally:

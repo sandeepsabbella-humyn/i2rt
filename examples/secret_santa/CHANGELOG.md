@@ -6,6 +6,15 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **Gifts are found from their edges, with no photo of the empty table** (`perception/gift_finder.py`). At the observe
+  pose the PC takes Canny edges in the pick region (thresholds from each frame's brightness, by Otsu), closes gaps,
+  fills each closed outline and projects it onto the table; an outline is a gift only if its footprint fills at least
+  `--gifts.min-rectangularity` (0.85) of its smallest enclosing rectangle, a test made on the table where neither the
+  fisheye nor the camera's angle bends a box's sides. Gifts are sent **nearest the gripper's tool centre** (`grasp_site`
+  at the observe pose) first, and the Jetson picks the first it can reach, as before. `--gift-reference` and
+  `--save-gift-reference` are gone, with the photo's lighting and same-pose constraints. The preview draws the pick
+  region and numbers the gifts in pick order, and the status line adds `gifts found`. Relies on a plain table with
+  nothing on it but gifts; untested on the hardware so far.
 - **The PC perception service tells whether the counted person holds a hand out** (`perception/hand_pose.py`).
   MediaPipe's lite pose landmarker (`perception/models/pose_landmarker_lite.task`, Apache-2.0, 14 ms a frame on the
   laptop) runs on the tallest person YOLO counted, cropped to their box. An arm is held out when its wrist is in front

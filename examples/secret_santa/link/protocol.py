@@ -107,7 +107,8 @@ class PerceptionMessage(_Message):
     """With ``person_in_roi``: whether that person holds a hand out to the arm (``perception/hand_pose.py``). None: not
     looked for (no person counted is False, not None)."""
     gifts: Optional[List[GiftSighting]] = None
-    """Every gift found, nearest to the arm base first. None: not looked for; []: looked, none found."""
+    """Every gift found, nearest to the tool centre (``grasp_site``) first, from the frame's pose. None: not looked for;
+    []: looked, none found."""
     hand: Optional[HandSighting] = None
 
 

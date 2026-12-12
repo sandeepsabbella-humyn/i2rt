@@ -1,4 +1,4 @@
-# The i2rt contract, v2.0.0
+# The i2rt contract, v3.0.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -98,7 +98,7 @@ only), and `hand-handover` (one YAM; adds `--perception scripted|pc`, `--follow.
 `--person-return-seconds` and its own timings). All five share `CommonArgs`
 ([common_args.py](../examples/secret_santa/tasks/common_args.py)). `perception` is the PC side of `hand-handover` and
 moves no arm, so it does not: it takes `--jetson`, `--port`, `--calibration`, `--camera-source`, the person-detector
-and `--roi` flags, `--hand-model`, `--gift-reference` / `--save-gift-reference`, `--gifts.*` and `--hands.*`. The
+and `--roi` flags, `--hand-model`, `--hand-pose.*`, `--camera-frame-rate`, `--gifts.*` and `--hands.*`. The
 shared flags:
 
 | flag | meaning |
@@ -123,7 +123,7 @@ Jetson serves `portal` on TCP port `11480`; the PC calls two methods, each takin
 | method | argument | returns |
 |---|---|---|
 | `get_state` | `"{}"` | `StateMessage`: `protocol_version`, `sequence`, `jetson_time_seconds`, `phase`, `joint_positions` (6, rad), `gripper_position` (0 closed .. 1 open) |
-| `publish` | `PerceptionMessage`: `protocol_version`, `sequence`, `phase`, `frame_time_jetson_seconds`, optional `person_in_roi`, `hand_held_out` (that person holds a hand out to the arm), `gifts` (nearest first: top-face centre, yaw, size), `hand` (palm centre and normal, flat/open, palm width, how depth was found, seconds still, confidence) | `LinkReply`: `accepted`, `reason` |
+| `publish` | `PerceptionMessage`: `protocol_version`, `sequence`, `phase`, `frame_time_jetson_seconds`, optional `person_in_roi`, `hand_held_out` (that person holds a hand out to the arm), `gifts` (nearest the tool centre first: top-face centre, yaw, size), `hand` (palm centre and normal, flat/open, palm width, how depth was found, seconds still, confidence) | `LinkReply`: `accepted`, `reason` |
 
 `phase` is one of `idle`, `wait_for_person`, `find_gifts`, `check_person`, `find_hand`, `follow_hand`. Positions are
 metres in the arm base frame (the arm MJCF's frame); times are seconds on the **Jetson's** monotonic clock (the PC
@@ -202,7 +202,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | a link message older than the phase's freshness limit, or for another phase | ignored, as if nothing had arrived |
 | `hand-handover` with a handover zone (`--follow.zone-*`) the arm cannot reach with the gift level, or below the table floor | `PLAN REJECTED: <reason>`, exit 1, before anything moves |
 | `calibrate-intrinsics` with fewer than 5 board views, or photos of different sizes; `calibrate-hand-eye` with fewer than `--min-poses` still poses, or frames of another size than the intrinsics'; `calibration-moves` with fewer than `--min-poses` reachable poses | `SystemExit` with the reason |
-| `perception` (the PC service) with a calibration file that fails validation, a camera whose frames are not the calibrated size, a hand model it cannot load, a malformed `--roi`, or both `--gift-reference` and `--save-gift-reference` | `SystemExit` with the reason |
+| `perception` (the PC service) with a calibration file that fails validation, a camera whose frames are not the calibrated size, a hand model it cannot load, or a malformed `--roi` | `SystemExit` with the reason |
 | `hand-handover --perception scripted` on a real arm (without `--hardware.sim-robots`), `--perception pc` without `--hardware.enabled`, `--viewer`/`--video`, or `scene_2` | `SystemExit` with the reason |
 | demo flags that conflict (`--viewer` with `--hardware.enabled`, `--hardware.channels` without it, the wrong channel count, a Piper on hardware, `--trigger sim` on hardware, `--roi` without a camera trigger, a malformed `--roi`) | `SystemExit` with the reason |
 
@@ -228,6 +228,11 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
 
 ## Changelog
 
+- **3.0.0** (2026-12-12): `perception` finds gifts from their edges, with no photo of the empty table: `--gift-reference`
+  and `--save-gift-reference` are removed (major: a command line using them is refused), and so are `--gifts.colour-
+  difference-threshold` and `--gifts.same-pose-tolerance-metres`; `--gifts.min-rectangularity` and
+  `--gifts.edge-gap-pixels` are added. `gifts` in `PerceptionMessage` now come nearest the tool centre first, not
+  nearest the arm base; the fields and the protocol version (2) are unchanged.
 - **2.0.0** (2026-12-12): link protocol version 2. `PerceptionMessage` gains an optional `hand_held_out`, sent with
   `person_in_roi`; `hand-handover` now starts only for a person holding a hand out (`--wait-for-held-out-hand`, on by
   default; `--no-wait-for-held-out-hand` restores the person-only start). Major: a version-1 PC or Jetson is refused by

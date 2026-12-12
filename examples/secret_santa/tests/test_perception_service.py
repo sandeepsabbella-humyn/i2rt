@@ -2,14 +2,13 @@
 phase gets its answer, that every position uses the arm's pose at the frame's time, and that a frame without a pose is
 dropped. No camera, network, YOLO or MediaPipe."""
 
-from pathlib import Path
 from typing import Dict, List, Optional
 
 import numpy as np
 from link.protocol import Phase, StateMessage
 from perception.gift_finder import GiftFinder
 from perception.hand_tracker import HandLandmarks, HandTracker
-from perception.perception_service import PerceptionService, choose_hand, load_gift_reference
+from perception.perception_service import PerceptionService, choose_hand
 from perception.person_trigger import PersonView
 from test_gift_finder import CONFIG, GIFTS, observe_pose, render
 from test_gift_finder import make_camera as make_gift_camera
@@ -53,13 +52,12 @@ class ScriptedHands:
 
 
 def make_service(link: FakeLink, poses: Dict[int, np.ndarray], camera_kind: str = "hand",
-                 person: bool = False, reference_path: Optional[Path] = None) -> tuple:  # fmt: skip
+                 person: bool = False) -> tuple:  # fmt: skip
     camera = make_hand_camera() if camera_kind == "hand" else make_gift_camera()
     finder, hands = GiftFinder(camera, CONFIG), ScriptedHands()
     service = PerceptionService(
         link, lambda joints: poses[int(joints[0])], LATENCY, lambda image: PersonView(person, hand_held_out=person),
         finder, hands, HandTracker(camera),
-        reference_path=reference_path,
     )  # fmt: skip
     return service, finder, hands
 
@@ -93,35 +91,19 @@ def test_nothing_is_published_while_the_task_is_idle() -> None:
 
 
 def test_gifts_are_found_from_the_pose_the_arm_had_when_the_frame_was_taken() -> None:
-    camera, pose = make_gift_camera(), observe_pose()
+    camera, first_pose, second_pose = make_gift_camera(), observe_pose(), observe_pose(0.32, -0.20)
     link = FakeLink(Phase.FIND_GIFTS)
     link.now_jetson += 10
-    service, finder, _ = make_service(link, {0: pose, 1: observe_pose(0.32, -0.20)}, camera_kind="gift")
-    finder.set_reference(render(camera, pose, []), pose)
-    link.poses_by_time = [(-np.inf, 0), (CLOCK_OFFSET + 5.0, 1)]  # the arm moved off the observe pose at t = 5 s
-    message = service.handle_frame(render(camera, pose, GIFTS), arrival_pc_time=4.0)
-    assert message is not None and message.gifts is not None and len(message.gifts) == len(GIFTS)
-    nearest = message.gifts[0]
-    assert np.hypot(nearest.position[0] - GIFTS[0][0], nearest.position[1] - GIFTS[0][1]) < 0.005
-    assert service.handle_frame(render(camera, pose, GIFTS), arrival_pc_time=6.0) is None, "the pose moved: refused"
-    assert "observe pose" in (service.last_problem or "")
-
-
-def test_the_empty_table_photo_is_saved_once_the_arm_has_settled(tmp_path: Path) -> None:
-    camera, pose = make_gift_camera(), observe_pose()
-    link = FakeLink(Phase.FIND_GIFTS)
-    link.now_jetson += 10
-    reference = tmp_path / "empty_table.npz"
-    service, _, _ = make_service(link, {0: pose}, camera_kind="gift", reference_path=reference)
-    empty = render(camera, pose, [])
-    entered = link.now_jetson - CLOCK_OFFSET
-    assert service.handle_frame(empty, arrival_pc_time=entered - 0.5) is None, "still settling"
-    assert not reference.exists()
-    link.now_jetson += 2.0
-    message = service.handle_frame(empty, arrival_pc_time=entered + 1.5)
-    assert message is not None and message.gifts == []
-    image, tool_pose = load_gift_reference(reference)
-    assert np.array_equal(image, empty) and np.allclose(tool_pose, pose)
+    service, _, _ = make_service(link, {0: first_pose, 1: second_pose}, camera_kind="gift")
+    link.poses_by_time = [(-np.inf, 0), (CLOCK_OFFSET + 5.0, 1)]  # the arm moved at t = 5 s
+    for arrival_pc_time, pose in ((4.0, first_pose), (6.0, second_pose)):
+        message = service.handle_frame(render(camera, pose, GIFTS), arrival_pc_time=arrival_pc_time)
+        assert message is not None and message.gifts is not None and len(message.gifts) == len(GIFTS)
+        for gift in GIFTS:
+            assert (
+                min(np.hypot(found.position[0] - gift[0], found.position[1] - gift[1]) for found in message.gifts)
+                < 0.01
+            )
 
 
 def test_the_hand_is_triangulated_across_the_sweep_and_forgotten_for_the_next_person() -> None:

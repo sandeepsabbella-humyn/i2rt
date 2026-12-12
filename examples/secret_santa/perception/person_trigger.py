@@ -15,6 +15,7 @@ import numpy as np
 from perception.hand_pose import HandPose, HandPoseDetector, draw_hand_pose
 from perception.roi import RegionOfInterest, parse_roi
 
+PREVIEW_WINDOW = "person trigger"
 SNAPSHOT_POLL_SECONDS = 0.1
 """At most 10 snapshots a second: polling flat out would hold the GIL and starve a robot control thread in the same
 process."""
@@ -369,7 +370,7 @@ class CameraPersonTrigger:
             cv2.putText(frame, text, (20, 90), cv2.FONT_HERSHEY_SIMPLEX, 1.4, colour, 3)
         if label:
             cv2.putText(frame, label, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 0), 2)
-        cv2.imshow("person trigger", cv2.resize(frame, None, fx=0.5, fy=0.5))
+        cv2.imshow(PREVIEW_WINDOW, cv2.resize(frame, None, fx=0.5, fy=0.5))
         cv2.waitKey(1)
 
     def person_in_frame(self, frame: np.ndarray, label: str = "") -> bool:
