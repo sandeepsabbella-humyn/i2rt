@@ -12,7 +12,17 @@ from typing import Callable, Optional
 import portal
 from pydantic import ValidationError
 
-from link.protocol import DEFAULT_PORT, PROTOCOL_VERSION, LinkReply, PerceptionMessage, Phase, StateMessage
+from link.protocol import (
+    DEFAULT_PORT,
+    PROTOCOL_VERSION,
+    CommandMessage,
+    LinkReply,
+    PerceptionMessage,
+    Phase,
+    Side,
+    StateMessage,
+)
+from link.run_control import RunControl
 
 
 class PerceptionInbox:
@@ -65,6 +75,35 @@ class PerceptionInbox:
         return message
 
 
+class CommandInbox:
+    """Checks each ``CommandMessage`` from the PC and hands its action to the run control."""
+
+    def __init__(self, control: RunControl) -> None:
+        self._control = control
+        self._lock = threading.Lock()
+        self._last_sequence = -1
+
+    def receive(self, text: str) -> str:
+        return self._receive(str(text)).model_dump_json()
+
+    def _receive(self, text: str) -> LinkReply:
+        try:
+            message = CommandMessage.model_validate_json(text)
+        except ValidationError as error:
+            return LinkReply(accepted=False, reason=f"not a valid CommandMessage: {error.errors()[0]['msg']}")
+        if message.protocol_version != PROTOCOL_VERSION:
+            return LinkReply(
+                accepted=False,
+                reason=f"protocol version {message.protocol_version}; this Jetson speaks {PROTOCOL_VERSION}",
+            )
+        with self._lock:
+            if message.sequence <= self._last_sequence:
+                return LinkReply(accepted=False, reason=f"command {message.sequence} is not newer than the last")
+            self._last_sequence = message.sequence
+        accepted, reason = self._control.command(message.action)
+        return LinkReply(accepted=accepted, reason=reason)
+
+
 class ArmLinkServer:
     """The ``portal`` server on the Jetson. ``state_provider`` builds the current ``StateMessage`` when the PC asks."""
 
@@ -73,11 +112,14 @@ class ArmLinkServer:
         state_provider: Callable[[], StateMessage],
         inbox: PerceptionInbox,
         port: int = DEFAULT_PORT,
+        commands: Optional[CommandInbox] = None,
     ) -> None:
         self._state_provider = state_provider
         self._server = portal.Server(port, name="arm-link")
         self._server.bind("get_state", self._get_state)
         self._server.bind("publish", inbox.receive)
+        if commands is not None:
+            self._server.bind("command", commands.receive)
         self._server.start(block=False)
 
     def _get_state(self, _: str) -> str:
@@ -90,11 +132,20 @@ class ArmLinkServer:
 class StateBoard:
     """The phase and the arm reading the server reports. The task sets the phase; ``read_joints`` reads the robot."""
 
-    def __init__(self, read_joints: Callable[[], object], clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        read_joints: Callable[[], object],
+        clock: Callable[[], float] = time.monotonic,
+        side: Side = "right",
+        control: Optional[RunControl] = None,
+    ) -> None:
         self._read_joints, self._clock = read_joints, clock
         self._lock = threading.Lock()
         self._phase = Phase.IDLE
         self._sequence = 0
+        self._side, self._control = side, control
+        self.last_outcome = ""
+        self.notice = ""
 
     @property
     def phase(self) -> Phase:
@@ -116,4 +167,8 @@ class StateBoard:
                 phase=self._phase,
                 joint_positions=tuple(reading[:6]),  # type: ignore[arg-type]
                 gripper_position=reading[6] if len(reading) > 6 else 1.0,
+                side=self._side,
+                run_state=self._control.state.value if self._control is not None else "running",
+                last_outcome=self.last_outcome,
+                notice=self.notice,
             )

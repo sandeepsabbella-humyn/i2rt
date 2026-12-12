@@ -1,4 +1,4 @@
-# The i2rt contract, v1.8.0
+# The i2rt contract, v2.0.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -122,18 +122,22 @@ Geometry is in metres and degrees, in each arm's **base frame**: origin on the b
 
 ### 6. The secret santa PC <-> Jetson link: `examples/secret_santa/link/protocol.py`
 
-For the hand handover (in progress), the PC runs the wrist camera and the detectors and the Jetson runs the arm. The
-Jetson serves `portal` on TCP port `11480`; the PC calls two methods, each taking and returning one JSON string:
+For the hand handover (in progress), the PC runs the wrist cameras and the detectors and the Jetson runs the arms.
+The Jetson serves `portal` per arm: TCP port `11480` (left arm, or the only one) and `11481` (right arm); the PC calls
+three methods, each taking and returning one JSON string:
 
 | method | argument | returns |
 |---|---|---|
-| `get_state` | `"{}"` | `StateMessage`: `protocol_version`, `sequence`, `jetson_time_seconds`, `phase`, `joint_positions` (6, rad), `gripper_position` (0 closed .. 1 open) |
+| `get_state` | `"{}"` | `StateMessage`: `protocol_version`, `sequence`, `jetson_time_seconds`, `phase`, `joint_positions` (6, rad), `gripper_position` (0 closed .. 1 open), `side` (`left`/`right`), `run_state` (`stopped`/`running`/`paused`), `last_outcome`, `notice` |
+| `command` | `CommandMessage`: `protocol_version`, `sequence` (must increase), `action` (`start`, `pause`, `resume`, `stop`, `run_once`) | `LinkReply`: `accepted`, `reason` |
 | `publish` | `PerceptionMessage`: `protocol_version`, `sequence`, `phase`, `frame_time_jetson_seconds`, optional `person_in_roi`, `gifts` (nearest first: top-face centre, yaw, size), `hand` (palm centre and normal, flat/open, palm width, how depth was found, seconds still, confidence) | `LinkReply`: `accepted`, `reason` |
 
 `phase` is one of `idle`, `wait_for_person`, `find_gifts`, `check_person`, `find_hand`, `follow_hand`. Positions are
 metres in the arm base frame (the arm MJCF's frame); times are seconds on the **Jetson's** monotonic clock (the PC
 converts each frame's capture time, latency taken off, using the clock offset from its fastest `get_state` round
-trips). Protocol version: **1**.
+trips). Protocol version: **2**. `command` is the browser UI's run control: pause holds the arm where it is, stop
+brings it back to its waiting pose with the gripper as it was and waits for start, run once stops after one handover.
+It is not a safety stop; the hardware e-stop is.
 
 ### 7. The wrist camera calibration file
 
@@ -209,6 +213,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | with `--trigger camera`, a camera or person detector that fails to start, raises, crashes, or takes over 300 s to start | `DetectorProcessError` (a `RuntimeError`) with the detector process's traceback, exit 1; a real arm already up is lowered to home first |
 | a `publish` the Jetson cannot use: invalid JSON or fields, another protocol version, a frame time in the Jetson's future, a sequence not newer than the one held | `LinkReply(accepted=false, reason=...)`; the message is dropped and the Jetson acts on the last fresh one, or on none |
 | a link message older than the phase's freshness limit, or for another phase | ignored, as if nothing had arrived |
+| a `command` that is invalid, of another protocol version, not newer than the last, or not possible in the arm's run state (pause while stopped, start while still stopping, ...) | `LinkReply(accepted=false, reason=...)`; nothing changes |
 | `hand-handover` with a handover zone (`--follow.zone-*`) the arm cannot reach with the gift level, or below the table floor | `PLAN REJECTED: <reason>`, exit 1, before anything moves |
 | `calibrate-intrinsics` with fewer than 5 board views, or photos of different sizes; `calibrate-hand-eye` with fewer than `--min-poses` still poses, or frames of another size than the intrinsics'; `calibration-moves` with fewer than `--min-poses` reachable poses | `SystemExit` with the reason |
 | a wrist camera calibration with `lens_model: fisheye` and other than 4 distortion coefficients | a validation error naming the count: `contracts.py validate-calibration` and `perception` exit 1 with the reason; `hand-handover --calibration` exits 1 with pydantic's `ValidationError` traceback |
@@ -238,6 +243,14 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
   ([flow_base](../i2rt/flow_base/README.md), [yumi](../i2rt/yumi/README.md)), not in this contract yet.
 
 ## Changelog
+
+- **2.0.0** (2026-12-12): **breaking** for the PC <-> Jetson link: protocol version 2. `StateMessage` adds `side`,
+  `run_state`, `last_outcome` and `notice`, and a new `command` method takes `CommandMessage` (start, pause, resume,
+  stop, run once). A PC and a Jetson on different versions refuse each other's messages: update both. `hand-handover`
+  adds `--start-from auto|enter|ui`; on real arms it now waits for Enter or the UI's Start before the first handover.
+  The hand is followed with the gift 10 cm above it (`--follow-gap-metres`) and the gift is lowered onto the still
+  palm at `--place-speed`; `--follow.still-seconds-to-release` is renamed `--follow.still-seconds-to-place`; the
+  default gift is 8 x 8 x 7 cm; outcomes add `no_palm_depth`, `hand_moved`, `unreachable_palm` and `stopped`.
 
 - **1.8.0** (2026-12-12): the wrist camera calibration file takes an optional `lens_model` (`pinhole` by default, so
   existing files keep their meaning; `fisheye` takes exactly 4 coefficients). Adds `import-rig-calibration`,

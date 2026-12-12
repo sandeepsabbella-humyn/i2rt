@@ -3,7 +3,7 @@ how each way of ending puts the gift somewhere sensible. No CAN bus, camera or n
 
 import time
 from dataclasses import replace
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 import numpy as np
 import pytest
@@ -52,18 +52,24 @@ def plans() -> FixedPlans:
 
 def run_handover(
     plans: FixedPlans, monkeypatch: pytest.MonkeyPatch, script: PerceptionScript, args: Optional[Args] = None,
-    silence_from_phase: Optional[Phase] = None,
+    silence_from_phase: Optional[Phase] = None, run_loop: bool = False,
+    on_pump: Optional[Callable[[HandHandover], None]] = None,
 ) -> tuple:  # fmt: skip
     """Run one handover. Every time the task (or the player) sleeps, the scripted PC sends one fresh message, so the
-    run takes real time only where the script does. ``silence_from_phase``: the PC goes quiet once it is reached."""
+    run takes real time only where the script does. ``silence_from_phase``: the PC goes quiet once it is reached.
+    ``run_loop``: go through ``HandHandover.run`` (which ``--once`` ends after one handover) instead of
+    ``handover_once``. ``on_pump`` is called with the handover at every sleep, to act on it mid-run."""
     args = args or fast_args()
     robot = RecordingRobot(np.append(plans.park_joint_positions, args.task.open_gripper))
     inbox, board = PerceptionInbox(), StateBoard(robot.get_joint_pos)
     perception = ScriptedPerception(script, board.state, lambda message: inbox.receive(message.model_dump_json()),
                                     lambda pc_time: pc_time)  # fmt: skip
     silenced = {"now": False}
+    running: List[HandHandover] = []
 
     def pump(seconds: float) -> None:
+        if on_pump is not None and running:
+            on_pump(running[0])
         if silence_from_phase is not None and board.phase == silence_from_phase:
             silenced["now"] = True
         if not silenced["now"]:
@@ -76,6 +82,10 @@ def run_handover(
     real_sleep = time.sleep
     monkeypatch.setattr(time, "sleep", pump)
     handover = HandHandover(args, plans, robot, inbox, board)
+    running.append(handover)
+    if run_loop:
+        handover.run()
+        return handover.board.last_outcome, robot, handover
     outcome = handover.handover_once()
     return outcome, robot, handover
 

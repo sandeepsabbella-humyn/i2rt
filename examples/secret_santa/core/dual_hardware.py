@@ -112,8 +112,12 @@ def play_together(
     barrier: Optional[GripBarrier] = None,
     stall_lag_radians: Optional[float] = None,
     stall_ticks: int = 25,
+    checkpoint: Optional[Callable[[], float]] = None,
 ) -> None:
     """Stream every trajectory (T x 7) at the same instant, one row per ``timestep_seconds * playback_slowdown``.
+
+    ``checkpoint`` is called before each row (``RunControl.checkpoint``): it may block to pause the arms, which hold
+    their last row, and returns how long it blocked so the schedule shifts by that much; it may raise to stop them.
 
     With a ``barrier``, both arms hold the barrier row until its condition is true, then carry on from that row, so
     nothing is skipped. Raises ``GripNotConfirmed`` if the condition stays false for the barrier's timeout. The
@@ -126,6 +130,8 @@ def play_together(
     lagging_ticks = [0] * len(robots)
     row = 0
     while row < row_count:
+        if checkpoint is not None:
+            held_seconds += checkpoint()
         for robot, trajectory in zip(robots, trajectories, strict=True):
             robot.command_joint_pos(trajectory[row])
         if stall_lag_radians is not None:

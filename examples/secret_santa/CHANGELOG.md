@@ -6,6 +6,16 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **Run control from outside the task, and link protocol 2.** `link/run_control.py`'s `RunControl` (stopped,
+  running, paused, run once) is checked before every row `play_together` and `ramp_to` send (`checkpoint=`), at every
+  wait for perception and every follow tick. Pause holds the arm on its last row and the schedule resumes where it
+  was; stop raises `RunStopped`, and `HandHandover.run` brings the arm back to its waiting pose with the gripper as
+  it was (a closed gripper raises a notice to take the gift out) and waits for Start. The Jetson serves a new
+  `command` method (`CommandInbox`: valid, same protocol, newer sequence, possible in this state) and reports
+  `side`, `run_state`, `last_outcome` and `notice` in every state; the PC sends commands with `JetsonLink.command`.
+  `hand-handover --start-from auto|enter|ui` decides what starts the first handover (on real arms: Enter or the UI).
+  The phase now goes to `idle` once the follow ends, so the PC stops looking for the hand while the arm places the
+  gift and backs away.
 - **hand-handover follows the hand high and lowers the gift only once the hand is still.** The demo's gift is now an
   8 x 8 x 7 cm box (`GIFT_SIZE_METRES`; `gift-handover` keeps its own). Held 3 cm above a palm, a box that size hides
   most of the palm from the wrist camera, which sits on the gripper's side and looks back across it. The arm now

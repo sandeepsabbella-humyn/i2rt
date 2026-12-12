@@ -18,8 +18,9 @@ from typing import Callable, Deque, List, Optional, Tuple
 import numpy as np
 import portal
 
-from link.protocol import DEFAULT_PORT, PROTOCOL_VERSION, LinkReply, PerceptionMessage, StateMessage
+from link.protocol import DEFAULT_PORT, PROTOCOL_VERSION, CommandMessage, LinkReply, PerceptionMessage, StateMessage
 
+COMMAND_TIMEOUT_SECONDS = 2.0
 _OFFSET_WINDOW = 200
 """Round trips the clock offset is estimated over; the one with the shortest round trip wins."""
 
@@ -48,6 +49,7 @@ class JetsonLink:
         self.refused_count = 0
         self.version_problem = ""
         self.last_error = ""
+        self._command_sequence = 0
         self._stop_requested = False
         self._threads = [
             threading.Thread(target=self._poll_states, name="jetson-state-poller", daemon=True),
@@ -143,6 +145,21 @@ class JetsonLink:
         with self._lock:
             self._pending = message
             self._pending_ready.set()
+
+    def command(self, action: str) -> LinkReply:
+        """Send one run-control action and wait for the Jetson's answer (at most ``COMMAND_TIMEOUT_SECONDS``)."""
+        with self._lock:
+            self._command_sequence = max(self._command_sequence + 1, int(time.time() * 1000))
+            sequence = self._command_sequence
+        try:
+            message = CommandMessage(sequence=sequence, action=action)  # type: ignore[arg-type]
+        except ValueError as error:
+            return LinkReply(accepted=False, reason=f"not a command: {error}")
+        try:
+            answer = self._client.command(message.model_dump_json()).result(timeout=COMMAND_TIMEOUT_SECONDS)
+        except Exception as error:
+            return LinkReply(accepted=False, reason=f"no answer from the Jetson: {type(error).__name__}: {error}")
+        return LinkReply.model_validate_json(str(answer))
 
     def close(self) -> None:
         self._stop_requested = True

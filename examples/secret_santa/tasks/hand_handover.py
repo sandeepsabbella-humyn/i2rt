@@ -37,9 +37,10 @@ from core.execution import ramp_to
 from core.hand_follow import FollowConfig, FollowStatus, HandFollower
 from core.joint_limits import model_joint_limits, rig_joint_limits
 from core.planning import IKPlanner, PlannedTrajectory, Waypoint
-from link.arm_server import ArmLinkServer, PerceptionInbox, StateBoard
+from link.arm_server import ArmLinkServer, CommandInbox, PerceptionInbox, StateBoard
 from link.perception_client import JetsonLink
 from link.protocol import DEFAULT_PORT, GiftSighting, HandSighting, PerceptionMessage, Phase
+from link.run_control import RunControl, RunStopped
 from link.scripted_perception import PerceptionScript, ScriptedPerception
 from perception.camera_model import WristCameraCalibration
 
@@ -131,6 +132,10 @@ class Args(CommonArgs):
     cooldown_seconds: float = 3.0
     once: bool = False
     """One handover, then stop."""
+    start_from: Optional[Literal["auto", "enter", "ui"]] = None
+    """What starts the first handover: ``auto`` at once, ``enter`` Enter on this terminal or Start in the PC's browser
+    UI, ``ui`` only the UI (``two-arm-handover`` asks Enter once for both arms). Default: ``auto`` in the simulation,
+    ``enter`` with --hardware.enabled."""
     skip_person_wait: bool = False
     """Go to the observe pose at once instead of waiting for a person (a rehearsal aid; the person is still required
     later, when the arm has the gift and checks they are there)."""
@@ -314,10 +319,12 @@ class HandHandover:
         board: StateBoard,
         clock: Callable[[], float] = time.monotonic,
         sleep: Optional[Callable[[float], None]] = None,
+        control: Optional[RunControl] = None,
     ) -> None:
         self.args, self.plans, self.robot, self.inbox, self.board = args, plans, robot, inbox, board
         self._clock = clock
         self._sleep = sleep or _sleep
+        self.control = control or RunControl(running=True, sleep=self._sleep)
         task = args.task
         self._open, self._hold = task.open_gripper, task.grasp_gripper
         self._park = plans.park_joint_positions
@@ -334,13 +341,19 @@ class HandHandover:
             hardware.playback_slowdown,
             stall_lag_radians=hardware.stall_lag_radians,
             stall_ticks=hardware.stall_ticks,
+            checkpoint=self.control.checkpoint,
         )
 
     def _to_waiting_pose(self, gripper: float) -> None:
-        ramp_to(self.robot, np.append(self.plans.waiting_joint_positions, gripper), WRIST_RAMP_SECONDS)
+        ramp_to(
+            self.robot,
+            np.append(self.plans.waiting_joint_positions, gripper),
+            WRIST_RAMP_SECONDS,
+            checkpoint=self.control.checkpoint,
+        )
 
     def _straighten_wrist(self, gripper: float) -> None:
-        ramp_to(self.robot, np.append(self._park, gripper), WRIST_RAMP_SECONDS)
+        ramp_to(self.robot, np.append(self._park, gripper), WRIST_RAMP_SECONDS, checkpoint=self.control.checkpoint)
 
     def _plan_checked(
         self, waypoints: List[Waypoint], start: np.ndarray, name: str, planner: Optional[IKPlanner] = None
@@ -450,6 +463,7 @@ class HandHandover:
             if message is not None and is_answer(message):
                 return message
             self._sleep(0.02)
+            self.control.checkpoint()
         return None
 
     def _person_stays(self, phase: Phase, timeout_seconds: Optional[float]) -> bool:
@@ -466,6 +480,7 @@ class HandHandover:
             else:
                 present_since = None
             self._sleep(0.02)
+            self.control.checkpoint()
         return False
 
     def _wait_until_clear(self) -> None:
@@ -481,6 +496,7 @@ class HandHandover:
             else:
                 clear_since = None
             self._sleep(0.02)
+            self.control.checkpoint()
 
     # --- the handover -------------------------------------------------------------------------------------------
     def handover_once(self) -> str:
@@ -543,6 +559,7 @@ class HandHandover:
 
         print("open hand -> following it")
         status, joint_positions, still_palms = self._follow_hand(gift)
+        self._set_phase(Phase.IDLE)  # the PC stops looking for the hand while the arm places and backs away
         outcome = "hand_lost"
         if status == FollowStatus.PLACE:
             outcome, joint_positions = self._place(joint_positions, still_palms, gift)
@@ -551,7 +568,7 @@ class HandHandover:
         if retreat is not None:
             self._play(retreat)
         else:
-            ramp_to(self.robot, np.append(self._park, gripper), PARK_RAMP_SECONDS)
+            ramp_to(self.robot, np.append(self._park, gripper), PARK_RAMP_SECONDS, checkpoint=self.control.checkpoint)
         if outcome != "delivered":
             print(f"{outcome.replace('_', ' ')}: putting the gift back")
             self._put_back(gift)
@@ -640,18 +657,45 @@ class HandHandover:
                 return step.status, step.joint_command, []
             next_tick += timestep_seconds
             self._sleep(max(0.0, next_tick - self._clock()))
+            if self.control.checkpoint() > 0.0:  # paused: the hand may have moved, so carry on from now
+                next_tick = self._clock()
 
     def run(self) -> bool:
-        """Handover after handover (one with ``--once``). True if every one ended without an error."""
+        """Handover after handover (one with ``--once``), whenever the run control says running. True if every one
+        ended without an error."""
         while True:
-            outcome = self.handover_once()
-            print(f"handover: {outcome}")
+            self.control.wait_until_running()
+            self.board.notice = ""
+            try:
+                outcome = self.handover_once()
+            except RunStopped:
+                outcome = "stopped"
+                self._unwind_after_stop()
+            self.board.last_outcome = outcome
+            print(f"handover: {outcome}", flush=True)
             if self.args.once:
                 return True
-            self._to_waiting_pose(self._open)
-            self._sleep(self.args.cooldown_seconds)
-            print("waiting for the region of interest to clear ...")
-            self._wait_until_clear()
+            self.control.finished_handover()
+            if outcome == "stopped":
+                continue
+            try:
+                self._to_waiting_pose(self._open)
+                self._sleep(self.args.cooldown_seconds)
+                print("waiting for the region of interest to clear ...")
+                self._wait_until_clear()
+            except RunStopped:
+                self._unwind_after_stop()
+                self.board.last_outcome = "stopped"
+
+    def _unwind_after_stop(self) -> None:
+        """After a stop: back to the waiting pose with the gripper as it is, then wait for Start."""
+        self._set_phase(Phase.IDLE)
+        gripper = float(np.asarray(self.robot.get_joint_pos(), float)[6])
+        if gripper < 0.5:
+            self.board.notice = "stopped with the gripper closed: take out any gift before pressing Start"
+            print(self.board.notice)
+        ramp_to(self.robot, np.append(self.plans.waiting_joint_positions, gripper), PARK_RAMP_SECONDS)
+        self.control.stopped_and_settled()
 
 
 def start_viewer(robot: Robot) -> Callable[[], None]:
@@ -684,6 +728,15 @@ def start_viewer(robot: Robot) -> Callable[[], None]:
         handle.close()
 
     return close
+
+
+def _start_on_enter(control: RunControl) -> None:
+    try:
+        input("The arm is at its look pose. Clear the workspace, hand on the power switch. Press Enter (or Start in "
+              "the PC's browser UI): ")  # fmt: skip
+    except EOFError:
+        return
+    control.command("start")
 
 
 def default_script(args: Args) -> PerceptionScript:
@@ -736,10 +789,12 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
         return
     robot_options = hardware if hardware.enabled else replace(hardware, enabled=True, sim_robots=True)
     inbox = PerceptionInbox()
+    start_from = args.start_from or ("enter" if hardware.enabled else "auto")
+    control = RunControl(running=start_from == "auto")
     completed = False
     with open_robots(robot_options, GripperType(args.gripper), arm_count=1) as [robot]:
-        board = StateBoard(robot.get_joint_pos)
-        server = ArmLinkServer(board.state, inbox, port=args.link.port)
+        board = StateBoard(robot.get_joint_pos, control=control)
+        server = ArmLinkServer(board.state, inbox, port=args.link.port, commands=CommandInbox(control))
         link: Optional[JetsonLink] = None
         scripted: Optional[ScriptedPerception] = None
         close_viewer = start_viewer(robot) if args.viewer else None
@@ -751,9 +806,11 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
                 )
                 scripted.start()
             ramp_to(robot, np.append(plans.waiting_joint_positions, args.task.open_gripper), PARK_RAMP_SECONDS)
-            if hardware.enabled:
-                input("The arm is at its look pose. Clear the workspace, hand on the power switch. Press Enter: ")
-            completed = HandHandover(args, plans, robot, inbox, board).run()
+            if start_from == "enter":
+                threading.Thread(target=_start_on_enter, args=(control,), daemon=True).start()
+            elif start_from == "ui":
+                print("The arm is at its look pose. Waiting for Start in the PC's browser UI.", flush=True)
+            completed = HandHandover(args, plans, robot, inbox, board, control=control).run()
         except ArmStalled as stall:
             print(f"FAIL: {stall}; stopping and lowering the arm")
         except KeyboardInterrupt:

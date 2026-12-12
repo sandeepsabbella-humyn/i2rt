@@ -1,11 +1,12 @@
 """The messages between the PC (camera, detection, positions) and the Jetson (arm, IK, safety), over Ethernet.
 
-The Jetson runs a ``portal`` server on ``DEFAULT_PORT``; the PC is the client and calls two methods, each with one JSON
-string and returning one JSON string:
+The Jetson runs a ``portal`` server per arm (``SIDE_PORTS``: left 11480, right 11481); the PC is the client and calls
+three methods, each with one JSON string and returning one JSON string:
 
 * ``get_state("{}")`` -> ``StateMessage``: the arm's joints, the Jetson's clock and the phase it is in. The PC polls it
   (100 Hz) to know where the wrist camera was for each frame and which detectors the Jetson needs.
 * ``publish(PerceptionMessage)`` -> ``LinkReply``: what the PC saw in one frame, for one phase.
+* ``command(CommandMessage)`` -> ``LinkReply``: start, pause, resume, stop or run one handover (the browser UI).
 
 Frames and units: metres and radians, positions in the **arm base frame** (the arm MJCF's frame, as ``IKPlanner.fk``),
 times in seconds on the **Jetson's monotonic clock**. The PC converts each frame's capture time to the Jetson's clock
@@ -21,8 +22,13 @@ from typing import List, Literal, Optional, Tuple
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 DEFAULT_PORT = 11480
+SIDE_PORTS = {"left": 11480, "right": 11481}
+"""With two arms each Jetson process serves its own port; the PC's worker for that side talks to it."""
+
+Side = Literal["left", "right"]
+RunStateName = Literal["stopped", "running", "paused"]
 
 Vector3 = Tuple[float, float, float]
 
@@ -59,6 +65,23 @@ class StateMessage(_Message):
     """Arm joints 1-6, radians."""
     gripper_position: float
     """0 = closed, 1 = open."""
+    side: Side = "right"
+    """Which arm this is: ``left`` stands at +y of the pair, ``right`` at -y."""
+    run_state: RunStateName = "running"
+    """Set by ``command``: stopped (at the waiting pose), running, or paused (holding where it was)."""
+    last_outcome: str = ""
+    """How the last handover ended (delivered, no_gifts, person_left, stopped, ...); empty before the first."""
+    notice: str = ""
+    """Something the operator must do, e.g. take a gift left in the gripper by a stop."""
+
+
+class CommandMessage(_Message):
+    """PC (the browser UI) -> Jetson: change the arm's run state. Not a safety stop; the hardware e-stop is."""
+
+    protocol_version: int = PROTOCOL_VERSION
+    sequence: int = Field(ge=0)
+    """Must increase from command to command; an older or repeated one is refused."""
+    action: Literal["start", "pause", "resume", "stop", "run_once"]
 
 
 class GiftSighting(_Message):
@@ -109,7 +132,7 @@ class PerceptionMessage(_Message):
 
 
 class LinkReply(_Message):
-    """The Jetson's answer to ``publish``."""
+    """The Jetson's answer to ``publish`` and ``command``."""
 
     accepted: bool
     reason: str = ""
