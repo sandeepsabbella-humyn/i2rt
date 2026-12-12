@@ -6,6 +6,15 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **Two arms, each handing over on its own.** `hand-handover --side left|right`: every position flag is given for
+  the right arm and the left mirrors it about its x-z plane (`for_side`: pick and look bearings, grip yaws, the
+  handover zone, the scripted gifts and hand), and the default link port is the side's (11480 left, 11481 right).
+  Both pick from their outer side, at -70 deg (right) and +70 deg (left), away from the Jetson between them; straight
+  out (+90) would put the left arm's joint 1 past this rig's +85 deg limit. `runner.py two-arm-handover`
+  (`tasks/two_arm_handover.py`) spawns one `hand-handover` process per arm, so neither arm's control thread waits on
+  the other's GIL and one arm's fault stops only that arm; each line printed says which arm printed it. On real arms
+  it waits until both arms are still at their look poses, asks Enter once and starts both over the link; a `kill`
+  of the launcher is passed on to both arms, and its exit code is the worse arm's.
 - **Run control from outside the task, and link protocol 2.** `link/run_control.py`'s `RunControl` (stopped,
   running, paused, run once) is checked before every row `play_together` and `ramp_to` send (`checkpoint=`), at every
   wait for perception and every follow tick. Pause holds the arm on its last row and the schedule resumes where it

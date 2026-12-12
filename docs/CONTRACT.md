@@ -96,8 +96,13 @@ hardware maintenance tools are under `i2rt/motor_config_tool/` (`set_zero.py`, `
 Scenarios: `gift-handover`, `dual-gift-handover`, `dance`, `cooperative-lift`, each with a `-piper` twin (simulation
 only), and `hand-handover` (one YAM; adds `--perception scripted|pc`, `--follow.*`, `--link.*`,
 `--person-return-seconds`, `--calibration` (the wrist camera file, §7: the arm waits with the wrist bent back so that
-camera looks level; `--task.park-wrist-tilt-deg` overrides it), `--skip-person-wait` (a rehearsal aid) and its own
-timings). All five share `CommonArgs`
+camera looks level; `--task.park-wrist-tilt-deg` overrides it), `--skip-person-wait` (a rehearsal aid), `--side
+left|right` (every position flag is given for the right arm, at -y of the pair; the left mirrors it about its x-z plane
+and picks from +70 deg instead of -70; the default link port is 11480 left, 11481 right), `--start-from` and its own
+timings), and `two-arm-handover` (both arms, one `hand-handover` process each: `hand-handover`'s flags for both, plus
+`--left.calibration`, `--right.calibration`, `--left.joint1-range-deg`, `--right.joint1-range-deg`;
+`--hardware.channels` names the left arm's channel first, default `can0 can1`; on real arms one Enter starts both;
+exit code the worse arm's). All share `CommonArgs`
 ([common_args.py](../examples/secret_santa/tasks/common_args.py)). `perception` is the PC side of `hand-handover` and
 moves no arm, so it does not: it takes `--jetson`, `--port`, `--calibration`, `--camera-source` (a device index,
 `/dev/...`, `usb-serial:<serial>`, an `http://...jpg` snapshot URL or a `udp://` / `rtsp://` stream), the
@@ -219,6 +224,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | a wrist camera calibration with `lens_model: fisheye` and other than 4 distortion coefficients | a validation error naming the count: `contracts.py validate-calibration` and `perception` exit 1 with the reason; `hand-handover --calibration` exits 1 with pydantic's `ValidationError` traceback |
 | `perception` with `--process-hz` not above 0 | `SystemExit`: `--process-hz must be positive` |
 | `perception` (the PC service) with a calibration file that fails validation, a camera whose frames are not the calibrated size, a hand model it cannot load, a malformed `--roi`, or both `--gift-reference` and `--save-gift-reference` | `SystemExit` with the reason |
+| `two-arm-handover` with `--calibration`, `--side`, `--link.port`, `--viewer` or `--video`, or with other than two `--hardware.channels` | `SystemExit` with the reason, before either arm starts |
 | `hand-handover --perception scripted` on a real arm (without `--hardware.sim-robots`), `--perception pc` without `--hardware.enabled`, `--viewer`/`--video`, or `scene_2` | `SystemExit` with the reason |
 | demo flags that conflict (`--viewer` with `--hardware.enabled`, `--hardware.channels` without it, the wrong channel count, a Piper on hardware, `--trigger sim` on hardware, `--roi` without a camera trigger, a malformed `--roi`) | `SystemExit` with the reason |
 
@@ -251,6 +257,7 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
   The hand is followed with the gift 10 cm above it (`--follow-gap-metres`) and the gift is lowered onto the still
   palm at `--place-speed`; `--follow.still-seconds-to-release` is renamed `--follow.still-seconds-to-place`; the
   default gift is 8 x 8 x 7 cm; outcomes add `no_palm_depth`, `hand_moved`, `unreachable_palm` and `stopped`.
+  `hand-handover` picks from bearing -70 deg (was -90) and adds `--side left|right`; adds `two-arm-handover`.
 
 - **1.8.0** (2026-12-12): the wrist camera calibration file takes an optional `lens_model` (`pinhole` by default, so
   existing files keep their meaning; `fisheye` takes exactly 4 coefficients). Adds `import-rig-calibration`,

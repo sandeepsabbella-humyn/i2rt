@@ -27,7 +27,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Annotated, Callable, List, Literal, Optional
+from typing import Annotated, Callable, List, Literal, Optional, Tuple
 
 import numpy as np
 import tyro
@@ -39,7 +39,7 @@ from core.joint_limits import model_joint_limits, rig_joint_limits
 from core.planning import IKPlanner, PlannedTrajectory, Waypoint
 from link.arm_server import ArmLinkServer, CommandInbox, PerceptionInbox, StateBoard
 from link.perception_client import JetsonLink
-from link.protocol import DEFAULT_PORT, GiftSighting, HandSighting, PerceptionMessage, Phase
+from link.protocol import SIDE_PORTS, GiftSighting, HandSighting, PerceptionMessage, Phase, Side
 from link.run_control import RunControl, RunStopped
 from link.scripted_perception import PerceptionScript, ScriptedPerception
 from perception.camera_model import WristCameraCalibration
@@ -77,8 +77,18 @@ def default_follow_config() -> FollowConfig:
     return FollowConfig(zone_min=(0.26, -0.12, 0.09), zone_max=(0.32, 0.12, 0.18))
 
 
+OUTER_PICK_BEARING_DEG = -70.0
+"""The right arm picks from its outer side, away from the Jetson between the arms; the left arm mirrors it to +70.
+Straight out (+-90) would put the left arm's joint 1 past this rig's +85 deg limit."""
+
+
 def hand_handover_task() -> TaskConfig:
-    return replace(TaskConfig(), gift_size=GIFT_SIZE_METRES)
+    return replace(TaskConfig(), gift_size=GIFT_SIZE_METRES, pick_bearing_deg=OUTER_PICK_BEARING_DEG)
+
+
+def mirror_y_range(low: Tuple[float, float, float], high: Tuple[float, float, float]) -> tuple:
+    """A box's corners reflected about the x-z plane (y -> -y), still as (lower, upper)."""
+    return (low[0], -high[1], low[2]), (high[0], -low[1], high[2])
 
 
 def _sleep(seconds: float) -> None:
@@ -87,8 +97,8 @@ def _sleep(seconds: float) -> None:
 
 @dataclass
 class LinkOptions:
-    port: int = DEFAULT_PORT
-    """TCP port the Jetson serves the link on."""
+    port: Optional[int] = None
+    """TCP port the Jetson serves the link on. None: the side's (left 11480, right 11481)."""
     perception_max_age_seconds: float = 0.3
     """Perception about a frame older than this counts as nothing seen (except while following, which uses
     --follow.stale-after-seconds)."""
@@ -100,6 +110,9 @@ class Args(CommonArgs):
     """The look pose, the table, the observe pose and the gripper (shared with gift-handover)."""
     follow: FollowConfig = field(default_factory=default_follow_config)
     link: LinkOptions = field(default_factory=LinkOptions)
+    side: Side = "right"
+    """Which arm of the pair this is: ``right`` (at -y, the default for one arm) or ``left``. Every position flag is
+    given for the right arm; the left mirrors it (see ``for_side``)."""
     calibration: Optional[Path] = None
     """The wrist camera's ``wrist_camera.yml`` (the PC's perception service reads the same file). The arm waits with
     its wrist bent back just far enough that this camera looks level, straight ahead; needed with ``--perception pc``.
@@ -139,6 +152,24 @@ class Args(CommonArgs):
     skip_person_wait: bool = False
     """Go to the observe pose at once instead of waiting for a person (a rehearsal aid; the person is still required
     later, when the arm has the gift and checks they are there)."""
+
+
+def for_side(args: Args) -> Args:
+    """The flags as this arm uses them. Positions and bearings are given for the right arm (at -y of the pair); the
+    left arm is its mirror image about its own x-z plane, so it picks from +70 deg and its zone reflects in y."""
+    port = args.link.port if args.link.port is not None else SIDE_PORTS[args.side]
+    args = replace(args, link=replace(args.link, port=port))
+    if args.side == "right":
+        return args
+    task = replace(
+        args.task,
+        pick_bearing_deg=-args.task.pick_bearing_deg,
+        park_bearing_deg=-args.task.park_bearing_deg,
+        pick_yaw_deg=-args.task.pick_yaw_deg,
+        drop_yaw_deg=-args.task.drop_yaw_deg,
+    )
+    zone_min, zone_max = mirror_y_range(args.follow.zone_min, args.follow.zone_max)
+    return replace(args, task=task, follow=replace(args.follow, zone_min=zone_min, zone_max=zone_max))
 
 
 @dataclass
@@ -745,23 +776,25 @@ def default_script(args: Args) -> PerceptionScript:
     top = task.table_z + task.gift_size[2]
     nominal = np.array([task.pick_radius * np.cos(np.radians(task.pick_bearing_deg)),
                         task.pick_radius * np.sin(np.radians(task.pick_bearing_deg))])  # fmt: skip
+    side_sign = -1.0 if args.side == "left" else 1.0  # the script is laid out for the right arm; the left mirrors it
     gifts = [
-        GiftSighting(position=(float(nominal[0] + 0.03), float(nominal[1] + 0.02), top), yaw_radians=0.2,
-                     size_metres=task.gift_size[:2]),
-        GiftSighting(position=(float(nominal[0] - 0.06), float(nominal[1] - 0.06), top), yaw_radians=-0.4,
-                     size_metres=task.gift_size[:2]),
+        GiftSighting(position=(float(nominal[0] + 0.03), float(nominal[1] + side_sign * 0.02), top),
+                     yaw_radians=side_sign * 0.2, size_metres=task.gift_size[:2]),
+        GiftSighting(position=(float(nominal[0] - 0.06), float(nominal[1] - side_sign * 0.06), top),
+                     yaw_radians=side_sign * -0.4, size_metres=task.gift_size[:2]),
     ]  # fmt: skip
     centre = watch_xyz(args.follow)
     following_height = GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION * task.gift_size[2] + args.follow_gap_metres
     palm_height = args.follow.zone_max[2] - following_height - 0.005
     return PerceptionScript(
         gifts=gifts,
-        hand_start=(float(centre[0] - 0.03), float(centre[1] + 0.05), palm_height),
-        hand_rest=(float(centre[0] + 0.02), float(centre[1] - 0.03), palm_height - 0.01),
+        hand_start=(float(centre[0] - 0.03), float(centre[1] + side_sign * 0.05), palm_height),
+        hand_rest=(float(centre[0] + 0.02), float(centre[1] - side_sign * 0.03), palm_height - 0.01),
     )
 
 
 def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
+    args = for_side(args)
     check_flag_combinations(args, arm_count=1)
     hardware = args.hardware
     if args.scene != "scene_1":
@@ -782,6 +815,7 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
     print(
         f"waiting pose: wrist bent back "
         f"{np.degrees(plans.waiting_joint_positions[WRIST_PITCH_JOINT_INDEX] - plans.park_joint_positions[WRIST_PITCH_JOINT_INDEX]):.1f} deg\n"
+        f"{args.side} arm, gifts at bearing {args.task.pick_bearing_deg:+.0f} deg, link port {args.link.port}; "
         f"planned: to observe {len(plans.to_observe.labels)} samples, to watch {len(plans.to_watch.labels)}, "
         f"sweep {len(plans.sweep.labels)}; handover zone {args.follow.zone_min} .. {args.follow.zone_max}"
     )
@@ -793,7 +827,7 @@ def run(args: Annotated[Args, tyro.conf.arg(name="")]) -> None:
     control = RunControl(running=start_from == "auto")
     completed = False
     with open_robots(robot_options, GripperType(args.gripper), arm_count=1) as [robot]:
-        board = StateBoard(robot.get_joint_pos, control=control)
+        board = StateBoard(robot.get_joint_pos, side=args.side, control=control)
         server = ArmLinkServer(board.state, inbox, port=args.link.port, commands=CommandInbox(control))
         link: Optional[JetsonLink] = None
         scripted: Optional[ScriptedPerception] = None
