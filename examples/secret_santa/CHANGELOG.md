@@ -6,6 +6,14 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **CPU perception that shares the PC between two cameras.** `perception/yolo_openvino.py` runs the bundled OpenVINO
+  export itself (letterbox, best class must be person, `cv2.dnn.NMSBoxes` at ultralytics' IoU 0.7) with a fixed
+  `INFERENCE_NUM_THREADS` and the `LATENCY` hint, so neither ultralytics nor torch is imported; its boxes match
+  ultralytics' on `bus.jpg` (IoU > 0.9). `perception/cpu_budget.py` gives each camera (cores - 2) / cameras threads
+  (`--cpu.threads-per-camera`), caps the BLAS pools, runs OpenCV sequentially and, on Linux, pins the process and its
+  ffmpeg to their own cores (`--cpu.pin-cores`); ffmpeg decodes with 2 threads. MediaPipe gets frames at most 960 px
+  wide, its normalised landmarks scaled back to the full frame. Measured on a 1080p frame, Apple M5 Max (18 cores),
+  two cameras at once: 16.7 ms a frame each (ultralytics: 24.4 ms), 307 MB (607 MB), 0.4 s start-up (1.4 s).
 - **Two arms, each handing over on its own.** `hand-handover --side left|right`: every position flag is given for
   the right arm and the left mirrors it about its x-z plane (`for_side`: pick and look bearings, grip yaws, the
   handover zone, the scripted gifts and hand), and the default link port is the side's (11480 left, 11481 right).

@@ -203,11 +203,16 @@ class MediaPipeHands:
     """MediaPipe's hand landmarker on BGR frames. Needs ``pip install mediapipe`` and its model file
     ``hand_landmarker.task`` (see the README); imported only when built, so the rest of the demo does not need it."""
 
-    def __init__(self, model_path: str, max_hands: int = 2, min_confidence: float = 0.5) -> None:
+    def __init__(
+        self, model_path: str, max_hands: int = 2, min_confidence: float = 0.5, max_width: Optional[int] = 960
+    ) -> None:
+        """``max_width``: wider frames are scaled down to it before detection (6 ms a 1080p frame instead of 9 here);
+        landmarks come back normalised, so they are scaled back to the full frame exactly. None: never scale."""
         import mediapipe
         from mediapipe.tasks.python import BaseOptions, vision
 
         self._mediapipe = mediapipe
+        self._max_width = max_width
         self._landmarker = vision.HandLandmarker.create_from_options(
             vision.HandLandmarkerOptions(
                 base_options=BaseOptions(model_asset_path=model_path),
@@ -221,10 +226,16 @@ class MediaPipeHands:
 
     def detect(self, image_bgr: np.ndarray, timestamp_milliseconds: int) -> List[HandLandmarks]:
         """Every hand in the frame. Timestamps must increase from call to call (MediaPipe's video mode)."""
-        image_rgb = np.ascontiguousarray(image_bgr[:, :, ::-1])
+        height, width = image_bgr.shape[:2]
+        detection_image = image_bgr
+        if self._max_width is not None and width > self._max_width:
+            import cv2
+
+            detection_size = (self._max_width, round(height * self._max_width / width))
+            detection_image = cv2.resize(image_bgr, detection_size, interpolation=cv2.INTER_AREA)
+        image_rgb = np.ascontiguousarray(detection_image[:, :, ::-1])
         image = self._mediapipe.Image(image_format=self._mediapipe.ImageFormat.SRGB, data=image_rgb)
         result = self._landmarker.detect_for_video(image, int(timestamp_milliseconds))
-        height, width = image_bgr.shape[:2]
         hands = []
         for landmarks, handedness in zip(result.hand_landmarks, result.handedness, strict=True):
             pixels = np.array([[point.x * width, point.y * height] for point in landmarks])

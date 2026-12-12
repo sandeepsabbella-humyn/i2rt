@@ -106,9 +106,12 @@ exit code the worse arm's). All share `CommonArgs`
 ([common_args.py](../examples/secret_santa/tasks/common_args.py)). `perception` is the PC side of `hand-handover` and
 moves no arm, so it does not: it takes `--jetson`, `--port`, `--calibration`, `--camera-source` (a device index,
 `/dev/...`, `usb-serial:<serial>`, an `http://...jpg` snapshot URL or a `udp://` / `rtsp://` stream), the
-person-detector flags (defaults: `--yolo-model` the bundled INT8 OpenVINO YOLOv8n, which needs `openvino`;
+person-detector flags (defaults: `--yolo-model` the bundled INT8 OpenVINO YOLOv8n, which needs `openvino` and runs
+without ultralytics or torch; a `.pt` model goes through ultralytics;
 `--yolo-confidence 0.85`; `--min-person-height-fraction 0.60`), `--roi`, `--preview` (one window for every phase)
-and `--process-hz` (frames processed a second, default 15; the camera's others are skipped), `--hand-model`, `--gift-reference` / `--save-gift-reference`, `--gifts.*` and `--hands.*`. The
+and `--process-hz` (frames processed a second, default 15; the camera's others are skipped), `--cpu.threads-per-camera`
+(threads the detectors may use; default (cores - 2) / cameras, at least 1; less than 1 is refused) and
+`--cpu.pin-cores` (Linux: pin the camera's process and its ffmpeg to its own cores; default on), `--hand-model`, `--gift-reference` / `--save-gift-reference`, `--gifts.*` and `--hands.*`. The
 shared flags:
 
 | flag | meaning |
@@ -258,6 +261,7 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
   palm at `--place-speed`; `--follow.still-seconds-to-release` is renamed `--follow.still-seconds-to-place`; the
   default gift is 8 x 8 x 7 cm; outcomes add `no_palm_depth`, `hand_moved`, `unreachable_palm` and `stopped`.
   `hand-handover` picks from bearing -70 deg (was -90) and adds `--side left|right`; adds `two-arm-handover`.
+  `perception` adds `--cpu.*`, runs an OpenVINO export without ultralytics, and gives MediaPipe 960-px-wide frames.
 
 - **1.8.0** (2026-12-12): the wrist camera calibration file takes an optional `lens_model` (`pinhole` by default, so
   existing files keep their meaning; `fisheye` takes exactly 4 coefficients). Adds `import-rig-calibration`,

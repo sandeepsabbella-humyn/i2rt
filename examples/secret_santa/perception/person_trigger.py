@@ -8,6 +8,7 @@ import threading
 import time
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -17,6 +18,10 @@ from perception.roi import RegionOfInterest, parse_roi
 SNAPSHOT_POLL_SECONDS = 0.1
 """At most 10 snapshots a second: polling flat out would hold the GIL and starve a robot control thread in the same
 process."""
+
+
+FFMPEG_DECODE_THREADS = 2
+"""Enough to decode 1080p30 H.264 in real time; more only takes cores from the detectors."""
 
 
 @dataclass(frozen=True)
@@ -30,7 +35,6 @@ class PersonDetection:
 
 def _never_stop() -> bool:
     return False
-
 
 
 def resolve_usb_serial(source: str) -> str:
@@ -109,6 +113,7 @@ class CameraPersonTrigger:
         frame_size: Tuple[int, int] = (1280, 720),
         roi: Optional[Sequence[float]] = None,
         roi_min_overlap: float = 0.5,
+        detector_threads: Optional[int] = None,
     ) -> None:
         import cv2
 
@@ -149,8 +154,13 @@ class CameraPersonTrigger:
         self._preview = preview
         self._stall_seconds, self._clear_seconds = stall_timeout_seconds, clear_seconds
         self._yolo_model = None
+        self._openvino_detector = None
         self._hog_detector = None
-        if detector == "yolo":
+        if detector == "yolo" and yolo_device == "cpu" and Path(yolo_model).is_dir():
+            from perception.yolo_openvino import OpenVinoPersonDetector  # torch-free; imports cv2 and openvino
+
+            self._openvino_detector = OpenVinoPersonDetector(yolo_model, yolo_confidence, detector_threads)
+        elif detector == "yolo":
             from ultralytics import YOLO
 
             if yolo_device != "cpu":
@@ -161,11 +171,17 @@ class CameraPersonTrigger:
                         f"--yolo-device {yolo_device} needs a CUDA build of PyTorch, and this one has none "
                         f"(torch {torch.__version__}); on a Jetson install NVIDIA's JetPack wheel"
                     )
+            if detector_threads is not None:
+                import torch
+
+                torch.set_num_threads(detector_threads)
             self._yolo_model = YOLO(yolo_model)  # downloads the weights on first use
             self._yolo_confidence = yolo_confidence
             self._yolo_device = yolo_device
             self._yolo_model.predict(
-                np.zeros((480, 640, 3), np.uint8), device=yolo_device, verbose=False,
+                np.zeros((480, 640, 3), np.uint8),
+                device=yolo_device,
+                verbose=False,
             )  # warm-up: the first call is slow
         else:
             self._hog_detector = cv2.HOGDescriptor()
@@ -192,7 +208,7 @@ class CameraPersonTrigger:
                 input_options += ["-input_format", "h264"]
         ffmpeg_command = [
             "ffmpeg", "-hide_banner", "-loglevel", "fatal",  # fatal: hides the harmless mid-GOP "non-existing PPS"
-            "-fflags", "nobuffer", "-flags", "low_delay",
+            "-fflags", "nobuffer", "-flags", "low_delay", "-threads", str(FFMPEG_DECODE_THREADS),
             *input_options,
             "-i", url, "-vf", f"scale={frame_width}:{frame_height}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
         ]  # fmt: skip
@@ -279,6 +295,8 @@ class CameraPersonTrigger:
 
     def _scored_boxes(self, frame: np.ndarray) -> List[Tuple[Tuple[int, int, int, int], float]]:
         """Person boxes (x0, y0, x1, y1) in pixels, each with the detector's confidence."""
+        if self._openvino_detector is not None:
+            return self._openvino_detector.detect(frame)
         if self._yolo_model is not None:
             result = self._yolo_model.predict(
                 frame, classes=[0], conf=self._yolo_confidence, device=self._yolo_device, verbose=False
@@ -289,7 +307,10 @@ class CameraPersonTrigger:
         small = self._cv2.resize(frame, None, fx=scale, fy=scale)
         found, weights = self._hog_detector.detectMultiScale(small, winStride=(8, 8), padding=(8, 8), scale=1.05)  # type: ignore[union-attr]
         return [
-            ((int(left / scale), int(top / scale), int((left + width) / scale), int((top + height) / scale)), float(weight))
+            (
+                (int(left / scale), int(top / scale), int((left + width) / scale), int((top + height) / scale)),
+                float(weight),
+            )
             for (left, top, width, height), weight in zip(found, np.asarray(weights).ravel(), strict=True)
         ]
 

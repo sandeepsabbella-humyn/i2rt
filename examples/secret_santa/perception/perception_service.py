@@ -33,6 +33,7 @@ import tyro
 from link.protocol import DEFAULT_PORT, GiftSighting, HandSighting, PerceptionMessage, Phase, StateMessage
 
 from perception.camera_model import WristCamera, WristCameraCalibration
+from perception.cpu_budget import CpuOptions, apply_budget, cores_for_camera, threads_per_camera
 from perception.gift_finder import GiftFinder, GiftFinderConfig
 from perception.hand_tracker import INDEX_KNUCKLE, LITTLE_KNUCKLE, HandLandmarks, HandTracker, HandTrackerConfig
 from perception.person_trigger import PersonDetection
@@ -73,6 +74,8 @@ class PerceptionArgs:
     gripper: Literal["linear_4310", "linear_3507", "crank_4310"] = "linear_4310"
     """Must match the Jetson's: forward kinematics runs on the same model."""
     detector: Literal["hog", "yolo"] = "yolo"
+    """``yolo`` with an OpenVINO export folder (the default) runs it on the CPU without ultralytics or torch;
+    a ``.pt`` file goes through ultralytics."""
     yolo_model: str = str(DEFAULT_YOLO_MODEL)
     """YOLO weights: the INT8 OpenVINO export of YOLOv8n by default (half the CPU of ``yolov8n.pt`` at the same person
     confidence; needs ``openvino``), or any Ultralytics model file."""
@@ -98,6 +101,8 @@ class PerceptionArgs:
     """Frames processed (detected and published) per second; the camera's other frames are skipped. At 15 the arm sees
     a frame about every 70 ms, well inside the Jetson's 0.3 s freshness limit, and the following arm (at most
     0.12 m/s) moves under 1 cm between frames; 30 doubles the PC's load for little gain."""
+    cpu: CpuOptions = field(default_factory=CpuOptions)
+    """How many threads the detectors may use, and core pinning on Linux."""
 
 
 class LinkView(Protocol):
@@ -275,8 +280,10 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
 
     try:
         rate_limiter = FrameRateLimiter(args.process_hz)
+        detector_threads = threads_per_camera(1, requested=args.cpu.threads_per_camera)
     except ValueError as error:
         raise SystemExit(str(error)) from None
+    print(apply_budget(detector_threads, cores_for_camera(0, detector_threads) if args.cpu.pin_cores else None))
     if args.gift_reference is not None and args.save_gift_reference is not None:
         raise SystemExit("--gift-reference and --save-gift-reference are exclusive: take the photo first")
     if args.roi is not None:
@@ -316,6 +323,7 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
         frame_size=frame_size,
         roi=args.roi,
         roi_min_overlap=args.roi_min_overlap,
+        detector_threads=detector_threads,
     )
     link = JetsonLink(args.jetson, port=args.port)
     service = PerceptionService(
