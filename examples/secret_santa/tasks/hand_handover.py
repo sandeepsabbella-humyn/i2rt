@@ -98,7 +98,11 @@ class Args(CommonArgs):
     """Where perception comes from: ``scripted`` (a stand-in for the PC, for the simulation and rehearsals with
     --hardware.sim-robots) or ``pc`` (the PC's perception service, over the Ethernet link)."""
     person_confirm_seconds: float = 0.5
-    """A person must stand in the region of interest this long before the arm moves."""
+    """A person must stand in the region of interest this long before the arm moves (holding a hand out, with
+    --wait-for-held-out-hand)."""
+    wait_for_held_out_hand: bool = True
+    """Start only for a person holding a hand out to the arm, not for anyone standing there. Needs the PC's hand pose
+    detector (on by default)."""
     person_return_seconds: float = 10.0
     """With the gift picked, how long to wait for the person to be back in view before putting it back."""
     find_gifts_timeout_seconds: float = 5.0
@@ -242,7 +246,12 @@ def plan_fixed(args: Args) -> FixedPlans:
     failures = check_plan_joint_limits(
         args,
         planner.xml_path,
-        [to_observe.joint_positions, to_watch.joint_positions, sweep.joint_positions, waiting_joint_positions[None, :]],
+        [
+            to_observe.joint_positions,
+            to_watch.joint_positions,
+            sweep.joint_positions,
+            waiting_joint_positions[None, :],
+        ],
         [to_observe.labels, to_watch.labels, sweep.labels, ["waiting"]],
         ["to observe: ", "to watch: ", "sweep: ", "waiting pose: "],
         to_observe.timestep_seconds,
@@ -405,14 +414,15 @@ class HandHandover:
             self._sleep(0.02)
         return None
 
-    def _person_stays(self, phase: Phase, timeout_seconds: Optional[float]) -> bool:
-        """True once a person has been in the region continuously for ``--person-confirm-seconds``."""
+    def _person_stays(self, phase: Phase, timeout_seconds: Optional[float], with_hand_held_out: bool = False) -> bool:
+        """True once a person has been in the region, holding a hand out if ``with_hand_held_out``, continuously for
+        ``--person-confirm-seconds``."""
         self._set_phase(phase)
         started = self._clock()
         present_since: Optional[float] = None
         while timeout_seconds is None or self._clock() - started < timeout_seconds:
             message = self._latest(phase, started)
-            if message is not None and message.person_in_roi:
+            if message is not None and message.person_in_roi and (not with_hand_held_out or message.hand_held_out):
                 present_since = present_since if present_since is not None else self._clock()
                 if self._clock() - present_since >= self.args.person_confirm_seconds:
                     return True
@@ -443,8 +453,9 @@ class HandHandover:
         if self.args.skip_person_wait:
             print("--skip-person-wait: not waiting for a person", flush=True)
         else:
-            print("waiting for a person in the region of interest ...", flush=True)
-            self._person_stays(Phase.WAIT_FOR_PERSON, timeout_seconds=None)
+            waiting_for = "a person holding a hand out" if self.args.wait_for_held_out_hand else "a person"
+            print(f"waiting for {waiting_for} in the region of interest ...", flush=True)
+            self._person_stays(Phase.WAIT_FOR_PERSON, None, with_hand_held_out=self.args.wait_for_held_out_hand)
         print("person -> looking for gifts")
         self._straighten_wrist(self._open)
         self._play(self.plans.to_observe)

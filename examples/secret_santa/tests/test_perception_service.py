@@ -10,6 +10,7 @@ from link.protocol import Phase, StateMessage
 from perception.gift_finder import GiftFinder
 from perception.hand_tracker import HandLandmarks, HandTracker
 from perception.perception_service import PerceptionService, choose_hand, load_gift_reference
+from perception.person_trigger import PersonView
 from test_gift_finder import CONFIG, GIFTS, observe_pose, render
 from test_gift_finder import make_camera as make_gift_camera
 from test_hand_tracker import PALM_CENTRE, PALM_WIDTH, hand_points, looking_down, seen
@@ -56,7 +57,8 @@ def make_service(link: FakeLink, poses: Dict[int, np.ndarray], camera_kind: str 
     camera = make_hand_camera() if camera_kind == "hand" else make_gift_camera()
     finder, hands = GiftFinder(camera, CONFIG), ScriptedHands()
     service = PerceptionService(
-        link, lambda joints: poses[int(joints[0])], LATENCY, lambda image: person, finder, hands, HandTracker(camera),
+        link, lambda joints: poses[int(joints[0])], LATENCY, lambda image: PersonView(person, hand_held_out=person),
+        finder, hands, HandTracker(camera),
         reference_path=reference_path,
     )  # fmt: skip
     return service, finder, hands
@@ -71,7 +73,7 @@ def test_the_person_answer_is_stamped_with_the_frame_time_on_the_jetson_clock() 
     message = service.handle_frame(BLANK, arrival_pc_time=0.5)
     link.now_jetson += 1.0
     message = service.handle_frame(BLANK, arrival_pc_time=0.9)
-    assert message is not None and message.person_in_roi is True
+    assert message is not None and message.person_in_roi is True and message.hand_held_out is True
     assert message.frame_time_jetson_seconds == 0.9 - LATENCY + CLOCK_OFFSET
     assert message.gifts is None and message.hand is None
 

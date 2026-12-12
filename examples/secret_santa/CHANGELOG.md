@@ -5,7 +5,32 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 
 ## Unreleased
 
+### Added
+- **The PC perception service tells whether the counted person holds a hand out** (`perception/hand_pose.py`).
+  MediaPipe's lite pose landmarker (`perception/models/pose_landmarker_lite.task`, Apache-2.0, 14 ms a frame on the
+  laptop) runs on the tallest person YOLO counted, cropped to their box. An arm is held out when its wrist is in front
+  of its shoulder, towards the camera, by at least `--hand-pose.min-forward-reach-fraction` (0.4) of the arm's length,
+  using MediaPipe's metric depth estimate: a ratio, so it does not depend on the person's size or distance. On the left
+  wrist camera, one person going through arms down, right out, left out and both out read 0.04-0.25 for a lowered
+  arm and 0.58-0.71 for a held-out one, each arm on the correct side; only frames mid-movement fall between. The preview
+  draws both arms' keypoints (green held out, red not, grey not visible enough) with each arm's reach, and the status
+  line adds `hand held out in N/M`. `--hand-pose.no-enabled` turns it off. `CameraPersonTrigger.look` returns a
+  `PersonView` (person present, hand held out, keypoints), and `person_in_frame` is now its first part.
+- **`hand-handover` starts only for a person holding a hand out** (`--wait-for-held-out-hand`, on by default). The PC
+  sends `hand_held_out` with every person answer (link protocol version 2: a version-1 PC or Jetson is refused, so
+  update both), and the Jetson waits until a person is in the region *and* holds a hand out continuously for
+  `--person-confirm-seconds` (0.5 s, about 15 frames), which hides the flicker of an arm mid-movement. The check for
+  the person's return with the gift is still person-only. `--no-wait-for-held-out-hand` restores the old start; the
+  scripted perception holds a hand out whenever its person is there (`PerceptionScript.holds_hand_out`).
+
 ### Changed
+- **The perception service can drop frames** (`--camera-frame-rate`, default 30, every frame the Trinet wrist cameras
+  send). They send 1080p H.264 at a fixed 30 fps whatever is asked of them, so ffmpeg's `fps` filter drops the excess
+  before it is converted, piped and detected; any other reader drops it itself. At 20 the camera, YOLO and hand pose
+  together took about 1.55 cores against 2.0, too little on a 12-core laptop to give up a third of the frames. Shrinking
+  frames to 1280x720 in ffmpeg cost it as much CPU as it saved Python, so they stay at the calibrated 1920x1080, which
+  hand keypoints want anyway. Decoding on the GPU (VAAPI) saved ffmpeg 0.3 of a core and was left out: this laptop's
+  graphics drivers are not reliable.
 - **The perception service runs YOLOv8n as an INT8 OpenVINO model** (`perception/models/yolov8n_int8_openvino_model`,
   the default `--yolo-model`, resolved next to the service so any working directory finds it; needs `openvino`). The
   PyTorch weights ran in float32 on 8 cores, competing with the camera's 1080p H.264 decode, and the live service
@@ -22,6 +47,7 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   image and looked as if nothing was detected; it now draws the boxes in every phase, labelled with the phase.
 
 ### Fixed
+- **The preview's phase label showed the last person box's text instead.** The box loop reused the label's variable.
 - **A restarted perception service was refused by a running Jetson.** Its message numbers started from 0 again, below
   the last one the Jetson held, so every message was refused as not newer. Numbers now start from the wall clock in ms.
 - **The perception preview stayed open with no Jetson running.** The service now processes frames and shows the preview

@@ -1,4 +1,4 @@
-# The i2rt contract, v1.7.0
+# The i2rt contract, v2.0.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -123,12 +123,12 @@ Jetson serves `portal` on TCP port `11480`; the PC calls two methods, each takin
 | method | argument | returns |
 |---|---|---|
 | `get_state` | `"{}"` | `StateMessage`: `protocol_version`, `sequence`, `jetson_time_seconds`, `phase`, `joint_positions` (6, rad), `gripper_position` (0 closed .. 1 open) |
-| `publish` | `PerceptionMessage`: `protocol_version`, `sequence`, `phase`, `frame_time_jetson_seconds`, optional `person_in_roi`, `gifts` (nearest first: top-face centre, yaw, size), `hand` (palm centre and normal, flat/open, palm width, how depth was found, seconds still, confidence) | `LinkReply`: `accepted`, `reason` |
+| `publish` | `PerceptionMessage`: `protocol_version`, `sequence`, `phase`, `frame_time_jetson_seconds`, optional `person_in_roi`, `hand_held_out` (that person holds a hand out to the arm), `gifts` (nearest first: top-face centre, yaw, size), `hand` (palm centre and normal, flat/open, palm width, how depth was found, seconds still, confidence) | `LinkReply`: `accepted`, `reason` |
 
 `phase` is one of `idle`, `wait_for_person`, `find_gifts`, `check_person`, `find_hand`, `follow_hand`. Positions are
 metres in the arm base frame (the arm MJCF's frame); times are seconds on the **Jetson's** monotonic clock (the PC
 converts each frame's capture time, latency taken off, using the clock offset from its fastest `get_state` round
-trips). Protocol version: **1**.
+trips). Protocol version: **2**.
 
 ### 7. The wrist camera calibration file
 
@@ -228,6 +228,10 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
 
 ## Changelog
 
+- **2.0.0** (2026-12-12): link protocol version 2. `PerceptionMessage` gains an optional `hand_held_out`, sent with
+  `person_in_roi`; `hand-handover` now starts only for a person holding a hand out (`--wait-for-held-out-hand`, on by
+  default; `--no-wait-for-held-out-hand` restores the person-only start). Major: a version-1 PC or Jetson is refused by
+  the other side, so both must be updated together. `perception` gains `--hand-pose.*` and `--camera-frame-rate`.
 - **1.7.0** (2026-12-11): adds the wrist camera calibration commands (`print-board`, `calibrate-intrinsics`,
   `calibration-moves` on the Jetson, `calibrate-hand-eye` on the PC, `ik-benchmark`), the intrinsics file and the
   board frame (Inputs §7), and `contracts.py schema intrinsics`. New formats and commands only; nothing existing

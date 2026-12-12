@@ -21,7 +21,7 @@ from typing import List, Literal, Optional, Tuple
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 DEFAULT_PORT = 11480
 
 Vector3 = Tuple[float, float, float]
@@ -32,7 +32,7 @@ class Phase(str, Enum):
 
     IDLE = "idle"
     WAIT_FOR_PERSON = "wait_for_person"
-    """At the look pose: is a person in the region of interest?"""
+    """At the look pose: is a person in the region of interest, and holding a hand out?"""
     FIND_GIFTS = "find_gifts"
     """At the observe pose over the gift region: where are the gifts?"""
     CHECK_PERSON = "check_person"
@@ -103,6 +103,9 @@ class PerceptionMessage(_Message):
     frame_time_jetson_seconds: float
     """When the frame was taken, on the Jetson's clock (the camera's latency already taken off)."""
     person_in_roi: Optional[bool] = None
+    hand_held_out: Optional[bool] = None
+    """With ``person_in_roi``: whether that person holds a hand out to the arm (``perception/hand_pose.py``). None: not
+    looked for (no person counted is False, not None)."""
     gifts: Optional[List[GiftSighting]] = None
     """Every gift found, nearest to the arm base first. None: not looked for; []: looked, none found."""
     hand: Optional[HandSighting] = None

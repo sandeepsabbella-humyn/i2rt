@@ -8,7 +8,8 @@ Run it on the PC while the Jetson runs ``hand-handover --hardware.enabled --perc
 For each camera frame it asks the Jetson which phase the task is in, runs only what that phase needs, and publishes
 the answer (``link/protocol.py``):
 
-- ``wait_for_person`` / ``check_person``: is a person in the region of interest (YOLO or HOG, ``--roi``);
+- ``wait_for_person`` / ``check_person``: is a person in the region of interest (YOLO or HOG, ``--roi``), and is
+  that person holding a hand out (``perception/hand_pose.py``);
 - ``find_gifts``: where the gifts are (``perception/gift_finder.py``, against a photo of the empty table);
 - ``find_hand`` / ``follow_hand``: where the open palm is (``perception/hand_tracker.py``, MediaPipe).
 
@@ -35,7 +36,9 @@ from link.protocol import DEFAULT_PORT, HandSighting, PerceptionMessage, Phase, 
 
 from perception.camera_model import WristCamera, WristCameraCalibration
 from perception.gift_finder import GiftFinder, GiftFinderConfig
+from perception.hand_pose import HandPoseConfig
 from perception.hand_tracker import INDEX_KNUCKLE, LITTLE_KNUCKLE, HandLandmarks, HandTracker, HandTrackerConfig
+from perception.person_trigger import PersonView
 
 REFERENCE_SETTLE_SECONDS = 1.0
 STATUS_EVERY_SECONDS = 2.0
@@ -64,6 +67,9 @@ class PerceptionArgs:
     """Device index, ``/dev/...``, ``usb-serial:<serial>`` (the camera wherever it is plugged in), an ``http://...jpg``
     snapshot URL or a ``udp://`` / ``rtsp://`` stream. A ``/dev`` camera is read at the calibrated image size through
     ffmpeg, as H.264 when the camera offers it."""
+    camera_frame_rate: float = 30.0
+    """Frames processed a second, at most; frames beyond it are dropped before they are converted or detected. The
+    Trinet wrist cameras always send 30, so the default takes every one; 20 saves about a fifth of the CPU."""
     arm_type: Literal["yam"] = "yam"
     gripper: Literal["linear_4310", "linear_3507", "crank_4310"] = "linear_4310"
     """Must match the Jetson's: forward kinematics runs on the same model."""
@@ -86,8 +92,10 @@ class PerceptionArgs:
     """Save the next observe-pose frame as the empty-table photo, here. Clear the table first."""
     gifts: GiftFinderConfig = field(default_factory=default_gift_finder_config)
     hands: HandTrackerConfig = field(default_factory=HandTrackerConfig)
+    hand_pose: HandPoseConfig = field(default_factory=HandPoseConfig)
     preview: bool = False
-    """Show the person detector's boxes and the region of interest in a window (needs a display)."""
+    """Show the person detector's boxes, the region of interest and the person's arm keypoints in a window (needs a
+    display)."""
 
 
 class LinkView(Protocol):
@@ -127,14 +135,14 @@ class PerceptionService:
         link: LinkView,
         forward_kinematics: Callable[[np.ndarray], np.ndarray],
         latency_seconds: float,
-        person_in_frame: Callable[[np.ndarray], bool],
+        look_at_person: Callable[[np.ndarray], PersonView],
         gift_finder: GiftFinder,
         hand_detector: Optional[HandDetector],
         hand_tracker: HandTracker,
         reference_path: Optional[Path] = None,
     ) -> None:
         self._link, self._forward_kinematics, self._latency_seconds = link, forward_kinematics, latency_seconds
-        self._person_in_frame, self._gift_finder = person_in_frame, gift_finder
+        self._look_at_person, self._gift_finder = look_at_person, gift_finder
         self._hand_detector, self._hand_tracker = hand_detector, hand_tracker
         self._reference_path = reference_path
         self.reference_saved = False
@@ -163,7 +171,8 @@ class PerceptionService:
 
         fields: dict = {}
         if phase in (Phase.WAIT_FOR_PERSON, Phase.CHECK_PERSON):
-            fields["person_in_roi"] = self._person_in_frame(image_bgr)
+            view = self._look_at_person(image_bgr)
+            fields["person_in_roi"], fields["hand_held_out"] = view.person_present, view.hand_held_out
         elif phase == Phase.FIND_GIFTS:
             gifts = self._find_gifts(image_bgr, tool_pose, frame_time)
             if gifts is None:
@@ -240,6 +249,14 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
         hand_detector = MediaPipeHands(str(args.hand_model))
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         raise SystemExit(f"cannot start the hand detector ({args.hand_model}): {error}") from None
+    hand_pose_detector = None
+    if args.hand_pose.enabled:
+        try:
+            from perception.hand_pose import HandPoseDetector
+
+            hand_pose_detector = HandPoseDetector(args.hand_pose)
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            raise SystemExit(f"cannot start the hand pose detector ({args.hand_pose.model}): {error}") from None
 
     source = int(args.camera_source) if args.camera_source.isdigit() else args.camera_source
     frame_size = (calibration.image_width, calibration.image_height)
@@ -252,15 +269,17 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
         yolo_device=args.yolo_device,
         preview=args.preview,
         frame_size=frame_size,
+        max_frame_rate=args.camera_frame_rate,
         roi=args.roi,
         roi_min_overlap=args.roi_min_overlap,
+        hand_pose=hand_pose_detector,
     )
     link = JetsonLink(args.jetson, port=args.port)
     service = PerceptionService(
         link,
         planner.fk,
         calibration.latency_seconds,
-        trigger.person_in_frame,
+        trigger.look,
         gift_finder,
         hand_detector,
         HandTracker(camera, args.hands),
@@ -270,6 +289,7 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     preview_is_open = False
     ages_at_send: List[float] = []
     person_answers: List[bool] = []
+    hand_held_out_answers: List[bool] = []
     last_status, accepted_before, refused_before, reported_error = time.monotonic(), 0, 0, ""
     try:
         while True:
@@ -291,6 +311,8 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                         ages_at_send.append(sent_jetson_time - message.frame_time_jetson_seconds)
                     if message.person_in_roi is not None:
                         person_answers.append(message.person_in_roi)
+                    if message.hand_held_out is not None:
+                        hand_held_out_answers.append(message.hand_held_out)
                 if args.preview:
                     state = link.latest_state()
                     phase = state.phase if state is not None else None
@@ -318,8 +340,11 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                     )
                 if person_answers:
                     summary += f", person in {sum(person_answers)}/{len(person_answers)}"
+                if hand_held_out_answers:
+                    summary += f", hand held out in {sum(hand_held_out_answers)}/{len(hand_held_out_answers)}"
                 ages_at_send.clear()
                 person_answers.clear()
+                hand_held_out_answers.clear()
                 print(summary + "".join(f"; {note}" for note in notes), flush=True)
                 last_status, accepted_before, refused_before = (
                     time.monotonic(),
@@ -334,4 +359,6 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     finally:
         trigger.close()
         hand_detector.close()
+        if hand_pose_detector is not None:
+            hand_pose_detector.close()
         link.close()

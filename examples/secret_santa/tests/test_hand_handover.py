@@ -147,6 +147,25 @@ def test_an_empty_table_sends_the_arm_back_to_look(plans: FixedPlans, monkeypatc
     assert gripper_openings(robot) == [] and all(command[6] > OPEN_THRESHOLD for command in robot.commands)
 
 
+def test_a_person_who_holds_no_hand_out_does_not_start_the_handover(
+    plans: FixedPlans, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def person_starts_it(holds_hand_out: bool, wait_for_held_out_hand: bool) -> bool:
+        args = replace(fast_args(), wait_for_held_out_hand=wait_for_held_out_hand)
+        robot = RecordingRobot(np.append(plans.park_joint_positions, args.task.open_gripper))
+        inbox, board = PerceptionInbox(), StateBoard(robot.get_joint_pos)
+        script = PerceptionScript(person_arrival_seconds=0.0, holds_hand_out=holds_hand_out)
+        perception = ScriptedPerception(script, board.state, lambda message: None, lambda pc_time: pc_time)
+        monkeypatch.setattr(time, "sleep", lambda seconds: inbox.receive(perception.message_now().model_dump_json()))
+        handover = HandHandover(args, plans, robot, inbox, board)
+        board.set_phase(Phase.WAIT_FOR_PERSON)  # the scripted PC answers the phase it sees
+        return handover._person_stays(Phase.WAIT_FOR_PERSON, 0.2, with_hand_held_out=args.wait_for_held_out_hand)
+
+    assert not person_starts_it(holds_hand_out=False, wait_for_held_out_hand=True)
+    assert person_starts_it(holds_hand_out=True, wait_for_held_out_hand=True)
+    assert person_starts_it(holds_hand_out=False, wait_for_held_out_hand=False)
+
+
 def test_a_zone_out_of_reach_is_refused_at_startup() -> None:
     args = fast_args()
     args.follow = FollowConfig(zone_min=(0.40, -0.12, 0.12), zone_max=(0.48, 0.12, 0.18))

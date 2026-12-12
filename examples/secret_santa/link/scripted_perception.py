@@ -5,7 +5,7 @@ It speaks the real protocol through two callables, so the same script drives the
 following and safety, **not** the detectors (those have their own tests).
 
 The script: a person stands in the region of interest from ``person_arrival_seconds`` until the gripper opens over
-their hand (then they leave); the gifts lie where ``gifts`` says; the open hand appears at ``hand_start`` while the arm looks for it,
+their hand (then they leave), holding a hand out unless ``holds_hand_out`` is False; the gifts lie where ``gifts`` says; the open hand appears at ``hand_start`` while the arm looks for it,
 and moves in a straight line to ``hand_rest`` over ``hand_travel_seconds`` once the follow starts, then keeps still.
 """
 
@@ -22,6 +22,7 @@ from link.protocol import GiftSighting, HandSighting, PerceptionMessage, Phase, 
 @dataclass
 class PerceptionScript:
     person_arrival_seconds: float = 1.0
+    holds_hand_out: bool = True
     gifts: List[GiftSighting] = field(default_factory=list)
     hand_start: Tuple[float, float, float] = (0.36, 0.05, 0.10)
     hand_rest: Tuple[float, float, float] = (0.38, -0.03, 0.09)
@@ -79,6 +80,7 @@ class ScriptedPerception:
         person_present = now - self._started >= self._script.person_arrival_seconds and not self._released
         if phase in (Phase.WAIT_FOR_PERSON, Phase.CHECK_PERSON):
             fields["person_in_roi"] = person_present
+            fields["hand_held_out"] = person_present and self._script.holds_hand_out
         elif phase == Phase.FIND_GIFTS:
             fields["gifts"] = list(self._script.gifts)
         elif phase == Phase.FIND_HAND:

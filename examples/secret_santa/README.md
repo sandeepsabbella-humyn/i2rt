@@ -452,7 +452,8 @@ curl -L -o hand_landmarker.task \
 ```
 
 The perception service runs YOLOv8n as an INT8 OpenVINO model by default (`perception/models/`, made with `yolo export
-model=yolov8n.pt format=openvino int8=True`), hence `openvino`. MediaPipe pulls in `opencv-contrib-python`; left unpinned it installs a newer OpenCV whose `cv2` shadows the repo's.
+model=yolov8n.pt format=openvino int8=True`), hence `openvino`. Whether the person holds a hand out comes from MediaPipe's lite pose landmarker,
+also committed there (`pose_landmarker_lite.task`). MediaPipe pulls in `opencv-contrib-python`; left unpinned it installs a newer OpenCV whose `cv2` shadows the repo's.
 
 Both machines need this repo installed, since the PC computes the camera's pose from the arm's joints with the same
 model. The wrist camera's calibration file is checked with

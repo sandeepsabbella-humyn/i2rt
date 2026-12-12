@@ -7,10 +7,12 @@ import subprocess
 import threading
 import time
 import urllib.request
+from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from perception.hand_pose import HandPose, HandPoseDetector, draw_hand_pose
 from perception.roi import RegionOfInterest, parse_roi
 
 SNAPSHOT_POLL_SECONDS = 0.1
@@ -20,7 +22,6 @@ process."""
 
 def _never_stop() -> bool:
     return False
-
 
 
 def resolve_usb_serial(source: str) -> str:
@@ -51,6 +52,18 @@ def device_compressed_formats(device: str) -> List[str]:
     return formats
 
 
+@dataclass
+class PersonView:
+    """What one frame showed of the person at the table."""
+
+    person_present: bool
+    hand_held_out: Optional[bool] = None
+    """Whether the counted person holds a hand out; False when no person counts or their body is not found, None when
+    there is no hand pose detector."""
+    hand_pose: Optional[HandPose] = None
+    """The counted person's keypoints, when the hand pose detector found them."""
+
+
 class EnterTrigger:
     """Press Enter to pretend a person arrived. For bring-up and sim."""
 
@@ -69,15 +82,17 @@ class CameraPersonTrigger:
     JPEG that the server refreshes (polled in a loop, e.g. the rig's ``/snapshot/<camera>.jpg``), or a ``udp://`` /
     ``rtsp://`` URL (a GoPro). A ``udp://`` or ``rtsp://`` URL is read through an ``ffmpeg`` subprocess, which allows a
     short stream probe (first frame in about 1.6 s, against 6.7 s through OpenCV) and, unlike OpenCV, can be killed and
-    restarted when the stream freezes. Frames are scaled to ``frame_size``. Without ``ffmpeg`` on PATH it falls back to
-    OpenCV.
+    restarted when the stream freezes. Frames are scaled to ``frame_size``, and with ``max_frame_rate`` thinned to at
+    most that many a second (by ffmpeg's ``fps`` filter, before scaling, when it reads the source). Without ``ffmpeg``
+    on PATH it falls back to OpenCV.
 
     With ``roi`` (normalised numbers, see ``perception.roi.parse_roi``) a person counts only inside that region of the
     image, with at least ``roi_min_overlap`` of their box inside it.
 
     ``detector`` is ``"yolo"`` (Ultralytics, COCO class 0 = person; install ``ultralytics`` yourself, it is AGPL-3.0
     and not a repo dependency) or ``"hog"`` (OpenCV's built-in full-body detector, no extra dependency, weak). With
-    ``preview`` a window shows the boxes (needs a display).
+    ``preview`` a window shows the boxes (needs a display). With ``hand_pose`` the tallest counted person's keypoints
+    are found too, and whether they hold a hand out (``look``), and drawn on the preview.
 
     A background thread keeps only the newest frame, so a slow detector skips frames instead of falling behind. If no
     new frame arrives for ``stall_timeout_s`` a warning is printed, nothing fires, and (ffmpeg mode) the reader is
@@ -97,14 +112,17 @@ class CameraPersonTrigger:
         stall_timeout_seconds: float = 3.0,
         clear_seconds: float = 2.0,
         frame_size: Tuple[int, int] = (1280, 720),
+        max_frame_rate: Optional[float] = None,
         roi: Optional[Sequence[float]] = None,
         roi_min_overlap: float = 0.5,
+        hand_pose: Optional[HandPoseDetector] = None,
     ) -> None:
         import cv2
 
         self._cv2 = cv2
         source = resolve_usb_serial(source) if isinstance(source, str) else source
         self._source, self._frame_size = source, frame_size
+        self._min_frame_interval_seconds = 1.0 / max_frame_rate if max_frame_rate else 0.0
         self._uses_ffmpeg = (
             isinstance(source, str)
             and source.startswith(("udp://", "rtsp://", "/dev/"))
@@ -137,6 +155,7 @@ class CameraPersonTrigger:
         self._min_box_height_fraction = min_box_height_fraction
         self._region_of_interest = RegionOfInterest(parse_roi(roi), roi_min_overlap) if roi is not None else None
         self._preview = preview
+        self._hand_pose = hand_pose
         self._stall_seconds, self._clear_seconds = stall_timeout_seconds, clear_seconds
         self._yolo_model = None
         self._hog_detector = None
@@ -155,7 +174,9 @@ class CameraPersonTrigger:
             self._yolo_confidence = yolo_confidence
             self._yolo_device = yolo_device
             self._yolo_model.predict(
-                np.zeros((480, 640, 3), np.uint8), device=yolo_device, verbose=False,
+                np.zeros((480, 640, 3), np.uint8),
+                device=yolo_device,
+                verbose=False,
             )  # warm-up: the first call is slow
         else:
             self._hog_detector = cv2.HOGDescriptor()
@@ -180,11 +201,14 @@ class CameraPersonTrigger:
             input_options = ["-f", "v4l2", "-video_size", f"{frame_width}x{frame_height}"]
             if "h264" in device_compressed_formats(url):
                 input_options += ["-input_format", "h264"]
+        video_filters = [f"scale={frame_width}:{frame_height}"]
+        if self._min_frame_interval_seconds:
+            video_filters.insert(0, f"fps={1.0 / self._min_frame_interval_seconds:g}")
         ffmpeg_command = [
             "ffmpeg", "-hide_banner", "-loglevel", "fatal",  # fatal: hides the harmless mid-GOP "non-existing PPS"
             "-fflags", "nobuffer", "-flags", "low_delay",
             *input_options,
-            "-i", url, "-vf", f"scale={frame_width}:{frame_height}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+            "-i", url, "-vf", ",".join(video_filters), "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
         ]  # fmt: skip
         self._ffmpeg_process = subprocess.Popen(ffmpeg_command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
@@ -207,6 +231,8 @@ class CameraPersonTrigger:
 
     def _store(self, frame: np.ndarray) -> None:
         arrived = time.monotonic()
+        if not self._uses_ffmpeg and arrived - self._last_frame_time < self._min_frame_interval_seconds:
+            return  # ffmpeg thins its own output; any other reader is thinned here
         self._stamped_frame = (frame, arrived)
         self._last_frame_time, self._frame_count = arrived, self._frame_count + 1
 
@@ -279,7 +305,10 @@ class CameraPersonTrigger:
         small = self._cv2.resize(frame, None, fx=scale, fy=scale)
         found, weights = self._hog_detector.detectMultiScale(small, winStride=(8, 8), padding=(8, 8), scale=1.05)  # type: ignore[union-attr]
         return [
-            ((int(left / scale), int(top / scale), int((left + width) / scale), int((top + height) / scale)), float(weight))
+            (
+                (int(left / scale), int(top / scale), int((left + width) / scale), int((top + height) / scale)),
+                float(weight),
+            )
             for (left, top, width, height), weight in zip(found, np.asarray(weights).ravel(), strict=True)
         ]
 
@@ -298,29 +327,54 @@ class CameraPersonTrigger:
             and (self._region_of_interest is None or self._region_of_interest.accepts(box, frame_width, frame_height))
         ]
 
-    def _person_present(self, frame: np.ndarray, label: str = "") -> bool:
+    def look(self, frame: np.ndarray, label: str = "") -> PersonView:
+        """Whether this one frame shows a person who counts (tall enough, inside the ROI), and with a hand pose
+        detector whether they hold a hand out; no confirmation over frames. ``label`` is written on the preview window,
+        if there is one."""
         scored_boxes = self._scored_boxes(frame)
         counted = self.counted_boxes([box for box, _ in scored_boxes], frame.shape[0], frame.shape[1])
+        hand_pose = None
+        if self._hand_pose is not None and counted:
+            tallest = max(counted, key=lambda box: box[3] - box[1])
+            hand_pose = self._hand_pose.look(frame, tallest, int(time.monotonic() * 1000))
+        hand_held_out = None if self._hand_pose is None else hand_pose is not None and hand_pose.hand_held_out
+        view = PersonView(bool(counted), hand_held_out, hand_pose)
         if self._preview:
-            frame = frame.copy()
-            if self._region_of_interest is not None:
-                self._region_of_interest.draw(frame)
-            for (left, top, right, bottom), confidence in scored_boxes:
-                is_counted = (left, top, right, bottom) in counted
-                colour = (0, 255, 0) if is_counted else (0, 165, 255)
-                self._cv2.rectangle(frame, (left, top), (right, bottom), colour, 3)
-                label = f"person {confidence:.2f}" + ("" if is_counted else " (not counted)")
-                self._cv2.putText(frame, label, (left, max(top - 10, 30)), self._cv2.FONT_HERSHEY_SIMPLEX, 1.0, colour, 2)
-            if label:
-                self._cv2.putText(frame, label, (20, 40), self._cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 0), 2)
-            self._cv2.imshow("person trigger", self._cv2.resize(frame, None, fx=0.5, fy=0.5))
-            self._cv2.waitKey(1)
-        return bool(counted)
+            self._show(frame, scored_boxes, counted, hand_pose, label)
+        return view
+
+    def _show(
+        self,
+        frame: np.ndarray,
+        scored_boxes: Sequence[Tuple[Tuple[int, int, int, int], float]],
+        counted: Sequence[Tuple[int, int, int, int]],
+        hand_pose: Optional[HandPose],
+        label: str,
+    ) -> None:
+        cv2 = self._cv2
+        frame = frame.copy()
+        if self._region_of_interest is not None:
+            self._region_of_interest.draw(frame)
+        for (left, top, right, bottom), confidence in scored_boxes:
+            is_counted = (left, top, right, bottom) in counted
+            colour = (0, 255, 0) if is_counted else (0, 165, 255)
+            cv2.rectangle(frame, (left, top), (right, bottom), colour, 3)
+            box_text = f"person {confidence:.2f}" + ("" if is_counted else " (not counted)")
+            cv2.putText(frame, box_text, (left, max(top - 10, 30)), cv2.FONT_HERSHEY_SIMPLEX, 1.0, colour, 2)
+        if hand_pose is not None:
+            draw_hand_pose(frame, hand_pose)
+        if self._hand_pose is not None and counted:
+            held_out = hand_pose is not None and hand_pose.hand_held_out
+            text, colour = ("HAND HELD OUT", (0, 255, 0)) if held_out else ("no hand held out", (0, 0, 255))
+            cv2.putText(frame, text, (20, 90), cv2.FONT_HERSHEY_SIMPLEX, 1.4, colour, 3)
+        if label:
+            cv2.putText(frame, label, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 0), 2)
+        cv2.imshow("person trigger", cv2.resize(frame, None, fx=0.5, fy=0.5))
+        cv2.waitKey(1)
 
     def person_in_frame(self, frame: np.ndarray, label: str = "") -> bool:
-        """Whether this one frame shows a person who counts (tall enough, inside the ROI); no confirmation over frames.
-        ``label`` is written on the preview window, if there is one."""
-        return self._person_present(frame, label)
+        """Whether this one frame shows a person who counts; see ``look``."""
+        return self.look(frame, label).person_present
 
     def wait(self, should_stop: Callable[[], bool] = _never_stop) -> bool:
         """True once a person has been seen in ``confirm_frames`` frames in a row; False if ``should_stop()`` first."""
@@ -329,7 +383,7 @@ class CameraPersonTrigger:
             frame = self._next_frame(should_stop)
             if frame is None:
                 return False
-            seen = seen + 1 if self._person_present(frame) else 0
+            seen = seen + 1 if self.look(frame).person_present else 0
             if seen >= self._confirm_frame_count:
                 return True
 
@@ -341,7 +395,7 @@ class CameraPersonTrigger:
             frame = self._next_frame(should_stop)
             if frame is None:
                 return
-            if self._person_present(frame):
+            if self.look(frame).person_present:
                 clear_since = None
             else:
                 clear_since = clear_since if clear_since is not None else time.monotonic()
