@@ -280,7 +280,8 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
   `perception` adds `--cpu.*`, runs an OpenVINO export without ultralytics, and gives MediaPipe 960-px-wide frames.
   `perception` adds `--arms`, `--left.*` and `--right.*`; its `--port` now defaults to the arm's (11481 for the
   default right arm; it was 11480). Adds the browser UI: `perception --ui.enabled` and `runner.py arm-console`.
-  Adds `runner.py sim-viewer`.
+  Adds `runner.py sim-viewer`. `perception`'s default pick region is now x 0.00..0.20, y -0.40..-0.16 (around the
+  -70 deg pick spot), mirrored for the left arm.
 
 - **1.8.0** (2026-12-12): the wrist camera calibration file takes an optional `lens_model` (`pinhole` by default, so
   existing files keep their meaning; `fisheye` takes exactly 4 coefficients). Adds `import-rig-calibration`,

@@ -54,9 +54,9 @@ second at ``--process-hz 15`` instead of every third frame now and then."""
 
 
 def default_gift_finder_config() -> GiftFinderConfig:
-    """The pick region around hand-handover's default observe pose (``--task.pick-radius 0.30
-    --task.pick-bearing-deg -90``, so x = 0, y = -0.30). Move both together."""
-    return GiftFinderConfig(pick_region_min=(-0.10, -0.42), pick_region_max=(0.10, -0.18))
+    """The pick region around the right arm's default pick spot (``hand-handover``'s pick radius 0.30 m at bearing
+    -70 deg: x = 0.10, y = -0.28), 0.20 x 0.24 m. Move both together; the left arm's is mirrored (``for_camera``)."""
+    return GiftFinderConfig(pick_region_min=(0.00, -0.40), pick_region_max=(0.20, -0.16))
 
 
 @dataclass
@@ -325,8 +325,13 @@ def camera_report(
 def for_camera(args: PerceptionArgs, side: Side) -> PerceptionArgs:
     """The flags of one arm's camera: the top-level ones, overridden by that arm's ``--left.*`` / ``--right.*``."""
     options = args.left if side == "left" else args.right
+    gifts = args.gifts
+    if side == "left":  # every position flag is given for the right arm; the left arm is its mirror image (y -> -y)
+        (x_low, y_low), (x_high, y_high) = gifts.pick_region_min, gifts.pick_region_max
+        gifts = replace(gifts, pick_region_min=(x_low, -y_high), pick_region_max=(x_high, -y_low))
     return replace(
         args,
+        gifts=gifts,
         arms=(side,),
         camera_source=options.camera_source or args.camera_source,
         calibration=options.calibration or args.calibration,

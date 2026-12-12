@@ -6,6 +6,10 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **The pick region follows the arm.** `perception`'s default gift pick region moves to x 0.00..0.20,
+  y -0.40..-0.16, around the right arm's new -70 deg pick spot (the old region, for -90 deg, missed it by 3 mm), and
+  `for_camera` mirrors it for the left arm. The README covers the two arms, the browser UI, the CPU budget and
+  `sim-viewer`.
 - **`runner.py sim-viewer`: both arms in MuJoCo's viewer** (`tasks/sim_viewer.py`; `mjpython` on macOS, which the
   `mujoco` package installs). It builds scene_1's two-arm table with the existing scene code, the left arm at
   y = +0.40 m and the right at -0.40 m with each gift on its outer side, and poses each arm from the joints its Jetson

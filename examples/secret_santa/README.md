@@ -428,7 +428,8 @@ still runs in its own process: the GIL is shared within a process however many c
 
 The hand handover splits the work: the **PC** runs the wrist camera, the detectors and every position calculation;
 the **Jetson** runs the arm, the IK and every safety decision. They talk over a direct RJ45 cable, on
-[link/protocol.py](link/protocol.py)'s messages (`portal` on TCP port 11480, described in `docs/CONTRACT.md`). The
+[link/protocol.py](link/protocol.py)'s messages (`portal`, one TCP port per arm: 11480 left, 11481 right; described in
+`docs/CONTRACT.md`). The
 Jetson never waits on the PC: perception older than its limit counts as nothing seen, and the arm holds or backs out.
 
 A direct cable needs no switch: give each end a fixed address on its own subnet. Find each machine's Ethernet
@@ -437,7 +438,7 @@ interface with `ip link` (on the Jetson Orin Nano it is often not `eth0`), then:
 ```bash
 # on the Jetson
 sudo nmcli connection add type ethernet ifname <interface> con-name robot-link ipv4.method manual ipv4.addresses 192.168.50.2/24
-sudo ufw allow from 192.168.50.1 to any port 11480 proto tcp   # only if ufw is enabled
+sudo ufw allow from 192.168.50.1 to any port 11480:11481 proto tcp   # only if ufw is enabled
 # on the PC
 sudo nmcli connection add type ethernet ifname <interface> con-name robot-link ipv4.method manual ipv4.addresses 192.168.50.1/24
 ping 192.168.50.2
@@ -446,62 +447,112 @@ ping 192.168.50.2
 Only the PC needs the camera and detector packages; only the Jetson needs the CAN adapters. On the PC:
 
 ```bash
-uv pip install ultralytics openvino "mediapipe==0.10.35" "opencv-contrib-python==4.11.0.86"   # contrib at the repo's OpenCV version
+uv pip install openvino "mediapipe==0.10.35" "opencv-contrib-python==4.11.0.86"   # contrib at the repo's OpenCV version
+uv pip install ultralytics   # only for a .pt model (--yolo-model yolov8n.pt) or to export a new OpenVINO model
 curl -L -o hand_landmarker.task \
   https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
 ```
 
 The perception service runs YOLOv8n as an INT8 OpenVINO model by default (`perception/models/`, made with `yolo export
-model=yolov8n.pt format=openvino int8=True`), hence `openvino`. MediaPipe pulls in `opencv-contrib-python`; left unpinned it installs a newer OpenCV whose `cv2` shadows the repo's.
+model=yolov8n.pt format=openvino int8=True`), hence `openvino`. It runs that model itself
+([perception/yolo_openvino.py](perception/yolo_openvino.py)), so neither ultralytics nor torch is loaded: the same
+boxes as ultralytics, at half the memory, and with a thread count it is told. MediaPipe pulls in `opencv-contrib-python`; left unpinned it installs a newer OpenCV whose `cv2` shadows the repo's.
 
 Both machines need this repo installed, since the PC computes the camera's pose from the arm's joints with the same
 model. The wrist camera's calibration file is checked with
 `python examples/secret_santa/contracts.py validate-calibration wrist_camera.yml`.
 
-### The hand handover: `hand-handover` (one arm, in progress)
+### The hand handover: `hand-handover` (one arm) and `two-arm-handover`
 
 The arm waits at the look pose for a person in the region of interest, picks the nearest gift it can reach, carries
-it back, checks the person is still there, then finds their open hand and follows it with the gift held level above
-the palm. Once the hand has been still for 5 s it opens the gripper, backs away and returns to the look pose; it
-waits for the region to clear before the next person. If the person leaves, no open hand shows up, or the hand is
-lost mid-follow, the gift goes back where it was picked up. Every pick, put-back and retreat is planned when it is
-needed and checked against the joint limits before it plays; the follow checks every tick.
+it back, checks the person is still there, then finds their open hand and follows it with the gift held level 10 cm
+above the palm (`--follow-gap-metres`), high enough for the camera to keep seeing the hand. Once the hand has been
+still for 5 s it lowers the gift straight down onto the palm, averaged over those 5 s, at no more than 5 cm/s
+(`--place-speed`), opens the gripper, backs away and returns to the look pose; it waits for the region to clear before
+the next person. The descent is blind (the box hides the palm), so it is refused, and the gift put back, if the palm's
+depth was only assumed from an average hand or the palm moved more than 1.5 cm while "still". If the person leaves, no
+open hand shows up, or the hand is lost mid-follow, the gift goes back where it was picked up. Every move is planned
+when it is needed and checked against the joint limits before it plays; the follow checks every tick. The default gift
+is 8 x 8 x 7 cm (the `linear_4310` opens to 94 mm).
 
 ```bash
 python runner.py hand-handover --dry-run   # plan the fixed paths and check the handover zone is reachable
 python runner.py hand-handover --once      # simulated arm, scripted perception over a real localhost link
 ```
 
-The default handover zone, `--follow.zone-min 0.26 -0.12 0.09 --follow.zone-max 0.36 0.12 0.16` (metres, arm base
-frame), is where a YAM can hold the gift level: measured on the model, the top-down grip reaches x <= 0.36 m up to
-16-17 cm above the table, and x <= 0.44 m only below 11 cm. So the person's hand must come within ~36 cm of the
-arm's base: put the arm at the table's edge facing them. A zone the arm cannot reach is refused at startup.
+The default handover zone, `--follow.zone-min 0.26 -0.12 0.09 --follow.zone-max 0.32 0.12 0.18` (metres, arm base
+frame), is where a YAM can hold the gift level 10 cm above a hand: measured on the model, the top-down grip reaches
+x <= 0.28 m up to 20 cm above the table, x <= 0.36 m up to 17 cm, and x <= 0.44 m only below 11 cm. So the person's
+hand must come within ~32 cm of the arm's base: put the arm at the table's edge facing them. A zone the arm cannot
+reach is refused at startup, and a palm too high to place on is not followed.
+
+**Two arms.** The Jetson sits between the two arms, and each arm hands over on its own: its own person, camera,
+CAN channel and link port. Every position flag is given for the right arm (at -y of the pair); `--side left` mirrors
+it about the arm's x-z plane. Both pick from their outer side, away from the Jetson: -70 deg (right) and +70 deg
+(left), which keeps the left arm's joint 1 inside this rig's -150..+85 deg (straight out, +90, would not; give
+`--left.joint1-range-deg` once the left arm's range is measured). `two-arm-handover` runs one `hand-handover`
+process per arm, so one arm's fault stops only that arm:
+
+```bash
+python runner.py two-arm-handover --once   # both arms, simulated, scripted perception
+# Jetson: rehearse with kinematic arms first, then the real ones (left arm's channel first)
+python runner.py two-arm-handover --hardware.enabled --hardware.sim-robots --perception pc \
+    --left.calibration wrist_camera_left.yml --right.calibration wrist_camera_right.yml
+python runner.py two-arm-handover --hardware.enabled --hardware.channels can0 can1 --hardware.playback-slowdown 3 \
+    --perception pc --left.calibration wrist_camera_left.yml --right.calibration wrist_camera_right.yml
+```
+
+On real arms it waits until both arms are still at their look poses and asks for Enter once; after that the browser
+UI starts, pauses and stops each arm. Ctrl-C (or a `kill`) lowers both.
 
 On the real rig the PC runs the perception service and the Jetson the task:
 
 ```bash
-# PC, once per setup, with the pick region cleared: photograph the empty table from the observe pose
-python runner.py perception --jetson 192.168.50.2 --calibration wrist_camera.yml --save-gift-reference empty_table.npz
-# PC, then
-python runner.py perception --jetson 192.168.50.2 --calibration wrist_camera.yml --gift-reference empty_table.npz \
-    --detector yolo --roi 0.2 0 0.8 1
-# Jetson
-python runner.py hand-handover --hardware.enabled --perception pc
+# PC, once per arm and setup, with the pick region cleared: photograph the empty table from the observe pose
+python runner.py perception --jetson 192.168.50.2 --arms right --calibration wrist_camera_right.yml \
+    --save-gift-reference empty_table_right.npz
+# PC, both cameras and the browser UI on http://127.0.0.1:8080
+python runner.py perception --jetson 192.168.50.2 --arms left right --ui.enabled --roi 0.2 0 0.8 1 \
+    --left.camera-source usb-serial:<left serial> --left.calibration wrist_camera_left.yml \
+    --left.gift-reference empty_table_left.npz \
+    --right.camera-source usb-serial:<right serial> --right.calibration wrist_camera_right.yml \
+    --right.gift-reference empty_table_right.npz
 ```
 
-For the photo, run one handover on the Jetson with the table empty: it finds no gift and returns, and the PC saves
-the frame taken 1 s after the arm reached the observe pose. Retake it when the camera, the table or the light
-changes. The service prints, every 2 s, the phase and how many of its messages the Jetson accepted and refused, with
-the reason for a refusal. `--preview` opens one window for the whole run: the camera's frames with what the
+One arm is the same without the other side: `hand-handover --hardware.enabled --perception pc --calibration
+wrist_camera.yml` on the Jetson (the right arm, port 11481) and `perception --arms right ...` on the PC.
+
+For the photo, run one handover on that arm with the table empty: it finds no gift and returns, and the PC saves the
+frame taken 1 s after the arm reached the observe pose. Retake it when the camera, the table or the light changes.
+Each camera prints, every 2 s, the phase and how many of its messages the Jetson accepted and refused, with the reason
+for a refusal. With one camera, `--preview` opens one window for the whole run: the camera's frames with what the
 current phase found drawn on them (person boxes and the region of interest, the pick region and the gifts with the
 nearest marked, or the hand's landmarks, its palm and how long it has been still), the phase, the frame rate and any
-problem. The service processes 15 frames a second (`--process-hz`) and skips the camera's others, which keeps a frame
-reaching the Jetson about every 70 ms at half the load of 30. The gift finder's pick region (`--gifts.pick-region-min/max`, default x -0.10..0.10,
-y -0.42..-0.18) must cover the task's pick spot (`--task.pick-radius 0.30 --task.pick-bearing-deg -90`): move the two
-together.
+problem. Each camera processes 15 frames a second (`--process-hz`) and skips the others, which keeps a frame reaching
+the Jetson about every 70 ms at half the load of 30. The gift finder's pick region (`--gifts.pick-region-min/max`,
+default x 0.00..0.20, y -0.40..-0.16 for the right arm, mirrored for the left) must cover the task's pick spot
+(`--task.pick-radius 0.30 --task.pick-bearing-deg -70`): move the two together.
 
-Before a real arm: calibrate the wrist camera (next section). The simulated run uses a kinematic arm, so it tests the state
-machine, planning and following, not grasp physics. Rehearse the pair with `--hardware.sim-robots` on the Jetson.
+**CPU.** Each camera runs in its own process with (cores - 2) / cameras threads for its detectors
+(`--cpu.threads-per-camera`), OpenCV sequential and ffmpeg decoding on 2 threads; on Linux each is pinned to its own
+cores (`--cpu.pin-cores`). Measured on an 18-core Apple M5 Max with two 1080p30 cameras: 15-16 frames a second each,
+~120 ms from capture to the Jetson, 1.0-1.3 cores per camera plus 0.25-0.4 for its decoder.
+
+**Browser UI.** `perception --ui.enabled`, or `runner.py arm-console --jetson 192.168.50.2` without cameras (and
+`--jetson 127.0.0.1` for the simulation), serves a page on `http://127.0.0.1:8080`: per arm the camera with its
+detections, the run state, phase, last outcome and any notice, and Start, Pause, Resume, Stop and Run once; Stop both;
+a 3D view of both arms; the Jetsons' replies. Pause holds the arm where it is; Stop brings it back to its waiting pose
+and waits for Start (a gift still in the gripper is reported: take it out). It is local to the PC unless
+`--ui.host` is given: anyone who can open it can start the arms. **None of these buttons is a safety stop: the
+hardware e-stop is.**
+
+**Watching in MuJoCo.** `mjpython runner.py sim-viewer` (macOS; `python` elsewhere) shows both arms on scene_1's table,
+posed from the joints each Jetson process reports, beside `two-arm-handover` in the simulation, a rehearsal or on the
+real arms. The `mujoco` package installs `mjpython`; nothing needs building from source, and MuJoCo's desktop app is
+not used. `--frames-dir` renders PNGs instead of a window.
+
+Before a real arm: calibrate the wrist camera (next section). The simulated run uses a kinematic arm, so it tests the
+state machine, planning and following, not grasp physics. Rehearse with `--hardware.sim-robots` on the Jetson.
 
 ### Calibrating the wrist camera (hand handover)
 

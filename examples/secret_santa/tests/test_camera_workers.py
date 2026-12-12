@@ -82,3 +82,16 @@ def test_the_report_is_a_jpeg_at_most_960_wide() -> None:
     )  # fmt: skip
     decoded = cv2.imdecode(np.frombuffer(report.jpeg, np.uint8), cv2.IMREAD_COLOR)
     assert decoded.shape == (540, REPORT_WIDTH, 3) and report.side == "left"
+
+
+def test_the_pick_region_covers_each_arms_pick_spot_and_mirrors_for_the_left() -> None:
+    from dataclasses import replace as replace_fields
+
+    from tasks.gift_handover import pick_xyz
+    from tasks.hand_handover import Args, for_side
+
+    for side in ("left", "right"):
+        camera = for_camera(PerceptionArgs(), side)  # type: ignore[arg-type]
+        pick = pick_xyz(for_side(replace_fields(Args(), side=side)).task)  # type: ignore[arg-type]
+        (x_low, y_low), (x_high, y_high) = camera.gifts.pick_region_min, camera.gifts.pick_region_max
+        assert x_low + 0.05 < pick[0] < x_high - 0.05 and y_low + 0.05 < pick[1] < y_high - 0.05, side
