@@ -8,7 +8,10 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ### Added
 - **Gifts are found from their edges, with no photo of the empty table** (`perception/gift_finder.py`). At the observe
   pose the PC takes Canny edges in the pick region (thresholds from each frame's brightness, by Otsu), closes gaps,
-  fills each closed outline and projects it onto the table; an outline is a gift only if its footprint fills at least
+  and takes **every area the edges enclose as a candidate of its own**, so boxes that touch, or a box with something
+  just behind it, stay apart (a single filled outline per closed contour merged them). The table is the area that
+  reaches the pick region's border; holes in an area (print) are filled and an area inside another is dropped. Each
+  candidate's outline is projected onto the table, and it is a gift only if its footprint fills at least
   `--gifts.min-rectangularity` (0.85) of its smallest enclosing rectangle, a test made on the table where neither the
   fisheye nor the camera's angle bends a box's sides. Gifts are sent **nearest the gripper's tool centre** (`grasp_site`
   at the observe pose) first, and the Jetson picks the first it can reach, as before. `--gift-reference` and

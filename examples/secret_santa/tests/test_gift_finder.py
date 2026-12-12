@@ -116,6 +116,24 @@ def test_an_outline_that_is_not_box_shaped_is_ignored() -> None:
     assert np.hypot(sighting.position[0] - GIFTS[0][0], sighting.position[1] - GIFTS[0][1]) < 0.01
 
 
+def test_touching_boxes_are_found_apart_and_print_on_a_lid_is_not_a_gift() -> None:
+    camera, tool_pose = make_camera(), observe_pose()
+    large: Gift = (0.30, -0.30, 0.16, 0.10, 0.0, (40, 150, 40))
+    small_in_front: Gift = (0.30, -0.20, 0.10, 0.08, 0.0, (200, 200, 200))  # its far side touches the large box's
+    image = render(camera, tool_pose, [large, small_in_front])
+    label = camera.project(np.array([[0.27, -0.32, GIFT_HEIGHT], [0.33, -0.28, GIFT_HEIGHT]]), tool_pose)
+    cv2.rectangle(image, *(tuple(int(value) for value in corner) for corner in label), (255, 255, 255), -1)
+    cv2.putText(image, "MERRY", tuple(int(value) for value in label[0]), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
+    found = GiftFinder(camera, CONFIG).find(image, tool_pose)
+    assert len(found) == 2
+    for gift in (large, small_in_front):
+        nearest = min(
+            found, key=lambda sighting: np.hypot(sighting.position[0] - gift[0], sighting.position[1] - gift[1])
+        )
+        assert np.hypot(nearest.position[0] - gift[0], nearest.position[1] - gift[1]) < 0.01
+        assert nearest.size_metres[0] == pytest.approx(gift[2], abs=0.012)
+
+
 def test_a_gift_cut_by_the_image_edge_is_ignored() -> None:
     camera, tool_pose = make_camera(), observe_pose(x=0.20, y=-0.15)
     half_out_of_view: Gift = (0.45, -0.40, 0.08, 0.08, 0.0, (40, 40, 200))

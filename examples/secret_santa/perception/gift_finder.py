@@ -1,10 +1,12 @@
 """Find the wrapped gifts on the table from the wrist camera, and where they are in the arm base frame.
 
-No trained detector and no reference photo: nothing but gifts is on the table, so a gift is any closed outline of
+No trained detector and no reference photo: nothing but gifts is on the table, so a gift is any area enclosed by
 **edges** inside the **pick region** (a rectangle on the table, base frame) whose footprint on the table is a
 rectangle. Edges are Canny's, with thresholds from each frame's own brightness (Otsu), so the light may change.
-Gaps in an outline are closed and the outline filled; specks, shadows' soft edges and anything that is not box-shaped
-fall to the size and rectangle tests. The rectangle test runs on the table, after projection, where neither the fisheye
+Gaps in the edges are closed, and every area they enclose is a candidate of its own, so boxes that touch, or a box
+with something just behind it, stay apart. The table is the area that reaches the pick region's border. Print on a
+face encloses areas too: holes in a face are filled, and an area inside another is dropped. Specks, shadows' soft
+edges and anything that is not box-shaped fall to the size and rectangle tests. The rectangle test runs on the table, after projection, where neither the fisheye
 lens nor the camera's angle bends a box's sides.
 
 Gifts are reported nearest first to the **tool centre** at the observe pose (``grasp_site``, the fingertip midpoint).
@@ -14,8 +16,9 @@ outline is its top face plus one or two sides. Projected onto the top faces' pla
 is too big on the side nearest the camera; projected onto the table it is too big on the far side. The box's
 footprint is where the two projections overlap, which removes the side faces' bias for a box of the assumed height.
 
-Limits: gifts that touch in the image merge into one outline (too big or not rectangular, so refused); keep them a
-few centimetres apart. A gift cut by the image's edge is ignored, since its outline is incomplete. A patterned table
+Limits: an edge that does not close (a top face the colour of the side next to it) joins two areas, and print that
+reaches a face's edge splits it; either way the shape is not a rectangle and is refused. A gift cut by the image's
+edge, or by the pick region's, is ignored. A patterned table
 cloth, or anything else on the table, gives edges too.
 """
 
@@ -49,8 +52,21 @@ class GiftFinderConfig:
     """Gaps in an outline up to this wide are closed before it is filled."""
 
 
+EDGE_THICKENING = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+"""Edges are thickened by this before the areas between them are found, so a thin gap does not join two areas."""
+MIN_AREA_PIXELS = 400
+"""Enclosed areas smaller than this are specks (print, texture) and not outlines worth projecting."""
 FOOTPRINT_GRID_METRES = 0.001
 """Cell size of the grid on the table the two projections are intersected on."""
+
+
+def _inside(outline: np.ndarray, other: np.ndarray) -> bool:
+    """Whether ``outline`` lies within ``other`` (print on a face, which is itself an area enclosed by edges)."""
+    if outline is other:
+        return False
+    points = outline.reshape(-1, 2).astype(float)
+    inside = [cv2.pointPolygonTest(other, (point[0], point[1]), False) >= 0 for point in points]
+    return float(np.mean(inside)) >= 0.9
 
 
 def _polygon_overlap(first: np.ndarray, second: np.ndarray) -> Optional[np.ndarray]:
@@ -87,34 +103,37 @@ class GiftFinder:
             cv2.fillPoly(mask, [np.round(pixels).astype(np.int32)], 1)
         return mask.astype(bool)
 
-    def gift_mask(self, image_bgr: np.ndarray, tool_pose: np.ndarray) -> np.ndarray:
-        """Closed edge outlines inside the pick region, filled, cleaned of specks."""
+    def candidate_outlines(self, image_bgr: np.ndarray, tool_pose: np.ndarray) -> List[np.ndarray]:
+        """The outer outline of every area enclosed by edges inside the pick region, holes (print) filled. The table
+        is the area that reaches the pick region's border, and is left out."""
         grey = cv2.GaussianBlur(cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY), (5, 5), 0)
         region = self.pick_region_mask(tool_pose, grey.shape)
         if not region.any():
-            return region
+            return []
         otsu_threshold, _ = cv2.threshold(grey[region], 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         edges = cv2.Canny(grey, otsu_threshold / 2, otsu_threshold)
-        edges[~region] = 0
         gap = self._config.edge_gap_pixels
         edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (gap, gap)))
-        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        mask = np.zeros(grey.shape, np.uint8)
-        cv2.drawContours(mask, contours, -1, 1, thickness=cv2.FILLED)
-        speck = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        return cv2.morphologyEx(mask, cv2.MORPH_OPEN, speck).astype(bool)
+        edges = cv2.dilate(edges, EDGE_THICKENING)
+        enclosed = (edges == 0) & region
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(enclosed.astype(np.uint8), connectivity=4)
+        border = cv2.dilate((~region).astype(np.uint8), EDGE_THICKENING).astype(bool)
+        border[:2, :] = border[-2:, :] = border[:, :2] = border[:, -2:] = True  # a gift cut by the image's edge
+        reaches_the_border = set(np.unique(labels[border & enclosed]).tolist())
+        outlines = []
+        for label in range(1, count):
+            if label in reaches_the_border or stats[label, cv2.CC_STAT_AREA] < MIN_AREA_PIXELS:
+                continue
+            area = cv2.dilate((labels == label).astype(np.uint8), EDGE_THICKENING)  # give back the edges' thickness
+            contours, _ = cv2.findContours(area, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            outlines.append(max(contours, key=cv2.contourArea))
+        return [outline for outline in outlines if not any(_inside(outline, other) for other in outlines)]
 
     def find(self, image_bgr: np.ndarray, tool_pose: np.ndarray) -> List[GiftSighting]:
         """Every gift in the pick region, nearest to the tool centre (``tool_pose``'s origin) first."""
-        mask = self.gift_mask(image_bgr, tool_pose).astype(np.uint8)
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         top_height = self._config.table_height + self._config.gift_height
-        image_height, image_width = mask.shape
         gifts = []
-        for contour in contours:
-            left, top, width, height = cv2.boundingRect(contour)
-            if left <= 1 or top <= 1 or left + width >= image_width - 1 or top + height >= image_height - 1:
-                continue  # cut by the image's edge: the outline is incomplete
+        for contour in self.candidate_outlines(image_bgr, tool_pose):
             footprint = self._footprint(cv2.convexHull(contour).reshape(-1, 2).astype(float), tool_pose, top_height)
             if footprint is None:
                 continue
