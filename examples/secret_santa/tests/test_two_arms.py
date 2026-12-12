@@ -8,6 +8,7 @@ from typing import Optional
 
 import numpy as np
 import pytest
+from core.prefixed_lines import PrefixedLines
 from link.protocol import SIDE_PORTS
 from tasks import two_arm_handover
 from tasks.hand_handover import OUTER_PICK_BEARING_DEG, for_side, mirror_y_range, plan_fixed
@@ -108,7 +109,7 @@ def test_the_exit_code_is_the_worse_arms(codes: tuple, expected: int) -> None:
 
 def test_every_line_says_which_arm_printed_it() -> None:
     buffer = io.StringIO()
-    stream = two_arm_handover._PrefixedLines(buffer, "[left] ")
+    stream = PrefixedLines(buffer, "[left] ")
     stream.write("one\ntw")
     stream.write("o\nthree\n")
     assert buffer.getvalue() == "[left] one\n[left] two\n[left] three\n"

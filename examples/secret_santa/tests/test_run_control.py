@@ -128,9 +128,14 @@ def test_a_command_goes_over_the_link_and_is_answered() -> None:
         assert not refused.accepted and refused.reason == "cannot resume while running"
         assert link.command("stop").accepted and control.state == RunState.STOPPED
         deadline = time.monotonic() + 3.0
-        while link.latest_state() is None and time.monotonic() < deadline:
+        reported = None
+        while time.monotonic() < deadline:  # the poller may still hold a reading from before the stop
+            state = link.latest_state()
+            reported = state.run_state if state is not None else None
+            if reported == "stopped":
+                break
             time.sleep(0.02)
-        assert link.latest_state() is not None and link.latest_state().run_state == "stopped"  # type: ignore[union-attr]
+        assert reported == "stopped", "the Jetson's state reports the stop"
     finally:
         link.close()
         server.close()

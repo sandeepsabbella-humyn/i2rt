@@ -16,11 +16,12 @@ import time
 from dataclasses import dataclass, field, replace
 from multiprocessing.process import BaseProcess
 from pathlib import Path
-from typing import Annotated, Dict, List, Optional, TextIO, Tuple
+from typing import Annotated, Dict, List, Optional, Tuple
 
 import numpy as np
 import tyro
 from core.dual_hardware import resolve_channels
+from core.prefixed_lines import PrefixedLines
 from core.safe_descent import stop_on_termination_signals
 from link.perception_client import JetsonLink
 from link.protocol import SIDE_PORTS, Side
@@ -72,30 +73,9 @@ def side_args(args: Args, side: Side) -> hand_handover.Args:
     return hand_handover.Args(**shared)
 
 
-class _PrefixedLines:
-    """Prefixes every line a process prints with its arm, so the two arms' output can be told apart."""
-
-    def __init__(self, stream: TextIO, prefix: str) -> None:
-        self._stream, self._prefix, self._at_line_start = stream, prefix, True
-
-    def write(self, text: str) -> int:
-        for piece in text.splitlines(keepends=True):
-            if self._at_line_start:
-                self._stream.write(self._prefix)
-            self._stream.write(piece)
-            self._at_line_start = piece.endswith("\n")
-        return len(text)
-
-    def flush(self) -> None:
-        self._stream.flush()
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._stream, name)  # isatty, fileno, encoding, ...: as the terminal's
-
-
 def _run_one_arm(args: hand_handover.Args) -> None:
-    sys.stdout = _PrefixedLines(sys.stdout, f"[{args.side:>5}] ")  # type: ignore[assignment]
-    sys.stderr = _PrefixedLines(sys.stderr, f"[{args.side:>5}] ")  # type: ignore[assignment]
+    sys.stdout = PrefixedLines(sys.stdout, f"[{args.side:>5}] ")  # type: ignore[assignment]
+    sys.stderr = PrefixedLines(sys.stderr, f"[{args.side:>5}] ")  # type: ignore[assignment]
     hand_handover.run(args)
 
 

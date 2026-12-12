@@ -104,7 +104,10 @@ timings), and `two-arm-handover` (both arms, one `hand-handover` process each: `
 `--hardware.channels` names the left arm's channel first, default `can0 can1`; on real arms one Enter starts both;
 exit code the worse arm's). All share `CommonArgs`
 ([common_args.py](../examples/secret_santa/tasks/common_args.py)). `perception` is the PC side of `hand-handover` and
-moves no arm, so it does not: it takes `--jetson`, `--port`, `--calibration`, `--camera-source` (a device index,
+moves no arm, so it does not: it takes `--jetson`, `--arms` (`right` by default, `left`, or `left right`: one camera
+process each, every camera flag below overridable per arm as `--left.*` / `--right.*` for `camera-source`,
+`calibration`, `roi`, `gift-reference` and `port`), `--port` (default the arm's: 11480 left, 11481 right),
+`--calibration`, `--camera-source` (a device index,
 `/dev/...`, `usb-serial:<serial>`, an `http://...jpg` snapshot URL or a `udp://` / `rtsp://` stream), the
 person-detector flags (defaults: `--yolo-model` the bundled INT8 OpenVINO YOLOv8n, which needs `openvino` and runs
 without ultralytics or torch; a `.pt` model goes through ultralytics;
@@ -131,7 +134,7 @@ Geometry is in metres and degrees, in each arm's **base frame**: origin on the b
 ### 6. The secret santa PC <-> Jetson link: `examples/secret_santa/link/protocol.py`
 
 For the hand handover (in progress), the PC runs the wrist cameras and the detectors and the Jetson runs the arms.
-The Jetson serves `portal` per arm: TCP port `11480` (left arm, or the only one) and `11481` (right arm); the PC calls
+The Jetson serves `portal` per arm: TCP port `11480` (left arm) and `11481` (right arm, and a single arm by default); the PC calls
 three methods, each taking and returning one JSON string:
 
 | method | argument | returns |
@@ -227,6 +230,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | a wrist camera calibration with `lens_model: fisheye` and other than 4 distortion coefficients | a validation error naming the count: `contracts.py validate-calibration` and `perception` exit 1 with the reason; `hand-handover --calibration` exits 1 with pydantic's `ValidationError` traceback |
 | `perception` with `--process-hz` not above 0 | `SystemExit`: `--process-hz must be positive` |
 | `perception` (the PC service) with a calibration file that fails validation, a camera whose frames are not the calibrated size, a hand model it cannot load, a malformed `--roi`, or both `--gift-reference` and `--save-gift-reference` | `SystemExit` with the reason |
+| `perception --arms` naming an arm twice or none; two arms with the same camera source, calibration or port, or with `--preview` or `--save-gift-reference` | `SystemExit` with the reason, before any camera opens |
 | `two-arm-handover` with `--calibration`, `--side`, `--link.port`, `--viewer` or `--video`, or with other than two `--hardware.channels` | `SystemExit` with the reason, before either arm starts |
 | `hand-handover --perception scripted` on a real arm (without `--hardware.sim-robots`), `--perception pc` without `--hardware.enabled`, `--viewer`/`--video`, or `scene_2` | `SystemExit` with the reason |
 | demo flags that conflict (`--viewer` with `--hardware.enabled`, `--hardware.channels` without it, the wrong channel count, a Piper on hardware, `--trigger sim` on hardware, `--roi` without a camera trigger, a malformed `--roi`) | `SystemExit` with the reason |
@@ -262,6 +266,8 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
   default gift is 8 x 8 x 7 cm; outcomes add `no_palm_depth`, `hand_moved`, `unreachable_palm` and `stopped`.
   `hand-handover` picks from bearing -70 deg (was -90) and adds `--side left|right`; adds `two-arm-handover`.
   `perception` adds `--cpu.*`, runs an OpenVINO export without ultralytics, and gives MediaPipe 960-px-wide frames.
+  `perception` adds `--arms`, `--left.*` and `--right.*`; its `--port` now defaults to the arm's (11481 for the
+  default right arm; it was 11480).
 
 - **1.8.0** (2026-12-12): the wrist camera calibration file takes an optional `lens_model` (`pinhole` by default, so
   existing files keep their meaning; `fisheye` takes exactly 4 coefficients). Adds `import-rig-calibration`,

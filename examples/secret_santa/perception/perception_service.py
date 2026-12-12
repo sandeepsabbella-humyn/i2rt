@@ -24,20 +24,20 @@ observe pose. Retake it whenever the camera, the table or the lighting changes.
 """
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Callable, List, Literal, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
 import tyro
-from link.protocol import DEFAULT_PORT, GiftSighting, HandSighting, PerceptionMessage, Phase, StateMessage
+from link.protocol import SIDE_PORTS, GiftSighting, HandSighting, PerceptionMessage, Phase, Side, StateMessage
 
 from perception.camera_model import WristCamera, WristCameraCalibration
 from perception.cpu_budget import CpuOptions, apply_budget, cores_for_camera, threads_per_camera
 from perception.gift_finder import GiftFinder, GiftFinderConfig
 from perception.hand_tracker import INDEX_KNUCKLE, LITTLE_KNUCKLE, HandLandmarks, HandTracker, HandTrackerConfig
 from perception.person_trigger import PersonDetection
-from perception.preview import FrameOverlay, PreviewWindow
+from perception.preview import FrameOverlay, PreviewWindow, draw_overlay
 from perception.roi import RegionOfInterest
 
 REFERENCE_SETTLE_SECONDS = 1.0
@@ -59,10 +59,27 @@ def default_gift_finder_config() -> GiftFinderConfig:
 
 
 @dataclass
+class SideCamera:
+    """One arm's camera, where it differs from the top-level flags (which serve a single arm as they are)."""
+
+    camera_source: Optional[str] = None
+    calibration: Optional[Path] = None
+    roi: Optional[Tuple[float, ...]] = None
+    gift_reference: Optional[Path] = None
+    port: Optional[int] = None
+
+
+@dataclass
 class PerceptionArgs:
     jetson: str = "192.168.50.2"
     """The Jetson's address on the robot link."""
-    port: int = DEFAULT_PORT
+    arms: Tuple[Side, ...] = ("right",)
+    """The arms to see for: ``right`` (one arm, the default), ``left``, or ``left right`` (one camera process each,
+    every top-level camera flag overridden per arm by ``--left.*`` / ``--right.*``)."""
+    left: SideCamera = field(default_factory=SideCamera)
+    right: SideCamera = field(default_factory=SideCamera)
+    port: Optional[int] = None
+    """The Jetson's link port. None: the arm's (left 11480, right 11481), as ``hand-handover --side`` serves it."""
     calibration: Path = Path("wrist_camera.yml")
     """The wrist camera's calibration (intrinsics, camera-in-tool pose, latency); check it with ``contracts.py
     validate-calibration``."""
@@ -269,7 +286,89 @@ class PerceptionService:
         return self._hand_tracker.update(landmarks, tool_pose, frame_time)
 
 
+REPORT_EVERY_SECONDS = 0.1
+REPORT_WIDTH = 960
+REPORT_JPEG_QUALITY = 80
+
+
+@dataclass
+class CameraReport:
+    """What one camera's process tells the browser UI, at most ten times a second."""
+
+    side: str
+    jpeg: bytes
+    """The newest processed frame with its overlay, at most ``REPORT_WIDTH`` wide."""
+    phase: str
+    processed_per_second: int
+    frame_age_milliseconds: Optional[float]
+    """How old the last published frame was when it was sent, on the Jetson's clock."""
+    problem: str
+    connected: bool
+
+
+def camera_report(
+    side: str, image_bgr: np.ndarray, overlay: FrameOverlay, status: str, **fields: object
+) -> CameraReport:
+    import cv2
+
+    frame = draw_overlay(image_bgr, overlay, status)
+    if frame.shape[1] > REPORT_WIDTH:
+        frame = cv2.resize(frame, None, fx=REPORT_WIDTH / frame.shape[1], fy=REPORT_WIDTH / frame.shape[1],
+                           interpolation=cv2.INTER_AREA)  # fmt: skip
+    encoded, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, REPORT_JPEG_QUALITY])
+    return CameraReport(side=side, jpeg=jpeg.tobytes() if encoded else b"", **fields)  # type: ignore[arg-type]
+
+
+def for_camera(args: PerceptionArgs, side: Side) -> PerceptionArgs:
+    """The flags of one arm's camera: the top-level ones, overridden by that arm's ``--left.*`` / ``--right.*``."""
+    options = args.left if side == "left" else args.right
+    return replace(
+        args,
+        arms=(side,),
+        camera_source=options.camera_source or args.camera_source,
+        calibration=options.calibration or args.calibration,
+        roi=options.roi if options.roi is not None else args.roi,
+        gift_reference=options.gift_reference or args.gift_reference,
+        port=options.port or args.port or SIDE_PORTS[side],
+    )
+
+
+def check_arms(args: PerceptionArgs) -> List[PerceptionArgs]:
+    """Each arm's camera flags; refuses what cannot work before any camera opens."""
+    if not args.arms or len(set(args.arms)) != len(args.arms):
+        raise SystemExit(f"--arms names each arm once: left, right or both; got {' '.join(args.arms) or 'none'}")
+    cameras = [for_camera(args, side) for side in args.arms]
+    if len(cameras) > 1:
+        if args.preview:
+            raise SystemExit("--preview shows one camera; with two arms use the browser UI (--ui)")
+        if args.save_gift_reference is not None:
+            raise SystemExit("--save-gift-reference takes one arm's photo: run it with --arms left or --arms right")
+        for name in ("camera_source", "calibration", "port"):
+            if getattr(cameras[0], name) == getattr(cameras[1], name):
+                raise SystemExit(f"both arms have the same {name.replace('_', '-')}: give --left.{name.replace('_', '-')} "
+                                 f"and --right.{name.replace('_', '-')}")  # fmt: skip
+    return cameras
+
+
 def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
+    cameras = check_arms(args)
+    if len(cameras) == 1:
+        serve_camera(cameras[0])
+        return
+    from perception.workers import run_workers
+
+    raise SystemExit(run_workers(cameras))
+
+
+def serve_camera(
+    args: PerceptionArgs,
+    camera_index: int = 0,
+    camera_count: int = 1,
+    report: Optional[Callable[[CameraReport], None]] = None,
+    should_stop: Callable[[], bool] = lambda: False,
+) -> None:
+    """One camera, for one arm: read, detect, publish to its Jetson, until ``should_stop`` or Ctrl-C. ``report``
+    receives the overlaid frame and status ten times a second (for the browser UI)."""
     from core.arm_profile import get_arm_profile
     from core.planning import IKPlanner, PlannerConfig
     from link.perception_client import JetsonLink
@@ -280,10 +379,13 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
 
     try:
         rate_limiter = FrameRateLimiter(args.process_hz)
-        detector_threads = threads_per_camera(1, requested=args.cpu.threads_per_camera)
+        detector_threads = threads_per_camera(camera_count, requested=args.cpu.threads_per_camera)
     except ValueError as error:
         raise SystemExit(str(error)) from None
-    print(apply_budget(detector_threads, cores_for_camera(0, detector_threads) if args.cpu.pin_cores else None))
+    pinned_cores = cores_for_camera(camera_index, detector_threads) if args.cpu.pin_cores else None
+    print(apply_budget(detector_threads, pinned_cores))
+    side = args.arms[0]
+    port = args.port if args.port is not None else SIDE_PORTS[side]
     if args.gift_reference is not None and args.save_gift_reference is not None:
         raise SystemExit("--gift-reference and --save-gift-reference are exclusive: take the photo first")
     if args.roi is not None:
@@ -325,7 +427,7 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
         roi_min_overlap=args.roi_min_overlap,
         detector_threads=detector_threads,
     )
-    link = JetsonLink(args.jetson, port=args.port)
+    link = JetsonLink(args.jetson, port=port)
     service = PerceptionService(
         link,
         planner.fk,
@@ -340,13 +442,14 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     )
     preview = PreviewWindow()
     processed_times: List[float] = []
-    print(f"connecting to the Jetson at {args.jetson}:{args.port} ...", flush=True)
+    print(f"{side} arm: connecting to the Jetson at {args.jetson}:{port} ...", flush=True)
     ages_at_send: List[float] = []
     person_answers: List[bool] = []
     last_status, accepted_before, refused_before, reported_error = time.monotonic(), 0, 0, ""
+    last_report = 0.0
     try:
-        while True:
-            stamped = trigger.next_stamped_frame()
+        while not should_stop():
+            stamped = trigger.next_stamped_frame(should_stop)
             if stamped is None:
                 continue
             image_bgr, arrival_pc_time = stamped
@@ -368,9 +471,25 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                         ages_at_send.append(sent_jetson_time - message.frame_time_jetson_seconds)
                     if message.person_in_roi is not None:
                         person_answers.append(message.person_in_roi)
+                age = f", frame age {ages_at_send[-1] * 1000:.0f} ms" if ages_at_send else ""
                 if args.preview:
-                    age = f", frame age {ages_at_send[-1] * 1000:.0f} ms" if ages_at_send else ""
                     preview.show(image_bgr, service.overlay, f"{len(processed_times)} fps{age}")
+                if report is not None and arrival_pc_time - last_report >= REPORT_EVERY_SECONDS:
+                    last_report = arrival_pc_time
+                    state = link.latest_state()
+                    report(
+                        camera_report(
+                            side,
+                            image_bgr,
+                            service.overlay,
+                            f"{len(processed_times)} fps{age}",
+                            phase=state.phase.value if state is not None else "no link",
+                            processed_per_second=len(processed_times),
+                            frame_age_milliseconds=ages_at_send[-1] * 1000 if ages_at_send else None,
+                            problem=service.last_problem,
+                            connected=True,
+                        )
+                    )
             else:  # no Jetson, so nothing is being watched for: close the window
                 preview.close()
             if time.monotonic() - last_status >= STATUS_EVERY_SECONDS:

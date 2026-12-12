@@ -6,6 +6,15 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **One perception process per camera.** `perception --arms left right` checks both arms' flags (`check_arms`:
+  each arm once, no shared camera, calibration or port) and spawns one worker per camera (`perception/workers.py`),
+  each with its own CPU budget, cores and link; `--left.*` / `--right.*` override the top-level camera flags, and
+  each line printed says which arm's camera printed it. A worker hands the parent its newest overlaid frame (a JPEG at
+  most 960 px wide) and status ten times a second through a one-slot queue (`NewestOnly`), for the browser UI. One
+  camera still runs in the process as before (`serve_camera`). `perception --port` now defaults to the arm's port,
+  matching `hand-handover --side`. A `kill` of the parent stops the workers instead of orphaning them. Rehearsed on
+  this Mac with two 1080p30 streams against `two-arm-handover`'s two simulated arms: 14-16 frames a second per
+  camera, 121-123 ms frame age at send, each worker 1.0-1.3 cores plus 0.25-0.4 for its ffmpeg.
 - **CPU perception that shares the PC between two cameras.** `perception/yolo_openvino.py` runs the bundled OpenVINO
   export itself (letterbox, best class must be person, `cv2.dnn.NMSBoxes` at ultralytics' IoU 0.7) with a fixed
   `INFERENCE_NUM_THREADS` and the `LATENCY` hint, so neither ultralytics nor torch is imported; its boxes match
