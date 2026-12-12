@@ -6,6 +6,9 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **`docs/CONTRACT.md` goes to 1.8.0** to cover the changes below: the calibration file's `lens_model`,
+  `import-rig-calibration`, `hand-handover --calibration` / `--skip-person-wait`, `--camera-source usb-serial:...`
+  and the person detector's new defaults.
 - **The perception service runs YOLOv8n as an INT8 OpenVINO model** (`perception/models/yolov8n_int8_openvino_model`,
   the default `--yolo-model`, resolved next to the service so any working directory finds it; needs `openvino`). The
   PyTorch weights ran in float32 on 8 cores, competing with the camera's 1080p H.264 decode, and the live service

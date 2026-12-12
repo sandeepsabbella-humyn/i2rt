@@ -1,4 +1,4 @@
-# The i2rt contract, v1.7.0
+# The i2rt contract, v1.8.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -95,10 +95,14 @@ hardware maintenance tools are under `i2rt/motor_config_tool/` (`set_zero.py`, `
 
 Scenarios: `gift-handover`, `dual-gift-handover`, `dance`, `cooperative-lift`, each with a `-piper` twin (simulation
 only), and `hand-handover` (one YAM; adds `--perception scripted|pc`, `--follow.*`, `--link.*`,
-`--person-return-seconds` and its own timings). All five share `CommonArgs`
+`--person-return-seconds`, `--calibration` (the wrist camera file, §7: the arm waits with the wrist bent back so that
+camera looks level; `--task.park-wrist-tilt-deg` overrides it), `--skip-person-wait` (a rehearsal aid) and its own
+timings). All five share `CommonArgs`
 ([common_args.py](../examples/secret_santa/tasks/common_args.py)). `perception` is the PC side of `hand-handover` and
-moves no arm, so it does not: it takes `--jetson`, `--port`, `--calibration`, `--camera-source`, the person-detector
-and `--roi` flags, `--hand-model`, `--gift-reference` / `--save-gift-reference`, `--gifts.*` and `--hands.*`. The
+moves no arm, so it does not: it takes `--jetson`, `--port`, `--calibration`, `--camera-source` (a device index,
+`/dev/...`, `usb-serial:<serial>`, an `http://...jpg` snapshot URL or a `udp://` / `rtsp://` stream), the
+person-detector flags (defaults: `--yolo-model` the bundled INT8 OpenVINO YOLOv8n, which needs `openvino`;
+`--yolo-confidence 0.85`; `--min-person-height-fraction 0.60`) and `--roi`, `--hand-model`, `--gift-reference` / `--save-gift-reference`, `--gifts.*` and `--hands.*`. The
 shared flags:
 
 | flag | meaning |
@@ -134,9 +138,13 @@ trips). Protocol version: **1**.
 
 YAML, `WristCameraCalibration` (`examples/secret_santa/perception/camera_model.py`): `format_version` (1),
 `image_width`, `image_height`, `camera_matrix` (3x3, pixels), `distortion` (OpenCV, 4/5/8/12/14 coefficients),
-`camera_in_tool` (4x4: the camera's OpenCV optical frame, `+X` right, `+Y` down, `+Z` out of the lens, in the
+`lens_model` (`pinhole`, the default, OpenCV's `calibrateCamera` model; or `fisheye`, OpenCV's `cv2.fisheye` model,
+which takes exactly 4 coefficients k1..k4), `camera_in_tool` (4x4: the camera's OpenCV optical frame, `+X` right, `+Y` down, `+Z` out of the lens, in the
 `grasp_site` tool frame, metres), `latency_seconds`, and optionally `reprojection_error_pixels` and
-`hand_eye_error_metres`. Unknown keys are refused. `calibrate-hand-eye` writes it.
+`hand_eye_error_metres`. Unknown keys are refused. `calibrate-hand-eye` writes it (`pinhole`), and so does
+`import-rig-calibration --rig-file rig.json --arm right|left --latency-seconds S` (`fisheye`), from the rig
+calibration's `rig.json` (`examples/secret_santa/calibration/rig_20261104/`); `rig.json` has no latency, so it is
+given.
 
 The intrinsics file, `CameraIntrinsics` (same module), is the step before: `format_version`, `image_width`,
 `image_height`, `camera_matrix`, `distortion`, `reprojection_error_pixels`, `view_count` (at least 5). Written by
@@ -202,6 +210,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | a link message older than the phase's freshness limit, or for another phase | ignored, as if nothing had arrived |
 | `hand-handover` with a handover zone (`--follow.zone-*`) the arm cannot reach with the gift level, or below the table floor | `PLAN REJECTED: <reason>`, exit 1, before anything moves |
 | `calibrate-intrinsics` with fewer than 5 board views, or photos of different sizes; `calibrate-hand-eye` with fewer than `--min-poses` still poses, or frames of another size than the intrinsics'; `calibration-moves` with fewer than `--min-poses` reachable poses | `SystemExit` with the reason |
+| a wrist camera calibration with `lens_model: fisheye` and other than 4 distortion coefficients | a validation error naming the count: `contracts.py validate-calibration` and `perception` exit 1 with the reason; `hand-handover --calibration` exits 1 with pydantic's `ValidationError` traceback |
 | `perception` (the PC service) with a calibration file that fails validation, a camera whose frames are not the calibrated size, a hand model it cannot load, a malformed `--roi`, or both `--gift-reference` and `--save-gift-reference` | `SystemExit` with the reason |
 | `hand-handover --perception scripted` on a real arm (without `--hardware.sim-robots`), `--perception pc` without `--hardware.enabled`, `--viewer`/`--video`, or `scene_2` | `SystemExit` with the reason |
 | demo flags that conflict (`--viewer` with `--hardware.enabled`, `--hardware.channels` without it, the wrong channel count, a Piper on hardware, `--trigger sim` on hardware, `--roi` without a camera trigger, a malformed `--roi`) | `SystemExit` with the reason |
@@ -227,6 +236,13 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
   ([flow_base](../i2rt/flow_base/README.md), [yumi](../i2rt/yumi/README.md)), not in this contract yet.
 
 ## Changelog
+
+- **1.8.0** (2026-12-12): the wrist camera calibration file takes an optional `lens_model` (`pinhole` by default, so
+  existing files keep their meaning; `fisheye` takes exactly 4 coefficients). Adds `import-rig-calibration`,
+  `hand-handover --calibration` and `--skip-person-wait`, and `perception --camera-source usb-serial:<serial>`. The
+  `perception` service's person detector defaults change: the bundled INT8 OpenVINO YOLOv8n, confidence 0.85 (was
+  0.5) and a person at least 0.60 of the frame tall (was 0.35), so a person who used to count may not; pass the old
+  values to keep the old behaviour. No input that was valid becomes invalid.
 
 - **1.7.0** (2026-12-11): adds the wrist camera calibration commands (`print-board`, `calibrate-intrinsics`,
   `calibration-moves` on the Jetson, `calibrate-hand-eye` on the PC, `ik-benchmark`), the intrinsics file and the
