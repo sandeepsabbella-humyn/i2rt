@@ -31,6 +31,7 @@ from typing import Annotated, Callable, List, Literal, Optional, Protocol, Seque
 import numpy as np
 import tyro
 from link.protocol import SIDE_PORTS, GiftSighting, HandSighting, PerceptionMessage, Phase, Side, StateMessage
+from ui.arm_console import UiOptions
 
 from perception.camera_model import WristCamera, WristCameraCalibration
 from perception.cpu_budget import CpuOptions, apply_budget, cores_for_camera, threads_per_camera
@@ -120,6 +121,8 @@ class PerceptionArgs:
     0.12 m/s) moves under 1 cm between frames; 30 doubles the PC's load for little gain."""
     cpu: CpuOptions = field(default_factory=CpuOptions)
     """How many threads the detectors may use, and core pinning on Linux."""
+    ui: UiOptions = field(default_factory=UiOptions)
+    """The browser UI: every arm's camera, state and run controls (``--ui.enabled``), on 127.0.0.1:8080 by default."""
 
 
 class LinkView(Protocol):
@@ -340,7 +343,7 @@ def check_arms(args: PerceptionArgs) -> List[PerceptionArgs]:
     cameras = [for_camera(args, side) for side in args.arms]
     if len(cameras) > 1:
         if args.preview:
-            raise SystemExit("--preview shows one camera; with two arms use the browser UI (--ui)")
+            raise SystemExit("--preview shows one camera; with two arms use the browser UI (--ui.enabled)")
         if args.save_gift_reference is not None:
             raise SystemExit("--save-gift-reference takes one arm's photo: run it with --arms left or --arms right")
         for name in ("camera_source", "calibration", "port"):
@@ -352,12 +355,28 @@ def check_arms(args: PerceptionArgs) -> List[PerceptionArgs]:
 
 def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     cameras = check_arms(args)
-    if len(cameras) == 1:
+    if len(cameras) == 1 and not args.ui.enabled:
         serve_camera(cameras[0])
         return
-    from perception.workers import run_workers
+    from perception.workers import CameraWorkers, run_workers
 
-    raise SystemExit(run_workers(cameras))
+    def serve_ui(workers: CameraWorkers) -> None:
+        from ui import arm_console
+
+        links = arm_console.open_links(args.jetson, args.arms)
+        try:
+            arm_console.serve(
+                args.ui,
+                links,
+                camera_reports=workers.latest,
+                xml_path=arm_console.model_xml_path(args.arm_type, args.gripper),
+                keep_going=workers.any_alive,
+            )
+        finally:
+            for link in links.values():
+                link.close()
+
+    raise SystemExit(run_workers(cameras, while_running=serve_ui if args.ui.enabled else None))
 
 
 def serve_camera(

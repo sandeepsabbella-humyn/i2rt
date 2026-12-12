@@ -6,6 +6,14 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **Browser UI on the PC** (`ui/arm_console.py`, `viser`, already a dependency). `perception --ui.enabled` serves it
+  beside the camera workers, and `runner.py arm-console` serves it alone (simulation, or cameras run elsewhere), on
+  `127.0.0.1:8080` unless `--ui.host` says otherwise: anyone who can open it can start the arms. Per arm a tab with the
+  camera and its overlay, the run state, phase, last outcome and notice, and Start, Pause, Resume, Stop and Run once,
+  enabled only in the run states that allow them (`available_actions`); Stop both stops every arm not already stopped;
+  a log keeps the Jetsons' last eight answers. The 3D view draws each arm's meshes from the planner's own MuJoCo model,
+  posed by the joints its Jetson reports, rather than adding a URDF loader as a dependency. Rehearsed by driving the
+  console's buttons against `two-arm-handover`'s two simulated arms: start, run once, pause, Stop both.
 - **One perception process per camera.** `perception --arms left right` checks both arms' flags (`check_arms`:
   each arm once, no shared camera, calibration or port) and spawns one worker per camera (`perception/workers.py`),
   each with its own CPU budget, cores and link; `--left.*` / `--right.*` override the top-level camera flags, and

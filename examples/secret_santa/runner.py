@@ -8,6 +8,8 @@ python runner.py gift-handover-piper --viewer
 python runner.py hand-handover --once          # the Jetson side, simulated
 python runner.py two-arm-handover --once      # both arms, each in its own process
 python runner.py perception --jetson 192.168.50.2   # the PC side of hand-handover
+python runner.py perception --arms left right --ui.enabled ...   # both cameras and the browser UI
+python runner.py arm-console                    # the browser UI alone (simulation)
 python runner.py --help
 """
 
@@ -23,6 +25,7 @@ from tasks import (
     hand_handover,
     two_arm_handover,
 )
+from ui import arm_console
 
 SCENARIOS = {
     "gift-handover": gift_handover.run,
@@ -36,6 +39,7 @@ SCENARIOS = {
     "hand-handover": hand_handover.run,
     "two-arm-handover": two_arm_handover.run,
     "perception": perception_service.run,
+    "arm-console": arm_console.run,
     "print-board": camera_intrinsics.print_board,
     "calibrate-intrinsics": camera_intrinsics.run,
     "calibration-moves": calibration_moves.run,

@@ -107,6 +107,7 @@ exit code the worse arm's). All share `CommonArgs`
 moves no arm, so it does not: it takes `--jetson`, `--arms` (`right` by default, `left`, or `left right`: one camera
 process each, every camera flag below overridable per arm as `--left.*` / `--right.*` for `camera-source`,
 `calibration`, `roi`, `gift-reference` and `port`), `--port` (default the arm's: 11480 left, 11481 right),
+`--ui.enabled` / `--ui.host` / `--ui.port` (the browser UI, below),
 `--calibration`, `--camera-source` (a device index,
 `/dev/...`, `usb-serial:<serial>`, an `http://...jpg` snapshot URL or a `udp://` / `rtsp://` stream), the
 person-detector flags (defaults: `--yolo-model` the bundled INT8 OpenVINO YOLOv8n, which needs `openvino` and runs
@@ -149,6 +150,14 @@ converts each frame's capture time, latency taken off, using the clock offset fr
 trips). Protocol version: **2**. `command` is the browser UI's run control: pause holds the arm where it is, stop
 brings it back to its waiting pose with the gripper as it was and waits for start, run once stops after one handover.
 It is not a safety stop; the hardware e-stop is.
+
+**Browser UI** (`examples/secret_santa/ui/arm_console.py`, `viser`): `perception --ui.enabled` (with the cameras) or
+`runner.py arm-console --jetson <address> --arms left right` (without) serves `http://127.0.0.1:8080`; it binds to
+`--ui.host` (default `127.0.0.1`, this PC only) and `--ui.port`. Per arm: the camera with the detections drawn on it
+(at most 960 px wide, 10 a second), `run_state`, `phase`, `last_outcome`, `notice`, frames a second and frame age, and
+Start, Pause, Resume, Stop and Run once, each enabled only in the run states that allow it; page-wide: Stop both, a
+3D view of both arms (bases at y = +0.40 m left and -0.40 m right) and a log of the Jetsons' replies. Every button is
+one `command` call.
 
 ### 7. The wrist camera calibration file
 
@@ -230,6 +239,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | a wrist camera calibration with `lens_model: fisheye` and other than 4 distortion coefficients | a validation error naming the count: `contracts.py validate-calibration` and `perception` exit 1 with the reason; `hand-handover --calibration` exits 1 with pydantic's `ValidationError` traceback |
 | `perception` with `--process-hz` not above 0 | `SystemExit`: `--process-hz must be positive` |
 | `perception` (the PC service) with a calibration file that fails validation, a camera whose frames are not the calibrated size, a hand model it cannot load, a malformed `--roi`, or both `--gift-reference` and `--save-gift-reference` | `SystemExit` with the reason |
+| a browser UI button that the arm's run state does not allow | disabled on the page; sent anyway, the Jetson refuses it (`command` above) |
 | `perception --arms` naming an arm twice or none; two arms with the same camera source, calibration or port, or with `--preview` or `--save-gift-reference` | `SystemExit` with the reason, before any camera opens |
 | `two-arm-handover` with `--calibration`, `--side`, `--link.port`, `--viewer` or `--video`, or with other than two `--hardware.channels` | `SystemExit` with the reason, before either arm starts |
 | `hand-handover --perception scripted` on a real arm (without `--hardware.sim-robots`), `--perception pc` without `--hardware.enabled`, `--viewer`/`--video`, or `scene_2` | `SystemExit` with the reason |
@@ -267,7 +277,7 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
   `hand-handover` picks from bearing -70 deg (was -90) and adds `--side left|right`; adds `two-arm-handover`.
   `perception` adds `--cpu.*`, runs an OpenVINO export without ultralytics, and gives MediaPipe 960-px-wide frames.
   `perception` adds `--arms`, `--left.*` and `--right.*`; its `--port` now defaults to the arm's (11481 for the
-  default right arm; it was 11480).
+  default right arm; it was 11480). Adds the browser UI: `perception --ui.enabled` and `runner.py arm-console`.
 
 - **1.8.0** (2026-12-12): the wrist camera calibration file takes an optional `lens_model` (`pinhole` by default, so
   existing files keep their meaning; `fisheye` takes exactly 4 coefficients). Adds `import-rig-calibration`,
