@@ -6,6 +6,12 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **`runner.py sim-viewer`: both arms in MuJoCo's viewer** (`tasks/sim_viewer.py`; `mjpython` on macOS, which the
+  `mujoco` package installs). It builds scene_1's two-arm table with the existing scene code, the left arm at
+  y = +0.40 m and the right at -0.40 m with each gift on its outer side, and poses each arm from the joints its Jetson
+  process reports over the link, so it watches the simulation, a rehearsal or the real arms alike. Nothing is
+  simulated: a gift rides in the jaws while the gripper is closed on it and stays where it was let go.
+  `--frames-dir` renders PNGs without a window.
 - **Browser UI on the PC** (`ui/arm_console.py`, `viser`, already a dependency). `perception --ui.enabled` serves it
   beside the camera workers, and `runner.py arm-console` serves it alone (simulation, or cameras run elsewhere), on
   `127.0.0.1:8080` unless `--ui.host` says otherwise: anyone who can open it can start the arms. Per arm a tab with the

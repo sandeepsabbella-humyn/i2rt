@@ -102,7 +102,9 @@ and picks from +70 deg instead of -70; the default link port is 11480 left, 1148
 timings), and `two-arm-handover` (both arms, one `hand-handover` process each: `hand-handover`'s flags for both, plus
 `--left.calibration`, `--right.calibration`, `--left.joint1-range-deg`, `--right.joint1-range-deg`;
 `--hardware.channels` names the left arm's channel first, default `can0 can1`; on real arms one Enter starts both;
-exit code the worse arm's). All share `CommonArgs`
+exit code the worse arm's). All share `CommonArgs`; `sim-viewer` (`--jetson`, `--arms`, `--frames-dir`,
+`--seconds`: both arms in MuJoCo's viewer, posed from the joints their Jetson processes report, `mjpython` on macOS)
+and `arm-console` (the browser UI without cameras) only read the link and move nothing
 ([common_args.py](../examples/secret_santa/tasks/common_args.py)). `perception` is the PC side of `hand-handover` and
 moves no arm, so it does not: it takes `--jetson`, `--arms` (`right` by default, `left`, or `left right`: one camera
 process each, every camera flag below overridable per arm as `--left.*` / `--right.*` for `camera-source`,
@@ -278,6 +280,7 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
   `perception` adds `--cpu.*`, runs an OpenVINO export without ultralytics, and gives MediaPipe 960-px-wide frames.
   `perception` adds `--arms`, `--left.*` and `--right.*`; its `--port` now defaults to the arm's (11481 for the
   default right arm; it was 11480). Adds the browser UI: `perception --ui.enabled` and `runner.py arm-console`.
+  Adds `runner.py sim-viewer`.
 
 - **1.8.0** (2026-12-12): the wrist camera calibration file takes an optional `lens_model` (`pinhole` by default, so
   existing files keep their meaning; `fisheye` takes exactly 4 coefficients). Adds `import-rig-calibration`,

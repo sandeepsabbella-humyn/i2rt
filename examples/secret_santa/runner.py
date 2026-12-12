@@ -10,6 +10,7 @@ python runner.py two-arm-handover --once      # both arms, each in its own proce
 python runner.py perception --jetson 192.168.50.2   # the PC side of hand-handover
 python runner.py perception --arms left right --ui.enabled ...   # both cameras and the browser UI
 python runner.py arm-console                    # the browser UI alone (simulation)
+mjpython runner.py sim-viewer                   # both arms in MuJoCo's viewer, from their reported joints
 python runner.py --help
 """
 
@@ -23,6 +24,7 @@ from tasks import (
     dual_gift_handover,
     gift_handover,
     hand_handover,
+    sim_viewer,
     two_arm_handover,
 )
 from ui import arm_console
@@ -38,6 +40,7 @@ SCENARIOS = {
     "dance-piper": dance.run_piper,
     "hand-handover": hand_handover.run,
     "two-arm-handover": two_arm_handover.run,
+    "sim-viewer": sim_viewer.run,
     "perception": perception_service.run,
     "arm-console": arm_console.run,
     "print-board": camera_intrinsics.print_board,
