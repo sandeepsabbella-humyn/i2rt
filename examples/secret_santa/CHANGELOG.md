@@ -6,6 +6,15 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **The perception service has one preview window for the whole hand handover, and processes 15 frames a second.**
+  `perception --preview` used to show the person trigger's window, which ran the person detector on every frame
+  even while the arm looked for or followed the hand, and drew nothing for the gifts or the hand. The service now
+  owns a single window (`perception/preview.py`) and draws each processed frame with what its phase found: person
+  boxes and the ROI, the pick region and the gifts (nearest marked), or the hand's landmarks and palm with its
+  flatness, stillness and how its distance was found. The person detector runs only in the person phases. The
+  trigger reports its boxes through `detect_people` (`PersonDetection`), and the service keeps them in `overlay`.
+  New `--process-hz` (default 15) skips the camera's other frames: on this Mac against a 30 fps 1920x1080 stream
+  the service held 15-16 frames a second with frames 112 ms old at send (100 ms of it the given camera latency).
 - **`docs/CONTRACT.md` goes to 1.8.0** to cover the changes below: the calibration file's `lens_model`,
   `import-rig-calibration`, `hand-handover --calibration` / `--skip-person-wait`, `--camera-source usb-serial:...`
   and the person detector's new defaults.

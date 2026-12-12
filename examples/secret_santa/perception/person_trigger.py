@@ -7,6 +7,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -16,6 +17,15 @@ from perception.roi import RegionOfInterest, parse_roi
 SNAPSHOT_POLL_SECONDS = 0.1
 """At most 10 snapshots a second: polling flat out would hold the GIL and starve a robot control thread in the same
 process."""
+
+
+@dataclass(frozen=True)
+class PersonDetection:
+    box: Tuple[int, int, int, int]
+    """(x0, y0, x1, y1), pixels."""
+    confidence: float
+    counts: bool
+    """Tall enough and, with an ROI, inside it: a person at the table."""
 
 
 def _never_stop() -> bool:
@@ -298,24 +308,28 @@ class CameraPersonTrigger:
             and (self._region_of_interest is None or self._region_of_interest.accepts(box, frame_width, frame_height))
         ]
 
-    def _person_present(self, frame: np.ndarray, label: str = "") -> bool:
+    @property
+    def region_of_interest(self) -> Optional[RegionOfInterest]:
+        return self._region_of_interest
+
+    def detect_people(self, frame: np.ndarray) -> List[PersonDetection]:
+        """Every person box in this one frame, with whether it counts; no confirmation over frames."""
         scored_boxes = self._scored_boxes(frame)
         counted = self.counted_boxes([box for box, _ in scored_boxes], frame.shape[0], frame.shape[1])
+        return [PersonDetection(box, confidence, box in counted) for box, confidence in scored_boxes]
+
+    def _person_present(self, frame: np.ndarray, label: str = "") -> bool:
+        detections = self.detect_people(frame)
         if self._preview:
+            from perception.preview import draw_people
+
             frame = frame.copy()
-            if self._region_of_interest is not None:
-                self._region_of_interest.draw(frame)
-            for (left, top, right, bottom), confidence in scored_boxes:
-                is_counted = (left, top, right, bottom) in counted
-                colour = (0, 255, 0) if is_counted else (0, 165, 255)
-                self._cv2.rectangle(frame, (left, top), (right, bottom), colour, 3)
-                label = f"person {confidence:.2f}" + ("" if is_counted else " (not counted)")
-                self._cv2.putText(frame, label, (left, max(top - 10, 30)), self._cv2.FONT_HERSHEY_SIMPLEX, 1.0, colour, 2)
+            draw_people(frame, detections, self._region_of_interest)
             if label:
                 self._cv2.putText(frame, label, (20, 40), self._cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 0), 2)
             self._cv2.imshow("person trigger", self._cv2.resize(frame, None, fx=0.5, fy=0.5))
             self._cv2.waitKey(1)
-        return bool(counted)
+        return any(detection.counts for detection in detections)
 
     def person_in_frame(self, frame: np.ndarray, label: str = "") -> bool:
         """Whether this one frame shows a person who counts (tall enough, inside the ROI); no confirmation over frames.

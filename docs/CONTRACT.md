@@ -102,7 +102,8 @@ timings). All five share `CommonArgs`
 moves no arm, so it does not: it takes `--jetson`, `--port`, `--calibration`, `--camera-source` (a device index,
 `/dev/...`, `usb-serial:<serial>`, an `http://...jpg` snapshot URL or a `udp://` / `rtsp://` stream), the
 person-detector flags (defaults: `--yolo-model` the bundled INT8 OpenVINO YOLOv8n, which needs `openvino`;
-`--yolo-confidence 0.85`; `--min-person-height-fraction 0.60`) and `--roi`, `--hand-model`, `--gift-reference` / `--save-gift-reference`, `--gifts.*` and `--hands.*`. The
+`--yolo-confidence 0.85`; `--min-person-height-fraction 0.60`), `--roi`, `--preview` (one window for every phase)
+and `--process-hz` (frames processed a second, default 15; the camera's others are skipped), `--hand-model`, `--gift-reference` / `--save-gift-reference`, `--gifts.*` and `--hands.*`. The
 shared flags:
 
 | flag | meaning |
@@ -211,6 +212,7 @@ The printed lines are for people, not a stable machine format (see open items).
 | `hand-handover` with a handover zone (`--follow.zone-*`) the arm cannot reach with the gift level, or below the table floor | `PLAN REJECTED: <reason>`, exit 1, before anything moves |
 | `calibrate-intrinsics` with fewer than 5 board views, or photos of different sizes; `calibrate-hand-eye` with fewer than `--min-poses` still poses, or frames of another size than the intrinsics'; `calibration-moves` with fewer than `--min-poses` reachable poses | `SystemExit` with the reason |
 | a wrist camera calibration with `lens_model: fisheye` and other than 4 distortion coefficients | a validation error naming the count: `contracts.py validate-calibration` and `perception` exit 1 with the reason; `hand-handover --calibration` exits 1 with pydantic's `ValidationError` traceback |
+| `perception` with `--process-hz` not above 0 | `SystemExit`: `--process-hz must be positive` |
 | `perception` (the PC service) with a calibration file that fails validation, a camera whose frames are not the calibrated size, a hand model it cannot load, a malformed `--roi`, or both `--gift-reference` and `--save-gift-reference` | `SystemExit` with the reason |
 | `hand-handover --perception scripted` on a real arm (without `--hardware.sim-robots`), `--perception pc` without `--hardware.enabled`, `--viewer`/`--video`, or `scene_2` | `SystemExit` with the reason |
 | demo flags that conflict (`--viewer` with `--hardware.enabled`, `--hardware.channels` without it, the wrong channel count, a Piper on hardware, `--trigger sim` on hardware, `--roi` without a camera trigger, a malformed `--roi`) | `SystemExit` with the reason |
@@ -242,7 +244,8 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
   `hand-handover --calibration` and `--skip-person-wait`, and `perception --camera-source usb-serial:<serial>`. The
   `perception` service's person detector defaults change: the bundled INT8 OpenVINO YOLOv8n, confidence 0.85 (was
   0.5) and a person at least 0.60 of the frame tall (was 0.35), so a person who used to count may not; pass the old
-  values to keep the old behaviour. No input that was valid becomes invalid.
+  values to keep the old behaviour. `perception` adds `--process-hz` (default 15: it used to process every camera
+  frame) and its `--preview` becomes one window for every phase. No input that was valid becomes invalid.
 
 - **1.7.0** (2026-12-11): adds the wrist camera calibration commands (`print-board`, `calibrate-intrinsics`,
   `calibration-moves` on the Jetson, `calibrate-hand-eye` on the PC, `ik-benchmark`), the intrinsics file and the

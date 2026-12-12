@@ -10,6 +10,7 @@ from link.protocol import Phase, StateMessage
 from perception.gift_finder import GiftFinder
 from perception.hand_tracker import HandLandmarks, HandTracker
 from perception.perception_service import PerceptionService, choose_hand, load_gift_reference
+from perception.person_trigger import PersonDetection
 from test_gift_finder import CONFIG, GIFTS, observe_pose, render
 from test_gift_finder import make_camera as make_gift_camera
 from test_hand_tracker import PALM_CENTRE, PALM_WIDTH, hand_points, looking_down, seen
@@ -56,8 +57,9 @@ def make_service(link: FakeLink, poses: Dict[int, np.ndarray], camera_kind: str 
     camera = make_hand_camera() if camera_kind == "hand" else make_gift_camera()
     finder, hands = GiftFinder(camera, CONFIG), ScriptedHands()
     service = PerceptionService(
-        link, lambda joints: poses[int(joints[0])], LATENCY, lambda image: person, finder, hands, HandTracker(camera),
-        reference_path=reference_path,
+        link, lambda joints: poses[int(joints[0])], LATENCY,
+        lambda image: [PersonDetection((0, 0, 10, 10), 0.9, counts=person)], finder, hands, HandTracker(camera),
+        reference_path=reference_path, camera=camera,
     )  # fmt: skip
     return service, finder, hands
 

@@ -82,12 +82,16 @@ class GiftFinder:
         blurred = cv2.GaussianBlur(image_bgr, (5, 5), 0)
         return cv2.cvtColor(blurred.astype(np.float32) / 255.0, cv2.COLOR_BGR2Lab)
 
-    def pick_region_mask(self, tool_pose: np.ndarray, image_shape: Tuple[int, int]) -> np.ndarray:
-        """The pick region as seen in the image: a boolean mask."""
+    def pick_region_pixels(self, tool_pose: np.ndarray) -> np.ndarray:
+        """The pick region's four corners on the table, (4, 2) pixels; NaN for a corner behind the camera."""
         (x0, y0), (x1, y1) = self._config.pick_region_min, self._config.pick_region_max
         corners = np.array([[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]])
         corners[:, 2] = self._config.table_height
-        pixels = self._camera.project(corners, tool_pose)
+        return self._camera.project(corners, tool_pose)
+
+    def pick_region_mask(self, tool_pose: np.ndarray, image_shape: Tuple[int, int]) -> np.ndarray:
+        """The pick region as seen in the image: a boolean mask."""
+        pixels = self.pick_region_pixels(tool_pose)
         mask = np.zeros(image_shape, np.uint8)
         if not np.isnan(pixels).any():
             cv2.fillPoly(mask, [np.round(pixels).astype(np.int32)], 1)

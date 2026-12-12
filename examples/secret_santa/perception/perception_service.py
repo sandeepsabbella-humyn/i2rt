@@ -28,14 +28,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Callable, List, Literal, Optional, Protocol, Sequence, Tuple
 
-import cv2
 import numpy as np
 import tyro
-from link.protocol import DEFAULT_PORT, HandSighting, PerceptionMessage, Phase, StateMessage
+from link.protocol import DEFAULT_PORT, GiftSighting, HandSighting, PerceptionMessage, Phase, StateMessage
 
 from perception.camera_model import WristCamera, WristCameraCalibration
 from perception.gift_finder import GiftFinder, GiftFinderConfig
 from perception.hand_tracker import INDEX_KNUCKLE, LITTLE_KNUCKLE, HandLandmarks, HandTracker, HandTrackerConfig
+from perception.person_trigger import PersonDetection
+from perception.preview import FrameOverlay, PreviewWindow
+from perception.roi import RegionOfInterest
 
 REFERENCE_SETTLE_SECONDS = 1.0
 STATUS_EVERY_SECONDS = 2.0
@@ -44,6 +46,9 @@ DEFAULT_YOLO_MODEL = Path(__file__).resolve().parent / "models" / "yolov8n_int8_
 30 ms on 8 for the PyTorch weights, with every person frame scoring the same or higher."""
 JETSON_SILENCE_SECONDS = 2.0
 """The Jetson counts as gone after this long without an answer: frames are not processed and the preview closes."""
+EARLY_FRAME_FRACTION = 0.1
+"""A frame up to this fraction of a period early still counts as due, so a 30 fps camera gives a steady 15 frames a
+second at ``--process-hz 15`` instead of every third frame now and then."""
 
 
 def default_gift_finder_config() -> GiftFinderConfig:
@@ -87,7 +92,12 @@ class PerceptionArgs:
     gifts: GiftFinderConfig = field(default_factory=default_gift_finder_config)
     hands: HandTrackerConfig = field(default_factory=HandTrackerConfig)
     preview: bool = False
-    """Show the person detector's boxes and the region of interest in a window (needs a display)."""
+    """Show one window with the camera's frames and, drawn on them, what the current phase found: person boxes and the
+    region of interest, the pick region and the gifts, or the hand and its palm (needs a display)."""
+    process_hz: float = 15.0
+    """Frames processed (detected and published) per second; the camera's other frames are skipped. At 15 the arm sees
+    a frame about every 70 ms, well inside the Jetson's 0.3 s freshness limit, and the following arm (at most
+    0.12 m/s) moves under 1 cm between frames; 30 doubles the PC's load for little gain."""
 
 
 class LinkView(Protocol):
@@ -118,6 +128,35 @@ def load_gift_reference(path: Path) -> Tuple[np.ndarray, np.ndarray]:
         return reference["image_bgr"], reference["tool_pose"]
 
 
+class FrameRateLimiter:
+    """Lets through at most ``rate_hz`` frames a second, by their arrival times."""
+
+    def __init__(self, rate_hz: float) -> None:
+        if rate_hz <= 0:
+            raise ValueError(f"--process-hz must be positive, got {rate_hz}")
+        self._period_seconds = 1.0 / rate_hz
+        self._last_admitted: Optional[float] = None
+
+    def admit(self, arrival_seconds: float) -> bool:
+        due = self._last_admitted is None or (
+            arrival_seconds - self._last_admitted >= self._period_seconds * (1.0 - EARLY_FRAME_FRACTION)
+        )
+        if due:
+            self._last_admitted = arrival_seconds
+        return due
+
+
+def gift_outline(gift: GiftSighting) -> np.ndarray:
+    """(4, 3) corners of the gift's top face, base frame."""
+    length, width = gift.size_metres
+    along = np.array([np.cos(gift.yaw_radians), np.sin(gift.yaw_radians), 0.0]) * length / 2
+    across = np.array([-np.sin(gift.yaw_radians), np.cos(gift.yaw_radians), 0.0]) * width / 2
+    centre = np.asarray(gift.position, float)
+    return np.array(
+        [centre + along + across, centre - along + across, centre - along - across, centre + along - across]
+    )
+
+
 class PerceptionService:
     """Turns one camera frame into one ``PerceptionMessage`` (or None). Holds no camera or socket, so tests drive it
     with synthetic frames and a fake link."""
@@ -127,14 +166,21 @@ class PerceptionService:
         link: LinkView,
         forward_kinematics: Callable[[np.ndarray], np.ndarray],
         latency_seconds: float,
-        person_in_frame: Callable[[np.ndarray], bool],
+        detect_people: Callable[[np.ndarray], List[PersonDetection]],
         gift_finder: GiftFinder,
         hand_detector: Optional[HandDetector],
         hand_tracker: HandTracker,
         reference_path: Optional[Path] = None,
+        camera: Optional[WristCamera] = None,
+        region_of_interest: Optional[RegionOfInterest] = None,
     ) -> None:
+        """``camera`` and ``region_of_interest`` are only for drawing ``overlay``: without a camera nothing is
+        projected into it."""
         self._link, self._forward_kinematics, self._latency_seconds = link, forward_kinematics, latency_seconds
-        self._person_in_frame, self._gift_finder = person_in_frame, gift_finder
+        self._detect_people, self._gift_finder = detect_people, gift_finder
+        self._camera, self._region_of_interest = camera, region_of_interest
+        self.overlay = FrameOverlay(phase="no link")
+        """What the last frame handed to ``handle_frame`` showed, for the preview."""
         self._hand_detector, self._hand_tracker = hand_detector, hand_tracker
         self._reference_path = reference_path
         self.reference_saved = False
@@ -146,6 +192,7 @@ class PerceptionService:
 
     def handle_frame(self, image_bgr: np.ndarray, arrival_pc_time: float) -> Optional[PerceptionMessage]:
         state = self._link.latest_state()
+        self.overlay = FrameOverlay(phase=state.phase.value if state is not None else "no link")
         frame_time = self._link.to_jetson_time(arrival_pc_time - self._latency_seconds)
         if state is None or frame_time is None:
             return self._problem("no state from the Jetson yet")
@@ -159,26 +206,36 @@ class PerceptionService:
                 self._hand_tracker.reset()  # a new person, or a new look for the hand: old sightings do not apply
             self._phase, self._phase_entered_jetson_time = phase, state.jetson_time_seconds
         if phase == Phase.IDLE:
+            self.last_problem = None
             return None
 
         fields: dict = {}
         if phase in (Phase.WAIT_FOR_PERSON, Phase.CHECK_PERSON):
-            fields["person_in_roi"] = self._person_in_frame(image_bgr)
+            people = self._detect_people(image_bgr)
+            self.overlay.people, self.overlay.region_of_interest = people, self._region_of_interest
+            fields["person_in_roi"] = any(person.counts for person in people)
         elif phase == Phase.FIND_GIFTS:
+            self.overlay.pick_region_pixels = self._gift_finder.pick_region_pixels(tool_pose)
             gifts = self._find_gifts(image_bgr, tool_pose, frame_time)
             if gifts is None:
                 return None
             fields["gifts"] = gifts
+            if self._camera is not None:
+                self.overlay.gift_outlines = [self._camera.project(gift_outline(gift), tool_pose) for gift in gifts]
         else:
             hand = self._find_hand(image_bgr, tool_pose, frame_time, arrival_pc_time)
             if hand is not None:
                 fields["hand"] = hand
+                self.overlay.hand = hand
+                if self._camera is not None:
+                    self.overlay.palm_pixel = self._camera.project(np.asarray([hand.palm_position]), tool_pose)[0]
         self._sequence += 1
         self.last_problem = None
         return PerceptionMessage(sequence=self._sequence, phase=phase, frame_time_jetson_seconds=frame_time, **fields)
 
     def _problem(self, reason: str) -> None:
         self.last_problem = reason
+        self.overlay.problem = reason
 
     def _find_gifts(self, image_bgr: np.ndarray, tool_pose: np.ndarray, frame_time: float) -> Optional[list]:
         if self._reference_path is not None:
@@ -203,6 +260,7 @@ class PerceptionService:
         timestamp = max(int(arrival_pc_time * 1000), self._last_hand_timestamp_milliseconds + 1)  # must increase
         self._last_hand_timestamp_milliseconds = timestamp
         landmarks = choose_hand(self._hand_detector.detect(image_bgr, timestamp))
+        self.overlay.hand_pixels = landmarks.pixels if landmarks is not None else None
         return self._hand_tracker.update(landmarks, tool_pose, frame_time)
 
 
@@ -215,6 +273,10 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     from perception.person_trigger import CameraPersonTrigger
     from perception.roi import parse_roi
 
+    try:
+        rate_limiter = FrameRateLimiter(args.process_hz)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     if args.gift_reference is not None and args.save_gift_reference is not None:
         raise SystemExit("--gift-reference and --save-gift-reference are exclusive: take the photo first")
     if args.roi is not None:
@@ -250,7 +312,7 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
         yolo_model=args.yolo_model,
         yolo_confidence=args.yolo_confidence,
         yolo_device=args.yolo_device,
-        preview=args.preview,
+        preview=False,  # the service draws its own single window
         frame_size=frame_size,
         roi=args.roi,
         roi_min_overlap=args.roi_min_overlap,
@@ -260,14 +322,17 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
         link,
         planner.fk,
         calibration.latency_seconds,
-        trigger.person_in_frame,
+        trigger.detect_people,
         gift_finder,
         hand_detector,
         HandTracker(camera, args.hands),
         reference_path=args.save_gift_reference,
+        camera=camera,
+        region_of_interest=trigger.region_of_interest,
     )
+    preview = PreviewWindow()
+    processed_times: List[float] = []
     print(f"connecting to the Jetson at {args.jetson}:{args.port} ...", flush=True)
-    preview_is_open = False
     ages_at_send: List[float] = []
     person_answers: List[bool] = []
     last_status, accepted_before, refused_before, reported_error = time.monotonic(), 0, 0, ""
@@ -277,6 +342,8 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
             if stamped is None:
                 continue
             image_bgr, arrival_pc_time = stamped
+            if not rate_limiter.admit(arrival_pc_time):
+                continue
             if (image_bgr.shape[1], image_bgr.shape[0]) != frame_size:
                 raise SystemExit(
                     f"the camera gives {image_bgr.shape[1]}x{image_bgr.shape[0]} frames but the calibration is for "
@@ -284,6 +351,8 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                 )
             if link.is_connected(JETSON_SILENCE_SECONDS):
                 message = service.handle_frame(image_bgr, arrival_pc_time)
+                processed_times = [moment for moment in processed_times if moment > arrival_pc_time - 1.0]
+                processed_times.append(arrival_pc_time)
                 if message is not None:
                     link.publish(message)
                     sent_jetson_time = link.to_jetson_time(time.monotonic())
@@ -292,14 +361,10 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                     if message.person_in_roi is not None:
                         person_answers.append(message.person_in_roi)
                 if args.preview:
-                    state = link.latest_state()
-                    phase = state.phase if state is not None else None
-                    if phase not in (Phase.WAIT_FOR_PERSON, Phase.CHECK_PERSON):  # these draw the boxes themselves
-                        trigger.person_in_frame(image_bgr, label=phase.value if phase else "no link")
-                    preview_is_open = True
-            elif preview_is_open:  # no Jetson, so nothing is being watched for: close the window
-                cv2.destroyAllWindows()
-                preview_is_open = False
+                    age = f", frame age {ages_at_send[-1] * 1000:.0f} ms" if ages_at_send else ""
+                    preview.show(image_bgr, service.overlay, f"{len(processed_times)} fps{age}")
+            else:  # no Jetson, so nothing is being watched for: close the window
+                preview.close()
             if time.monotonic() - last_status >= STATUS_EVERY_SECONDS:
                 state = link.latest_state()
                 phase = state.phase.value if state is not None else "no link"
@@ -332,6 +397,7 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     except KeyboardInterrupt:
         print("stopped")
     finally:
+        preview.close()
         trigger.close()
         hand_detector.close()
         link.close()

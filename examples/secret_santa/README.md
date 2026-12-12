@@ -492,7 +492,11 @@ python runner.py hand-handover --hardware.enabled --perception pc
 For the photo, run one handover on the Jetson with the table empty: it finds no gift and returns, and the PC saves
 the frame taken 1 s after the arm reached the observe pose. Retake it when the camera, the table or the light
 changes. The service prints, every 2 s, the phase and how many of its messages the Jetson accepted and refused, with
-the reason for a refusal. The gift finder's pick region (`--gifts.pick-region-min/max`, default x -0.10..0.10,
+the reason for a refusal. `--preview` opens one window for the whole run: the camera's frames with what the
+current phase found drawn on them (person boxes and the region of interest, the pick region and the gifts with the
+nearest marked, or the hand's landmarks, its palm and how long it has been still), the phase, the frame rate and any
+problem. The service processes 15 frames a second (`--process-hz`) and skips the camera's others, which keeps a frame
+reaching the Jetson about every 70 ms at half the load of 30. The gift finder's pick region (`--gifts.pick-region-min/max`, default x -0.10..0.10,
 y -0.42..-0.18) must cover the task's pick spot (`--task.pick-radius 0.30 --task.pick-bearing-deg -90`): move the two
 together.
 
