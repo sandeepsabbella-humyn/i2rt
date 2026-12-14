@@ -1,6 +1,7 @@
 """The hand handover's state machine end to end, on a fake arm with scripted perception: where the gripper opens, and
 how each way of ending puts the gift somewhere sensible. No CAN bus, camera or network."""
 
+import math
 import time
 from dataclasses import replace
 from typing import Callable, List, Optional
@@ -9,7 +10,7 @@ import numpy as np
 import pytest
 from core.hand_follow import FollowConfig
 from link.arm_server import PerceptionInbox, StateBoard
-from link.protocol import HandSighting, Phase
+from link.protocol import GiftSighting, HandSighting, Phase
 from link.scripted_perception import PerceptionScript, ScriptedPerception
 from tasks.hand_handover import (
     GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION,
@@ -119,6 +120,17 @@ def test_the_gift_is_released_just_above_the_resting_palm(plans: FixedPlans, mon
     assert handover.phases_visited[:3] == [Phase.WAIT_FOR_PERSON, Phase.FIND_GIFTS, Phase.IDLE]
     assert Phase.FOLLOW_HAND in handover.phases_visited
     assert np.allclose(robot.commands[-1][:6], plans.park_joint_positions, atol=1e-6), "back at the look pose"
+
+
+def test_a_box_lying_along_the_arm_is_picked_whichever_way_its_yaw_is_reported(plans: FixedPlans) -> None:
+    """A box's yaw is reported in (-90, 90] degrees, so one lying along the arm's bearing flips between about -90 and
+    +90 from frame to frame; the two are the same grasp, and only one leaves the wrist near its rest."""
+    handover = HandHandover(fast_args(), plans, None, None, None)  # type: ignore[arg-type]
+    for yaw_degrees in (-89.0, 89.0):
+        gift = GiftSighting(
+            position=(0.0, -0.24, 0.06), yaw_radians=math.radians(yaw_degrees), size_metres=(0.1, 0.06)
+        )
+        assert handover.plan_pick(gift) is not None, f"yaw {yaw_degrees}"
 
 
 def test_a_person_who_walked_away_gets_their_gift_put_back(plans: FixedPlans, monkeypatch: pytest.MonkeyPatch) -> None:

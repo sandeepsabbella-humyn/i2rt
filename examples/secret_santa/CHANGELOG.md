@@ -6,6 +6,11 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **`hand-handover` grasps a box at whichever of its two equivalent yaws turns the wrist least** (ported from
+  `secret_santa/v1`), in the pick and the put-back. The gift finder reports a box's long side in (-90, 90] degrees, so
+  a box lying across the arm's bearing can come out as a yaw that needs the wrist turned ~144 degrees, which IK
+  refuses: on the left arm a 13.6 x 7.8 cm box at (0.177, 0.257) seen at -88.8 deg was dropped as "no gift is within
+  reach", while +91.2 deg (the same grasp) turns the wrist 36 degrees.
 - **`hand-handover`'s observe pose points the wrist camera, not the gripper, straight down** (`--calibration` given;
   ported from `secret_santa/v1`). The camera sits about 9 cm behind the fingertips, tilted toward them, so with the
   gripper pointing down it looked only ~31 degrees below horizontal, out over the table's edge: most of the pick region

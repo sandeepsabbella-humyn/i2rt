@@ -23,6 +23,7 @@ the PC (``link/scripted_perception.py``) over a real localhost link. A real arm 
 Positions are metres in the arm base frame, which in ``scene_1`` sits on the table top (table_z = 0).
 """
 
+import math
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -214,6 +215,15 @@ def _reversed(trajectory: PlannedTrajectory) -> PlannedTrajectory:
     return PlannedTrajectory(
         trajectory.joint_positions[::-1].copy(), trajectory.labels[::-1], trajectory.timestep_seconds
     )
+
+
+def _grasp_yaw_radians(gift: GiftSighting) -> float:
+    """The gift's yaw, or the yaw 180 degrees from it (the same grasp on a box), whichever turns the wrist least. At yaw 0
+    the jaws close across world -Y with joint6 near 0 for an arm facing +X, so for an arm turned to the gift's bearing
+    the wrist is at rest when the yaw equals that bearing."""
+    bearing = math.atan2(gift.position[1], gift.position[0])
+    wrist_turn = (gift.yaw_radians - bearing + math.pi / 2) % math.pi - math.pi / 2
+    return bearing + wrist_turn
 
 
 def watch_xyz(follow: FollowConfig) -> np.ndarray:
@@ -509,7 +519,7 @@ class HandHandover:
         """observe pose -> above the gift -> grasp -> lift -> carry back to the look pose, holding it."""
         task, planner = self.args.task, self.plans.planner
         pick = self._grasp_point(gift)
-        rotation = top_down_rotation(np.degrees(gift.yaw_radians))
+        rotation = top_down_rotation(np.degrees(_grasp_yaw_radians(gift)))
         observe_pose = planner.fk(self.plans.observe_joint_positions)
         park_pose = planner.fk(self._park)
         waypoints = [
@@ -527,7 +537,7 @@ class HandHandover:
         """look pose -> above the gift's spot -> set it down -> release -> back to the look pose."""
         task, planner = self.args.task, self.plans.planner
         pick = self._grasp_point(gift)
-        rotation = top_down_rotation(np.degrees(gift.yaw_radians))
+        rotation = top_down_rotation(np.degrees(_grasp_yaw_radians(gift)))
         park_pose = planner.fk(self._park)
         above = pick + UP * task.approach_height
         seed = _seed_towards(self.plans.planner.profile.top_down_seed_tail, pick)
