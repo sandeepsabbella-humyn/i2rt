@@ -5,6 +5,35 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 
 ## Unreleased
 
+### Changed
+- **`hand-handover` drops the gift at a fixed spot instead of following the hand** (`--delivery drop`, the default).
+  The wrist camera always looks at the fingertips, so once the jaws hold a gift it hides the person: on the hardware
+  the post-pick person check saw nobody in any frame, and the hand search and the follow (which hovers the gift right
+  above the palm) cannot see the hand either. After the pick the arm now carries the gift to `--task.drop-xyz` and
+  releases it there, as `gift-handover` does; the path is planned once at startup and checked against the joint limits.
+  `--delivery hand` keeps the person check, hand search and follow for a camera that can see past the gift.
+  `gift_handover.drop_rotation` is shared by both.
+- **The gift finder searches the whole view, with edges that hold up in shade and faces of one box joined back**
+  (`perception/gift_finder.py`). On the hardware, with the camera looking straight down, a pick region half over the
+  floor missed a box on its border, a white box on pale wood had no brightness edge, and a dark powerbank in the arm's
+  shade had none either. Now:
+  - every area enclosed by edges anywhere in view is a candidate; its centre must be clear of the fisheye's rim
+    (`--gifts.image-margin-fraction` 0.20 top and bottom, new `--gifts.image-side-margin-fraction` 0.10 at the sides),
+    and the pick region is optional (`--gifts.pick-region-min/max`, default none);
+  - brightness edges are Canny's on the CIELAB lightness after CLAHE, with fixed thresholds (40, 80) instead of
+    thresholds from the whole frame's brightness, which moved with whatever else was in view; colour edges (CIELAB a,
+    b) are added for boxes that differ from the table in colour more than in brightness;
+  - an area that is not a gift on its own (a side face, half a lid cut by a ridge) is joined to the neighbouring gift
+    it makes the most rectangular gift with, unless that is less rectangular than the gift was; two non-gifts are never
+    joined (that grew gifts out of the floor's clutter), nor two gifts (boxes touching);
+  - the projection overlap is an exact convex clip instead of a 1 mm raster, an area narrower than a gift on the
+    top-face plane is rejected before it, and nesting is checked against one filled image instead of every pair:
+    about 70 ms a frame on the laptop, from several seconds.
+- **The PC answers `find_gifts` with the gifts seen in at least half of 5 frames** (`combine_searches`), ignoring frames
+  from the first 0.5 s at the observe pose; before that it sends no `gifts`. One frame's gap in an outline, or a stray
+  candidate, no longer decides the pick. The preview draws the outlines the search itself found, instead of searching
+  again.
+
 ### Added
 - **`hand-handover`'s observe pose points the wrist camera, not the gripper, straight down** (`--calibration` given).
   The camera sits about 9 cm behind the fingertips, tilted about 58 degrees toward them, so with the gripper pointing

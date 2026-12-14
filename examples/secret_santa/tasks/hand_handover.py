@@ -7,6 +7,9 @@ The loop, each step waiting on the PC's perception over the link (``link/``):
 2. **Find the gifts**: it goes to the observe pose above the gift region and asks where the gifts are.
 3. **Pick** the nearest gift it can reach (each pick is planned now and checked against the joint limits before it
    plays), and carry it back to the look pose.
+With ``--delivery drop`` (the default) the gift is then carried to ``--task.drop-xyz`` and released there, and steps
+4-6 are skipped: the gift in the jaws blocks the wrist camera's view of the person and their hand.
+
 4. **Check the person** is still there. If they have gone for ``--person-return-seconds``, put the gift back.
 5. **Find the hand**: go to the watch pose above the handover zone and sweep sideways, so the PC can triangulate the
    palm, until it reports a flat, open hand whose distance it has measured.
@@ -52,6 +55,7 @@ from tasks.gift_handover import (
     WRIST_PITCH_JOINT_INDEX,
     TaskConfig,
     build_observe_waypoints,
+    drop_rotation,
     park_rotation,
     park_xyz,
     pick_xyz,
@@ -124,8 +128,12 @@ class Args(CommonArgs):
     observe_view_metres: float = 0.30
     """With --calibration, the observe pose puts the wrist camera straight above the pick spot, looking down, just high
     enough that a square this wide around the spot is wholly in view (and the fingertips are --task.observe-height
-    above the table). Keep the PC's pick region (``--gifts.pick-region-*``) inside it. Without --calibration the
+    above the table). The PC looks for gifts in the camera's whole view. Without --calibration the
     gripper points straight down over the spot, as in gift-handover."""
+    delivery: Literal["drop", "hand"] = "drop"
+    """How the picked gift reaches the person: ``drop`` carries it to ``--task.drop-xyz`` and lets go there; ``hand``
+    checks the person is still there, finds their open hand and follows it (steps 4-6), which needs the wrist camera to
+    see past the gift in the jaws, and it cannot."""
     skip_person_wait: bool = False
     """Go to the observe pose at once instead of waiting for a person (a rehearsal aid; the person is still required
     later, when the arm has the gift and checks they are there)."""
@@ -142,6 +150,8 @@ class FixedPlans:
     sweep: PlannedTrajectory
     waiting_joint_positions: np.ndarray
     """The look pose with the wrist bent back so the camera looks ahead: where the arm starts and waits."""
+    drop: Optional[PlannedTrajectory] = None
+    """With ``--delivery drop``: look pose -> above the drop spot -> release -> back to the look pose."""
 
     @property
     def observe_joint_positions(self) -> np.ndarray:
@@ -319,6 +329,21 @@ def plan_fixed(args: Args) -> FixedPlans:
             np.append(park_joint_positions, hold),
             floor_z,
         )
+        drop = None
+        if args.delivery == "drop":
+            drop_spot, release_rotation = np.array(task.drop_xyz), drop_rotation(task)
+            above_drop = drop_spot + UP * task.approach_height
+            drop_waypoints = [
+                Waypoint("look", park_pose[:3, 3], park_pose[:3, :3], hold),
+                Waypoint("above_drop", above_drop, release_rotation, hold, joint_space=True,
+                         ik_seed=_seed_towards(profile.top_down_seed_tail, drop_spot)),
+                Waypoint("lower", drop_spot, release_rotation, hold),
+                Waypoint("release", drop_spot, release_rotation, task.open_gripper, task.dwell_seconds),
+                Waypoint("retreat", above_drop, release_rotation, task.open_gripper),
+                Waypoint("look_return", park_pose[:3, 3], park_pose[:3, :3], task.open_gripper, joint_space=True,
+                         joint_positions=park_joint_positions),
+            ]  # fmt: skip
+            drop = planner.plan(drop_waypoints, np.append(park_joint_positions, hold), floor_z)
         sideways = np.array([0.0, args.sweep_metres / 2, 0.0])
         sweep = planner.plan(
             [
@@ -346,6 +371,10 @@ def plan_fixed(args: Args) -> FixedPlans:
         ["to observe: ", "to watch: ", "sweep: ", "waiting pose: "],
         to_observe.timestep_seconds,
     )
+    if drop is not None:
+        failures += check_plan_joint_limits(
+            args, planner.xml_path, [drop.joint_positions], [drop.labels], ["drop: "], drop.timestep_seconds
+        )
     failures += _unreachable_zone_corners(planner, follow, to_watch.joint_positions[-1, :6], level)
     if follow.zone_min[2] < floor_z:
         failures.append(
@@ -355,7 +384,7 @@ def plan_fixed(args: Args) -> FixedPlans:
         for failure in failures:
             print("  PLAN REJECTED:", failure)
         raise SystemExit(1)
-    return FixedPlans(planner, park_joint_positions, to_observe, to_watch, sweep, waiting_joint_positions)
+    return FixedPlans(planner, park_joint_positions, to_observe, to_watch, sweep, waiting_joint_positions, drop)
 
 
 def _unreachable_zone_corners(
@@ -569,6 +598,10 @@ class HandHandover:
         print(f"picking the gift at {np.round(gift.position, 3).tolist()}")
         self._set_phase(Phase.IDLE)
         self._play(pick)
+        if self.plans.drop is not None:
+            print(f"dropping the gift at {np.round(self.args.task.drop_xyz, 3).tolist()}")
+            self._play(self.plans.drop)
+            return "delivered"
 
         self._to_waiting_pose(self._hold)
         if not self._person_stays(Phase.CHECK_PERSON, self.args.person_return_seconds):

@@ -258,4 +258,6 @@ def test_the_rig_calibration_is_rolled_and_moved_from_the_tcp_to_the_fingertips(
     tcp_behind_the_fingertips[2, 3] = -0.15
     calibration = calibration_from_rig(rig, "right", 0.1, tcp_behind_the_fingertips)
     assert calibration.lens_model == "fisheye"
-    assert np.asarray(calibration.camera_in_tool)[:3, 3] == pytest.approx([0.0, 0.10, -0.10])  # the rig's x is the tool's y
+    assert np.asarray(calibration.camera_in_tool)[:3, 3] == pytest.approx(
+        [0.0, 0.10, -0.10]
+    )  # the rig's x is the tool's y

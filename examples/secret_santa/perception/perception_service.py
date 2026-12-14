@@ -31,12 +31,18 @@ import tyro
 from link.protocol import DEFAULT_PORT, GiftSighting, HandSighting, PerceptionMessage, Phase, StateMessage
 
 from perception.camera_model import WristCamera, WristCameraCalibration
-from perception.gift_finder import GiftFinder, GiftFinderConfig
+from perception.gift_finder import GiftFinder, GiftFinderConfig, combine_searches
 from perception.hand_pose import HandPoseConfig
 from perception.hand_tracker import INDEX_KNUCKLE, LITTLE_KNUCKLE, HandLandmarks, HandTracker, HandTrackerConfig
 from perception.person_trigger import PREVIEW_WINDOW, PersonView
 
 STATUS_EVERY_SECONDS = 2.0
+GIFT_SEARCH_SETTLE_SECONDS = 0.5
+"""Frames this soon after the Jetson enters find_gifts are not searched: the camera is still shaking (hand-handover's
+--settle-seconds default)."""
+GIFT_SEARCH_FRAMES = 5
+"""The gifts sent are those found in at least half of this many frames. A search takes about 0.2 s on the PC, so this
+answers in about a second, well inside the Jetson's wait (``--find-gifts-timeout-seconds``, 5 s)."""
 GIFT_SEARCH_SHOWN_SECONDS = 5.0
 """The preview keeps the last gift search on screen this long after it: the Jetson leaves the phase at its first
 answer."""
@@ -45,12 +51,6 @@ DEFAULT_YOLO_MODEL = Path(__file__).resolve().parent / "models" / "yolov8n_int8_
 30 ms on 8 for the PyTorch weights, with every person frame scoring the same or higher."""
 JETSON_SILENCE_SECONDS = 2.0
 """The Jetson counts as gone after this long without an answer: frames are not processed and the preview closes."""
-
-
-def default_gift_finder_config() -> GiftFinderConfig:
-    """The pick region around hand-handover's default observe pose (``--task.pick-radius 0.30
-    --task.pick-bearing-deg -90``, so x = 0, y = -0.30). Move both together."""
-    return GiftFinderConfig(pick_region_min=(-0.10, -0.42), pick_region_max=(0.10, -0.18))
 
 
 @dataclass
@@ -83,7 +83,7 @@ class PerceptionArgs:
     roi_min_overlap: float = 0.5
     hand_model: Path = Path("hand_landmarker.task")
     """MediaPipe's hand landmarker model file (see the README for the download)."""
-    gifts: GiftFinderConfig = field(default_factory=default_gift_finder_config)
+    gifts: GiftFinderConfig = field(default_factory=GiftFinderConfig)
     hands: HandTrackerConfig = field(default_factory=HandTrackerConfig)
     hand_pose: HandPoseConfig = field(default_factory=HandPoseConfig)
     preview: bool = False
@@ -95,6 +95,7 @@ class PerceptionArgs:
 class GiftSearch:
     image_bgr: np.ndarray
     gifts: List[GiftSighting]
+    candidate_outlines: List[np.ndarray]
     tool_pose: np.ndarray
     searched_at: float
     """``time.monotonic()``."""
@@ -140,6 +141,8 @@ class PerceptionService:
         """The latest gift search, for the preview."""
         self._sequence = int(time.time() * 1000)  # past any number a previous run sent, so a restart is not refused
         self._phase: Optional[Phase] = None
+        self._phase_started_jetson_time = 0.0
+        self._gift_searches: List[List[GiftSighting]] = []
         self._last_hand_timestamp_milliseconds = -1
         self.last_problem: Optional[str] = None
 
@@ -157,6 +160,8 @@ class PerceptionService:
             if phase in (Phase.FIND_HAND, Phase.WAIT_FOR_PERSON):
                 self._hand_tracker.reset()  # a new person, or a new look for the hand: old sightings do not apply
             self._phase = phase
+            self._phase_started_jetson_time = state.jetson_time_seconds
+            self._gift_searches = []
         if phase == Phase.IDLE:
             return None
 
@@ -165,8 +170,14 @@ class PerceptionService:
             view = self._look_at_person(image_bgr)
             fields["person_in_roi"], fields["hand_held_out"] = view.person_present, view.hand_held_out
         elif phase == Phase.FIND_GIFTS:
-            fields["gifts"] = self._gift_finder.find(image_bgr, tool_pose)
-            self.last_gift_search = GiftSearch(image_bgr, fields["gifts"], tool_pose, time.monotonic())
+            if frame_time >= self._phase_started_jetson_time + GIFT_SEARCH_SETTLE_SECONDS:
+                gifts, outlines = self._gift_finder.find_with_outlines(image_bgr, tool_pose)
+                self._gift_searches = (self._gift_searches + [gifts])[-GIFT_SEARCH_FRAMES:]
+                if len(self._gift_searches) == GIFT_SEARCH_FRAMES:
+                    fields["gifts"] = combine_searches(self._gift_searches, tool_pose[:3, 3])
+                self.last_gift_search = GiftSearch(
+                    image_bgr, fields.get("gifts", gifts), outlines, tool_pose, time.monotonic()
+                )
         else:
             hand = self._find_hand(image_bgr, tool_pose, frame_time, arrival_pc_time)
             if hand is not None:
@@ -192,7 +203,7 @@ class PerceptionService:
 def draw_gift_search(search: GiftSearch, gift_finder: GiftFinder) -> np.ndarray:
     """The search's frame, half size, with every candidate area (orange), the pick region and the gifts drawn."""
     frame = search.image_bgr.copy()
-    cv2.drawContours(frame, gift_finder.candidate_outlines(search.image_bgr, search.tool_pose), -1, (0, 165, 255), 3)
+    cv2.drawContours(frame, search.candidate_outlines, -1, (0, 165, 255), 3)
     gift_finder.draw(frame, search.gifts, search.tool_pose)
     text = f"find_gifts: {len(search.gifts)} found (orange: candidate areas)"
     cv2.putText(frame, text, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 0), 2)

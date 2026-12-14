@@ -7,13 +7,21 @@ from typing import List, Tuple
 import cv2
 import numpy as np
 import pytest
+from link.protocol import GiftSighting
 from perception.camera_model import WristCamera, WristCameraCalibration
-from perception.gift_finder import GiftFinder, GiftFinderConfig
+from perception.gift_finder import GiftFinder, GiftFinderConfig, combine_searches
 
 TABLE_BGR = (150, 160, 170)
 GIFT_HEIGHT = 0.06
+IMAGE_MARGIN_FRACTION = 0.03
+"""The synthetic scenes spread their gifts across the frame; the default margin is for the fisheye's rim."""
 CONFIG = GiftFinderConfig(
-    table_height=0.0, gift_height=GIFT_HEIGHT, pick_region_min=(0.12, -0.48), pick_region_max=(0.55, -0.08)
+    table_height=0.0,
+    gift_height=GIFT_HEIGHT,
+    pick_region_min=(0.12, -0.48),
+    pick_region_max=(0.55, -0.08),
+    image_margin_fraction=IMAGE_MARGIN_FRACTION,
+    image_side_margin_fraction=IMAGE_MARGIN_FRACTION,
 )
 
 Gift = Tuple[float, float, float, float, float, Tuple[int, int, int]]
@@ -92,6 +100,20 @@ def test_every_gift_is_found_where_it_is_nearest_first() -> None:
             assert yaw_difference(sighting.yaw_radians, gift[4]) < math.radians(4)
 
 
+def test_without_a_pick_region_every_gift_in_view_counts() -> None:
+    camera, tool_pose = make_camera(), observe_pose()
+    just_outside_the_pick_region: Gift = (0.30, -0.03, 0.08, 0.06, 0.0, (40, 40, 200))
+    image = render(camera, tool_pose, GIFTS + [just_outside_the_pick_region])
+    assert len(GiftFinder(camera, CONFIG).find(image, tool_pose)) == len(GIFTS)
+    anywhere = GiftFinderConfig(
+        table_height=0.0,
+        gift_height=GIFT_HEIGHT,
+        image_margin_fraction=IMAGE_MARGIN_FRACTION,
+        image_side_margin_fraction=IMAGE_MARGIN_FRACTION,
+    )
+    assert len(GiftFinder(camera, anywhere).find(image, tool_pose)) == len(GIFTS) + 1
+
+
 def test_the_side_faces_do_not_push_a_box_seen_at_an_angle_outward() -> None:
     """A box well off the camera's axis shows a side; taking one plane alone would shift it by ~1-2 cm."""
     camera, tool_pose = make_camera(), observe_pose(x=0.20, y=-0.15)  # the camera is at x = 0.15
@@ -139,3 +161,13 @@ def test_a_gift_cut_by_the_image_edge_is_ignored() -> None:
     half_out_of_view: Gift = (0.45, -0.40, 0.08, 0.08, 0.0, (40, 40, 200))
     finder = GiftFinder(camera, CONFIG)
     assert finder.find(render(camera, tool_pose, [half_out_of_view]), tool_pose) == []
+
+
+def test_a_gift_seen_in_most_frames_counts_and_one_seen_once_does_not() -> None:
+    box = GiftSighting(position=(0.30, -0.25, 0.06), yaw_radians=math.radians(89), size_metres=(0.15, 0.10))
+    turned = GiftSighting(position=(0.302, -0.248, 0.06), yaw_radians=math.radians(-89), size_metres=(0.16, 0.10))
+    noise = GiftSighting(position=(0.10, -0.40, 0.06), yaw_radians=0.0, size_metres=(0.04, 0.03))
+    searches = [[box], [turned], [], [box, noise]]
+    [gift] = combine_searches(searches, tool_centre=np.zeros(3))
+    assert np.hypot(gift.position[0] - 0.3007, gift.position[1] + 0.2493) < 1e-3
+    assert yaw_difference(gift.yaw_radians, math.radians(90)) < math.radians(1), "89 and -89 degrees are 2 apart"

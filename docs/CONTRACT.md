@@ -1,4 +1,4 @@
-# The i2rt contract, v3.0.0
+# The i2rt contract, v3.1.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -94,7 +94,7 @@ hardware maintenance tools are under `i2rt/motor_config_tool/` (`set_zero.py`, `
 ### 5. The secret santa demo: `examples/secret_santa/runner.py <scenario>`
 
 Scenarios: `gift-handover`, `dual-gift-handover`, `dance`, `cooperative-lift`, each with a `-piper` twin (simulation
-only), and `hand-handover` (one YAM; adds `--perception scripted|pc`, `--follow.*`, `--link.*`,
+only), and `hand-handover` (one YAM; adds `--perception scripted|pc`, `--delivery`, `--follow.*`, `--link.*`,
 `--person-return-seconds` and its own timings). All five share `CommonArgs`
 ([common_args.py](../examples/secret_santa/tasks/common_args.py)). `perception` is the PC side of `hand-handover` and
 moves no arm, so it does not: it takes `--jetson`, `--port`, `--calibration`, `--camera-source`, the person-detector
@@ -228,6 +228,11 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
 
 ## Changelog
 
+- **3.1.0** (2026-12-14): `hand-handover` gains `--delivery drop|hand`; `drop`, the default, carries the picked gift to
+  `--task.drop-xyz` and releases it there, skipping the person check, hand search and follow, which the gift in the
+  jaws hides from the wrist camera (`hand` keeps them). `perception` gains `--gifts.image-side-margin-fraction`, and
+  `--gifts.pick-region-min/max` now default to none (every gift in view). The PC sends `gifts` only once 5 frames have
+  been searched. New flags and defaults only: every 3.0.0 command line is still accepted.
 - **3.0.0** (2026-12-12): `perception` finds gifts from their edges, with no photo of the empty table: `--gift-reference`
   and `--save-gift-reference` are removed (major: a command line using them is refused), and so are `--gifts.colour-
   difference-threshold` and `--gifts.same-pose-tolerance-metres`; `--gifts.min-rectangularity` and

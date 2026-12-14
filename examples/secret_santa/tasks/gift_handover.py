@@ -169,6 +169,14 @@ def top_down_rotation(yaw_deg: float) -> np.ndarray:
     return Rotation.from_euler("z", yaw_deg, degrees=True).as_matrix() @ base
 
 
+def drop_rotation(task_config: TaskConfig) -> np.ndarray:
+    """grasp_site orientation at the release: jaws down, tipped forward by ``drop_tilt_deg``, turned by
+    ``drop_yaw_deg``, so the gift falls onto the table."""
+    return Rotation.from_euler("y", -task_config.drop_tilt_deg, degrees=True).as_matrix() @ top_down_rotation(
+        task_config.drop_yaw_deg
+    )
+
+
 def observe_xyz(task_config: TaskConfig) -> np.ndarray:
     pick_position = pick_xyz(task_config)
     return np.array([pick_position[0], pick_position[1], task_config.table_z + task_config.observe_height])
@@ -204,10 +212,7 @@ def build_waypoints(
     drop = np.array(task_config.drop_xyz)
     up_direction = np.array([0.0, 0.0, 1.0])
     pick_rotation = top_down_rotation(task_config.pick_yaw_deg)
-    # Release with the jaws pointing down (or tipped forward by drop_tilt_deg) so the gift falls onto the table.
-    drop_rotation = Rotation.from_euler("y", -task_config.drop_tilt_deg, degrees=True).as_matrix() @ top_down_rotation(
-        task_config.drop_yaw_deg
-    )
+    release_rotation = drop_rotation(task_config)
     transit = task_config.transit_height
     open_command = task_config.open_gripper
     if start_pose is None:
@@ -270,12 +275,12 @@ def build_waypoints(
                 Waypoint(
                     "extend_to_drop",
                     drop,
-                    drop_rotation,
+                    release_rotation,
                     task_config.grasp_gripper,
                     joint_space=True,
                     ik_seed=drop_seed,
                 ),
-                Waypoint("release", drop, drop_rotation, open_command, task_config.dwell_seconds),
+                Waypoint("release", drop, release_rotation, open_command, task_config.dwell_seconds),
                 park_return,
             ]
         )
@@ -283,9 +288,9 @@ def build_waypoints(
         approach_waypoints
         + grasp_and_lift
         + [
-            Waypoint("above_drop", np.array([drop[0], drop[1], transit]), drop_rotation, task_config.grasp_gripper),
-            Waypoint("release", drop, drop_rotation, open_command, task_config.dwell_seconds),
-            Waypoint("retreat", np.array([drop[0], drop[1], transit]), drop_rotation, open_command),
+            Waypoint("above_drop", np.array([drop[0], drop[1], transit]), release_rotation, task_config.grasp_gripper),
+            Waypoint("release", drop, release_rotation, open_command, task_config.dwell_seconds),
+            Waypoint("retreat", np.array([drop[0], drop[1], transit]), release_rotation, open_command),
             park_return,
         ]
     )

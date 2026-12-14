@@ -38,9 +38,9 @@ class RecordingRobot:
         return self.position.copy()
 
 
-def fast_args() -> Args:
+def fast_args(delivery: str = "hand") -> Args:
     args = Args(once=True, settle_seconds=0.0, person_confirm_seconds=0.02, person_return_seconds=0.3,
-                find_gifts_timeout_seconds=0.5, find_hand_timeout_seconds=0.5)  # fmt: skip
+                find_gifts_timeout_seconds=0.5, find_hand_timeout_seconds=0.5, delivery=delivery)  # fmt: skip
     args.follow = replace(args.follow, still_seconds_to_release=0.3, give_up_after_seconds=0.2)
     return args
 
@@ -109,6 +109,18 @@ def test_the_gift_is_released_just_above_the_resting_palm(plans: FixedPlans, mon
     assert handover.phases_visited[:3] == [Phase.WAIT_FOR_PERSON, Phase.FIND_GIFTS, Phase.IDLE]
     assert Phase.FOLLOW_HAND in handover.phases_visited
     assert np.allclose(robot.commands[-1][:6], plans.park_joint_positions, atol=1e-6), "back at the look pose"
+
+
+def test_with_drop_delivery_the_gift_is_released_at_the_drop_spot(monkeypatch: pytest.MonkeyPatch) -> None:
+    args = fast_args(delivery="drop")
+    drop_plans = plan_fixed(args)
+    outcome, robot, handover = run_handover(drop_plans, monkeypatch, quick_script(args), args)
+    assert outcome == "delivered"
+    [release] = gripper_openings(robot)
+    tool = drop_plans.planner.fk(robot.commands[release][:6])[:3, 3]
+    assert np.linalg.norm(tool - np.array(args.task.drop_xyz)) < 0.005, f"released at {np.round(tool, 3)}"
+    assert Phase.CHECK_PERSON not in handover.phases_visited, "the gift blocks the camera: no looking while holding it"
+    assert np.allclose(robot.commands[-1][:6], drop_plans.park_joint_positions, atol=1e-6), "back at the look pose"
 
 
 def test_a_person_who_walked_away_gets_their_gift_put_back(plans: FixedPlans, monkeypatch: pytest.MonkeyPatch) -> None:

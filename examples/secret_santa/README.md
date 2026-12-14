@@ -461,12 +461,18 @@ model. The wrist camera's calibration file is checked with
 
 ### The hand handover: `hand-handover` (one arm, in progress)
 
-The arm waits at the look pose for a person in the region of interest, picks the nearest gift it can reach, carries
-it back, checks the person is still there, then finds their open hand and follows it with the gift held level above
-the palm. Once the hand has been still for 5 s it opens the gripper, backs away and returns to the look pose; it
-waits for the region to clear before the next person. If the person leaves, no open hand shows up, or the hand is
-lost mid-follow, the gift goes back where it was picked up. Every pick, put-back and retreat is planned when it is
-needed and checked against the joint limits before it plays; the follow checks every tick.
+The arm waits at the look pose for a person holding a hand out in the region of interest, picks the nearest gift it
+can reach, carries it back, then takes it to a fixed drop spot (`--task.drop-xyz`, default 0.40, 0.00, 0.06 m, on the
+person's side) and lets go (`--delivery drop`, the default). It does not look for the person while it holds the gift:
+the gift in the jaws blocks the wrist camera, which always looks at the fingertips. The drop path is planned and checked
+at startup; a drop spot out of reach refuses the start.
+
+`--delivery hand` is the original plan, kept for a camera that can see past the gift: check the person is still there,
+find their open hand and follow it with the gift held level above the palm. Once the hand has been still for 5 s it
+opens the gripper, backs away and returns to the look pose. If the person leaves, no open hand shows up, or the hand is
+lost mid-follow, the gift goes back where it was picked up. Either way it waits for the region to clear before the next
+person. Every pick, put-back and retreat is planned when it is needed and checked against the joint limits before it
+plays; the follow checks every tick.
 
 ```bash
 python runner.py hand-handover --dry-run   # plan the fixed paths and check the handover zone is reachable
@@ -487,12 +493,16 @@ python runner.py perception --jetson 192.168.50.2 --calibration wrist_camera.yml
 python runner.py hand-handover --hardware.enabled --perception pc
 ```
 
-Gifts need no setup: at the observe pose the PC takes every box-shaped outline of edges in the pick region as a gift,
-and the arm picks the one nearest its gripper. Keep the table plain and clear of anything else, and the gifts a few
-centimetres apart; `--preview` numbers the gifts it found in pick order. The service prints, every 2 s, the phase and how many of its messages the Jetson accepted and refused, with
-the reason for a refusal. The gift finder's pick region (`--gifts.pick-region-min/max`, default x -0.10..0.10,
-y -0.42..-0.18) must cover the task's pick spot (`--task.pick-radius 0.30 --task.pick-bearing-deg -90`): move the two
-together.
+Gifts need no setup: at the observe pose the wrist camera looks straight down over the pick spot, the PC takes every
+box-shaped area enclosed by edges anywhere in its view as a gift, and the arm picks the one nearest its gripper that it
+can reach. Keep the table plain and clear of anything else; `--preview` outlines every candidate area in orange and
+numbers the gifts it found in pick order. A gift's centre must be clear of the fisheye's rim, where it sees the room
+(the yellow rectangle: `--gifts.image-margin-fraction` 0.20 at the top and bottom, `--gifts.image-side-margin-fraction`
+0.10 at the sides, as fractions of the image height). `--gifts.pick-region-min/max` (base-frame x, y) keeps only gifts
+whose centre lies in that rectangle. The PC answers once 5 frames have been searched, with the gifts seen in at least
+half of them. The Jetson counts perception older than `--link.perception-max-age-seconds` (0.3 s) as nothing seen;
+over Wi-Fi, where a round trip sometimes slows, `--link.perception-max-age-seconds 0.5` gives margin. The service prints, every 2 s, the phase and how many of its messages the Jetson
+accepted and refused, with the reason for a refusal.
 
 Before a real arm: calibrate the wrist camera (next section). The simulated run uses a kinematic arm, so it tests the state
 machine, planning and following, not grasp physics. Rehearse the pair with `--hardware.sim-robots` on the Jetson.

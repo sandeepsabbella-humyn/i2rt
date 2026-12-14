@@ -8,7 +8,7 @@ import numpy as np
 from link.protocol import Phase, StateMessage
 from perception.gift_finder import GiftFinder
 from perception.hand_tracker import HandLandmarks, HandTracker
-from perception.perception_service import PerceptionService, choose_hand
+from perception.perception_service import GIFT_SEARCH_FRAMES, PerceptionService, choose_hand
 from perception.person_trigger import PersonView
 from test_gift_finder import CONFIG, GIFTS, observe_pose, render
 from test_gift_finder import make_camera as make_gift_camera
@@ -90,20 +90,27 @@ def test_nothing_is_published_while_the_task_is_idle() -> None:
     assert service.handle_frame(BLANK, arrival_pc_time=1.0) is None
 
 
-def test_gifts_are_found_from_the_pose_the_arm_had_when_the_frame_was_taken() -> None:
+def test_gifts_are_found_from_each_frames_pose_and_sent_once_enough_settled_frames_agree() -> None:
     camera, first_pose, second_pose = make_gift_camera(), observe_pose(), observe_pose(0.32, -0.20)
     link = FakeLink(Phase.FIND_GIFTS)
-    link.now_jetson += 10
+    link.now_jetson = CLOCK_OFFSET + 1.0  # the Jetson entered find_gifts at t = 1 s
     service, _, _ = make_service(link, {0: first_pose, 1: second_pose}, camera_kind="gift")
-    link.poses_by_time = [(-np.inf, 0), (CLOCK_OFFSET + 5.0, 1)]  # the arm moved at t = 5 s
-    for arrival_pc_time, pose in ((4.0, first_pose), (6.0, second_pose)):
+    shaking = service.handle_frame(render(camera, first_pose, GIFTS), arrival_pc_time=1.0 + LATENCY)
+    assert shaking is not None and shaking.gifts is None, "a frame taken while the camera settles is not searched"
+    link.now_jetson += 10
+    link.poses_by_time = [(-np.inf, 0), (CLOCK_OFFSET + 5.0, 1)]  # the arm moved at t = 5 s, mid-window
+    arrival_pc_times = [4.0 + 0.2 * index for index in range(GIFT_SEARCH_FRAMES)]
+    for arrival_pc_time in arrival_pc_times:
+        pose = first_pose if arrival_pc_time - LATENCY < 5.0 else second_pose
         message = service.handle_frame(render(camera, pose, GIFTS), arrival_pc_time=arrival_pc_time)
-        assert message is not None and message.gifts is not None and len(message.gifts) == len(GIFTS)
-        for gift in GIFTS:
-            assert (
-                min(np.hypot(found.position[0] - gift[0], found.position[1] - gift[1]) for found in message.gifts)
-                < 0.01
-            )
+        assert message is not None
+        if arrival_pc_time != arrival_pc_times[-1]:
+            assert message.gifts is None, "no answer before the window is full"
+    assert message.gifts is not None and len(message.gifts) == len(GIFTS)
+    for gift in GIFTS:
+        assert (
+            min(np.hypot(found.position[0] - gift[0], found.position[1] - gift[1]) for found in message.gifts) < 0.01
+        )
 
 
 def test_the_hand_is_triangulated_across_the_sweep_and_forgotten_for_the_next_person() -> None:
