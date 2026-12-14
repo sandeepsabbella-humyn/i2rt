@@ -26,6 +26,7 @@ the PC (``link/scripted_perception.py``) over a real localhost link. A real arm 
 Positions are metres in the arm base frame, which in ``scene_1`` sits on the table top (table_z = 0).
 """
 
+import math
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -125,10 +126,11 @@ class Args(CommonArgs):
     cooldown_seconds: float = 3.0
     once: bool = False
     """One handover, then stop."""
-    observe_view_metres: float = 0.30
+    observe_view_metres: float = 0.70
     """With --calibration, the observe pose puts the wrist camera straight above the pick spot, looking down, just high
     enough that a square this wide around the spot is wholly in view (and the fingertips are --task.observe-height
-    above the table). The PC looks for gifts in the camera's whole view. Without --calibration the
+    above the table). On the left arm 0.70 puts the camera 0.38 m above the table (0.30: 0.26 m, where the fingertips'
+    clearance sets the height). The PC looks for gifts in the camera's whole view. Without --calibration the
     gripper points straight down over the spot, as in gift-handover."""
     delivery: Literal["drop", "hand"] = "drop"
     """How the picked gift reaches the person: ``drop`` carries it to ``--task.drop-xyz`` and lets go there; ``hand``
@@ -173,6 +175,15 @@ def _reversed(trajectory: PlannedTrajectory) -> PlannedTrajectory:
     return PlannedTrajectory(
         trajectory.joint_positions[::-1].copy(), trajectory.labels[::-1], trajectory.timestep_seconds
     )
+
+
+def _grasp_yaw_radians(gift: GiftSighting) -> float:
+    """The gift's yaw, or the yaw 180 degrees from it (the same grasp on a box), whichever turns the wrist least. At yaw 0
+    the jaws close across world -Y with joint6 near 0 for an arm facing +X, so for an arm turned to the gift's bearing
+    the wrist is at rest when the yaw equals that bearing."""
+    bearing = math.atan2(gift.position[1], gift.position[0])
+    wrist_turn = (gift.yaw_radians - bearing + math.pi / 2) % math.pi - math.pi / 2
+    return bearing + wrist_turn
 
 
 def watch_xyz(follow: FollowConfig) -> np.ndarray:
@@ -461,7 +472,7 @@ class HandHandover:
         """observe pose -> above the gift -> grasp -> lift -> carry back to the look pose, holding it."""
         task, planner = self.args.task, self.plans.planner
         pick = self._grasp_point(gift)
-        rotation = top_down_rotation(np.degrees(gift.yaw_radians))
+        rotation = top_down_rotation(np.degrees(_grasp_yaw_radians(gift)))
         observe_pose = planner.fk(self.plans.observe_joint_positions)
         park_pose = planner.fk(self._park)
         waypoints = [
@@ -479,7 +490,7 @@ class HandHandover:
         """look pose -> above the gift's spot -> set it down -> release -> back to the look pose."""
         task, planner = self.args.task, self.plans.planner
         pick = self._grasp_point(gift)
-        rotation = top_down_rotation(np.degrees(gift.yaw_radians))
+        rotation = top_down_rotation(np.degrees(_grasp_yaw_radians(gift)))
         park_pose = planner.fk(self._park)
         above = pick + UP * task.approach_height
         seed = _seed_towards(self.plans.planner.profile.top_down_seed_tail, pick)

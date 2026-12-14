@@ -39,6 +39,7 @@ import numpy as np
 from link.protocol import GiftSighting
 
 from perception.camera_model import WristCamera, intersect_with_horizontal_plane
+from perception.gripper_mask import GripperRegion, jaws_in_frame
 
 
 @dataclass
@@ -83,6 +84,8 @@ REJOINED_RECTANGULARITY_LOSS = 0.05
 """A face is joined to a gift only if the joined footprint is at most this much less rectangular than the gift's."""
 MIN_AREA_PIXELS = 400
 """Enclosed areas smaller than this are specks (print, texture) and not outlines worth projecting."""
+MAX_HIDDEN_FRACTION = 0.5
+"""A box more than this much behind the gripper is too uncertain to pick: its centre could be anywhere under the jaw."""
 CUT_BY_THE_EDGE_FRACTION = 0.02
 """An area reaching this close to the image's edge (a fraction of its height) is cut by it: the table, the floor, the
 gripper jaws, a gift only partly in view."""
@@ -191,9 +194,17 @@ def combine_searches(
 
 
 class GiftFinder:
-    def __init__(self, camera: WristCamera, config: GiftFinderConfig) -> None:
+    def __init__(
+        self, camera: WristCamera, config: GiftFinderConfig, gripper_region: Optional[GripperRegion] = None
+    ) -> None:
+        """``gripper_region``: where the gripper's jaws can be (``perception.gripper_mask``).
+        Each frame's jaws, found in it, are unseen rather than background: an area running into them is not cut by the
+        image's edge, and a box partly behind a jaw is judged on the part of its rectangle that is in view."""
         self._camera = camera
         self._config = config
+        self._gripper_region = gripper_region
+        self.last_jaws: Optional[np.ndarray] = None
+        """The jaws found in the last frame searched, (height, width) bool; None without a gripper region."""
 
     def search_area(self, image_shape: Tuple[int, int]) -> Tuple[int, int, int, int]:
         """(left, top, right, bottom) pixels of the rectangle a gift's centre must be in: the image less its margin."""
@@ -235,6 +246,8 @@ class GiftFinder:
         lightness, green_red, blue_yellow = cv2.split(
             cv2.cvtColor(cv2.GaussianBlur(image_bgr, (5, 5), 0), cv2.COLOR_BGR2LAB)
         )
+        if self._gripper_region is not None:
+            self.last_jaws = jaws_in_frame(lightness, self._gripper_region)
         lightness = LOCAL_CONTRAST.apply(lightness)
         left, top, right, bottom = _inset(lightness.shape, CUT_BY_THE_EDGE_FRACTION, CUT_BY_THE_EDGE_FRACTION)
         searched = np.zeros(lightness.shape, bool)
@@ -246,6 +259,8 @@ class GiftFinder:
         edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (gap, gap)))
         edges = cv2.dilate(edges, EDGE_THICKENING)
         enclosed = (edges == 0) & searched
+        if self.last_jaws is not None:
+            enclosed &= ~self.last_jaws
         count, labels, stats, _ = cv2.connectedComponentsWithStats(enclosed.astype(np.uint8), connectivity=4)
         margin = cv2.dilate((~searched).astype(np.uint8), EDGE_THICKENING).astype(bool)
         reaches_the_border = set(np.unique(labels[margin & enclosed]).tolist())
@@ -319,16 +334,47 @@ class GiftFinder:
         rectangle_area = rectangle[1][0] * rectangle[1][1]
         if rectangle_area <= 0:
             return None, 0.0
-        rectangularity = cv2.contourArea(footprint.astype(np.float32)) / rectangle_area
+        corners = cv2.boxPoints(rectangle).astype(float)
+        hidden_fraction = self._hidden_fraction(corners, tool_pose, top_height)
+        if hidden_fraction > MAX_HIDDEN_FRACTION:
+            return None, 0.0
+        rectangularity = cv2.contourArea(footprint.astype(np.float32)) / (rectangle_area * (1.0 - hidden_fraction))
         if rectangularity < self._config.min_rectangularity:
             return None, rectangularity
-        return self._sighting_from_corners(cv2.boxPoints(rectangle).astype(float), top_height), rectangularity
+        return self._sighting_from_corners(corners, top_height), rectangularity
+
+    def _hidden_fraction(self, corners_xy: np.ndarray, tool_pose: np.ndarray, top_height: float) -> float:
+        """How much of a rectangle on the top-face plane the gripper hides, as a fraction of its pixels. The smallest
+        rectangle around a box with a corner behind a jaw already runs the box's visible sides on through the jaw; only
+        the footprint misses that corner, so the box is judged on the rest of the rectangle."""
+        jaws = self.last_jaws
+        if jaws is None:
+            return 0.0
+        pixels = self._camera.project(np.column_stack([corners_xy, np.full(4, top_height)]), tool_pose)
+        if np.isnan(pixels).any():
+            return 0.0
+        image_height, image_width = jaws.shape
+        corner_pixels = np.round(pixels).astype(np.int32)
+        left, top = np.clip(corner_pixels.min(axis=0), 0, [image_width, image_height])
+        right, bottom = np.clip(corner_pixels.max(axis=0) + 1, 0, [image_width, image_height])
+        if right <= left or bottom <= top:
+            return 0.0
+        rectangle = np.zeros((bottom - top, right - left), np.uint8)
+        cv2.fillConvexPoly(rectangle, corner_pixels - [left, top], 1)
+        rectangle_pixels = int(rectangle.sum())
+        if rectangle_pixels == 0:
+            return 0.0
+        hidden = rectangle.astype(bool) & jaws[top:bottom, left:right]
+        return float(hidden.sum()) / rectangle_pixels
 
     def draw(self, frame: np.ndarray, gifts: List[GiftSighting], tool_pose: np.ndarray) -> None:
-        """Draw the search area and the pick region, if set (yellow), and each gift's top face (green, numbered in pick
-        order) on the frame, in place."""
+        """Draw the search area and the pick region, if set (yellow), the last frame's jaws (red), and each gift's top
+        face (green, numbered in pick order) on the frame, in place."""
         left, top, right, bottom = self.search_area(frame.shape[:2])
         cv2.rectangle(frame, (left, top), (right, bottom), (0, 220, 220), 2)
+        if self.last_jaws is not None:
+            jaws, _ = cv2.findContours(self.last_jaws.astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(frame, jaws, -1, (0, 0, 255), 2)
         if self._config.pick_region_min is not None and self._config.pick_region_max is not None:
             (x0, y0), (x1, y1) = self._config.pick_region_min, self._config.pick_region_max
             corners = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
