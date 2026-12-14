@@ -6,6 +6,18 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **`hand-handover`'s observe pose points the wrist camera, not the gripper, straight down** (`--calibration` given).
+  The camera sits about 9 cm behind the fingertips, tilted about 58 degrees toward them, so with the gripper pointing
+  down it looked only ~31 degrees below horizontal, back toward the base: most of the pick region was out of view or
+  behind the jaws, and raising the gripper only slid the camera along that line of sight. Now the observe pose puts the
+  camera above the pick spot, looking straight down, as low as two rules allow: the fingertips stay
+  `--task.observe-height` above the table, and a square `--observe-view-metres` (0.30) wide around the spot is wholly
+  in view. Its turn about the vertical is searched for one the arm reaches, and the start is refused if none does. On
+  the left arm's calibration that is the camera 0.26 m above the spot. The pick's first move, to above the gift, is a
+  joint-space move, since the gripper turns from that tilt to top-down. Without `--calibration` (the simulation) the
+  observe pose is unchanged, and `gift-handover` keeps its own. The PC preview now draws every candidate area (orange)
+  under the gifts and keeps the last gift search on screen for 5 s, since the Jetson leaves `find_gifts` at its first
+  answer.
 - **Gifts are found from their edges, with no photo of the empty table** (`perception/gift_finder.py`). At the observe
   pose the PC takes Canny edges in the pick region (thresholds from each frame's brightness, by Otsu), closes gaps,
   and takes **every area the edges enclose as a candidate of its own**, so boxes that touch, or a box with something

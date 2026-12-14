@@ -37,6 +37,9 @@ from perception.hand_tracker import INDEX_KNUCKLE, LITTLE_KNUCKLE, HandLandmarks
 from perception.person_trigger import PREVIEW_WINDOW, PersonView
 
 STATUS_EVERY_SECONDS = 2.0
+GIFT_SEARCH_SHOWN_SECONDS = 5.0
+"""The preview keeps the last gift search on screen this long after it: the Jetson leaves the phase at its first
+answer."""
 DEFAULT_YOLO_MODEL = Path(__file__).resolve().parent / "models" / "yolov8n_int8_openvino_model"
 """``yolo export model=yolov8n.pt format=openvino int8=True``: on the right wrist camera, 16 ms a frame on 4 cores against
 30 ms on 8 for the PyTorch weights, with every person frame scoring the same or higher."""
@@ -88,6 +91,15 @@ class PerceptionArgs:
     display)."""
 
 
+@dataclass
+class GiftSearch:
+    image_bgr: np.ndarray
+    gifts: List[GiftSighting]
+    tool_pose: np.ndarray
+    searched_at: float
+    """``time.monotonic()``."""
+
+
 class LinkView(Protocol):
     def latest_state(self) -> Optional[StateMessage]: ...
 
@@ -124,8 +136,8 @@ class PerceptionService:
         self._link, self._forward_kinematics, self._latency_seconds = link, forward_kinematics, latency_seconds
         self._look_at_person, self._gift_finder = look_at_person, gift_finder
         self._hand_detector, self._hand_tracker = hand_detector, hand_tracker
-        self.last_gifts: Optional[Tuple[List[GiftSighting], np.ndarray]] = None
-        """The latest gifts found, with the tool pose they were found from (for the preview)."""
+        self.last_gift_search: Optional[GiftSearch] = None
+        """The latest gift search, for the preview."""
         self._sequence = int(time.time() * 1000)  # past any number a previous run sent, so a restart is not refused
         self._phase: Optional[Phase] = None
         self._last_hand_timestamp_milliseconds = -1
@@ -154,7 +166,7 @@ class PerceptionService:
             fields["person_in_roi"], fields["hand_held_out"] = view.person_present, view.hand_held_out
         elif phase == Phase.FIND_GIFTS:
             fields["gifts"] = self._gift_finder.find(image_bgr, tool_pose)
-            self.last_gifts = (fields["gifts"], tool_pose)
+            self.last_gift_search = GiftSearch(image_bgr, fields["gifts"], tool_pose, time.monotonic())
         else:
             hand = self._find_hand(image_bgr, tool_pose, frame_time, arrival_pc_time)
             if hand is not None:
@@ -177,14 +189,14 @@ class PerceptionService:
         return self._hand_tracker.update(landmarks, tool_pose, frame_time)
 
 
-def show_gifts(
-    image_bgr: np.ndarray, gift_finder: GiftFinder, gifts: List[GiftSighting], tool_pose: np.ndarray
-) -> None:
-    frame = image_bgr.copy()
-    gift_finder.draw(frame, gifts, tool_pose)
-    cv2.putText(frame, f"find_gifts: {len(gifts)} found", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 0), 2)
-    cv2.imshow(PREVIEW_WINDOW, cv2.resize(frame, None, fx=0.5, fy=0.5))
-    cv2.waitKey(1)
+def draw_gift_search(search: GiftSearch, gift_finder: GiftFinder) -> np.ndarray:
+    """The search's frame, half size, with every candidate area (orange), the pick region and the gifts drawn."""
+    frame = search.image_bgr.copy()
+    cv2.drawContours(frame, gift_finder.candidate_outlines(search.image_bgr, search.tool_pose), -1, (0, 165, 255), 3)
+    gift_finder.draw(frame, search.gifts, search.tool_pose)
+    text = f"find_gifts: {len(search.gifts)} found (orange: candidate areas)"
+    cv2.putText(frame, text, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 0), 2)
+    return cv2.resize(frame, None, fx=0.5, fy=0.5)
 
 
 def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
@@ -252,6 +264,8 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     )
     print(f"connecting to the Jetson at {args.jetson}:{args.port} ...", flush=True)
     preview_is_open = False
+    drawn_search: Optional[GiftSearch] = None
+    drawn_frame = np.zeros((1, 1, 3), np.uint8)
     ages_at_send: List[float] = []
     person_answers: List[bool] = []
     hand_held_out_answers: List[bool] = []
@@ -284,8 +298,12 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                 if args.preview:
                     state = link.latest_state()
                     phase = state.phase if state is not None else None
-                    if phase == Phase.FIND_GIFTS and message is not None and service.last_gifts is not None:
-                        show_gifts(image_bgr, gift_finder, *service.last_gifts)
+                    search = service.last_gift_search
+                    if search is not None and time.monotonic() - search.searched_at < GIFT_SEARCH_SHOWN_SECONDS:
+                        if search is not drawn_search:
+                            drawn_search, drawn_frame = search, draw_gift_search(search, gift_finder)
+                        cv2.imshow(PREVIEW_WINDOW, drawn_frame)
+                        cv2.waitKey(1)
                     elif phase not in (Phase.WAIT_FOR_PERSON, Phase.CHECK_PERSON):  # these draw the boxes themselves
                         trigger.person_in_frame(image_bgr, label=phase.value if phase else "no link")
                     preview_is_open = True

@@ -41,7 +41,8 @@ from link.arm_server import ArmLinkServer, PerceptionInbox, StateBoard
 from link.perception_client import JetsonLink
 from link.protocol import DEFAULT_PORT, GiftSighting, PerceptionMessage, Phase
 from link.scripted_perception import PerceptionScript, ScriptedPerception
-from perception.camera_model import WristCameraCalibration
+from perception.camera_model import WristCamera, WristCameraCalibration
+from scipy.spatial.transform import Rotation
 
 from i2rt.robots.robot import Robot
 from i2rt.robots.utils import GripperType
@@ -53,7 +54,9 @@ from tasks.gift_handover import (
     build_observe_waypoints,
     park_rotation,
     park_xyz,
+    pick_xyz,
     top_down_rotation,
+    top_down_seed,
 )
 
 UP = np.array([0.0, 0.0, 1.0])
@@ -118,6 +121,11 @@ class Args(CommonArgs):
     cooldown_seconds: float = 3.0
     once: bool = False
     """One handover, then stop."""
+    observe_view_metres: float = 0.30
+    """With --calibration, the observe pose puts the wrist camera straight above the pick spot, looking down, just high
+    enough that a square this wide around the spot is wholly in view (and the fingertips are --task.observe-height
+    above the table). Keep the PC's pick region (``--gifts.pick-region-*``) inside it. Without --calibration the
+    gripper points straight down over the spot, as in gift-handover."""
     skip_person_wait: bool = False
     """Go to the observe pose at once instead of waiting for a person (a rehearsal aid; the person is still required
     later, when the arm has the gift and checks they are there)."""
@@ -193,6 +201,74 @@ def level_camera_wrist_tilt(planner: IKPlanner, park_joint_positions: np.ndarray
     return float(tilts[index] + fraction * (tilts[index + 1] - tilts[index]))
 
 
+CAMERA_DOWN_TURNS_DEGREES = np.arange(0.0, 360.0, 30.0)
+"""Turns about the vertical tried for a camera that looks straight down; the arm reaches only some of them."""
+CAMERA_DOWN_MAX_HEIGHT_METRES = 0.60
+CAMERA_DOWN_HEIGHT_STEP_METRES = 0.01
+
+
+def _wrist_seeds(joint_positions: np.ndarray) -> List[np.ndarray]:
+    """IK seeds around ``joint_positions`` with the wrist bent each way, for poses far from it in orientation."""
+    seeds = [joint_positions]
+    for wrist_pitch in (-0.8, 0.8):
+        for wrist_yaw in (-1.0, 1.0):
+            seeds.append(joint_positions + np.array([0.0, 0.0, 0.0, wrist_pitch, wrist_yaw, 0.0]))
+    return seeds
+
+
+def camera_down_observe_joints(
+    planner: IKPlanner, task: TaskConfig, camera: WristCamera, top_down_joint_positions: np.ndarray, view_metres: float
+) -> np.ndarray:
+    """The observe pose with the wrist camera, not the gripper, looking straight down at the pick spot.
+
+    The camera is above the spot, as low as two rules allow: the fingertips stay ``observe_height`` above the table
+    (clear of the gifts), and a square ``view_metres`` wide around the spot is wholly in the image. The camera's turn
+    about the vertical is whichever the arm reaches; ``top_down_joint_positions`` (the top-down observe pose) seeds
+    the search."""
+    spot = pick_xyz(task)
+    half = view_metres / 2
+    square = np.array(
+        [
+            [spot[0] + along_x, spot[1] + along_y, task.table_z]
+            for along_x in np.linspace(-half, half, 5)
+            for along_y in np.linspace(-half, half, 5)
+        ]
+    )
+    image_width, image_height = camera.calibration.image_width, camera.calibration.image_height
+    camera_in_tool = camera.camera_in_tool
+    tool_in_camera = np.linalg.inv(camera_in_tool)
+    top_down_camera_rotation = (planner.fk(top_down_joint_positions) @ camera_in_tool)[:3, :3]
+    straighten, _ = Rotation.align_vectors([[0.0, 0.0, -1.0]], [top_down_camera_rotation[:, 2]])
+    looking_down = straighten.as_matrix() @ top_down_camera_rotation
+    seeds = _wrist_seeds(top_down_joint_positions)
+    for height in np.arange(task.observe_height, CAMERA_DOWN_MAX_HEIGHT_METRES + 1e-9, CAMERA_DOWN_HEIGHT_STEP_METRES):
+        for turn in CAMERA_DOWN_TURNS_DEGREES:
+            camera_pose = np.eye(4)
+            camera_pose[:3, :3] = Rotation.from_euler("z", turn, degrees=True).as_matrix() @ looking_down
+            camera_pose[:3, 3] = [spot[0], spot[1], task.table_z + height]
+            tool_pose = camera_pose @ tool_in_camera
+            if tool_pose[2, 3] < task.table_z + task.observe_height:
+                continue
+            pixels = camera.project(square, tool_pose)
+            in_view = (
+                ~np.isnan(pixels).any(axis=1)
+                & (pixels[:, 0] >= 0)
+                & (pixels[:, 0] < image_width)
+                & (pixels[:, 1] >= 0)
+                & (pixels[:, 1] < image_height)
+            )
+            if not in_view.all():
+                continue
+            for seed in seeds:
+                joint_positions = planner.solve(tool_pose[:3, 3], tool_pose[:3, :3], seed)
+                if joint_positions is not None:
+                    return joint_positions
+    raise SystemExit(
+        f"no reachable pose puts the wrist camera straight above the pick spot {np.round(spot[:2], 3).tolist()} with a "
+        f"{view_metres:.2f} m square in view and the fingertips {task.observe_height:.2f} m above the table"
+    )
+
+
 def plan_fixed(args: Args) -> FixedPlans:
     """Plan the paths that never change, check them and the handover zone, and refuse to start if anything fails."""
     task, follow = args.task, args.follow
@@ -212,8 +288,22 @@ def plan_fixed(args: Args) -> FixedPlans:
         )
     hold, level = task.grasp_gripper, top_down_rotation(0.0)
     watch = watch_xyz(follow)
+    observe_waypoints = build_observe_waypoints(task, profile, park_pose)
+    if args.calibration is not None:
+        top_down = planner.solve(
+            observe_waypoints[-1].position, observe_waypoints[-1].rotation, top_down_seed(task, profile)
+        )
+        if top_down is None:
+            raise SystemExit(f"the observe pose {np.round(observe_waypoints[-1].position, 3)} is unreachable")
+        camera = WristCamera(WristCameraCalibration.load(args.calibration))
+        observe_joints = camera_down_observe_joints(planner, task, camera, top_down, args.observe_view_metres)
+        observe_pose = planner.fk(observe_joints)
+        observe_waypoints[-1] = Waypoint(
+            "observe", observe_pose[:3, 3], observe_pose[:3, :3], task.open_gripper, joint_space=True,
+            joint_positions=observe_joints,
+        )  # fmt: skip
     try:
-        to_observe = planner.plan(build_observe_waypoints(task, profile, park_pose), park_joint_positions, floor_z)
+        to_observe = planner.plan(observe_waypoints, park_joint_positions, floor_z)
         to_watch = planner.plan(
             [
                 Waypoint("look", park_pose[:3, 3], park_pose[:3, :3], hold),
@@ -347,7 +437,8 @@ class HandHandover:
         park_pose = planner.fk(self._park)
         waypoints = [
             Waypoint("observe", observe_pose[:3, 3], observe_pose[:3, :3], self._open),
-            Waypoint("above_pick", pick + UP * task.approach_height, rotation, self._open),
+            Waypoint("above_pick", pick + UP * task.approach_height, rotation, self._open, joint_space=True,
+                     ik_seed=_seed_towards(planner.profile.top_down_seed_tail, pick)),
             Waypoint("grasp", pick, rotation, self._hold, task.dwell_seconds),
             Waypoint("lift", np.array([pick[0], pick[1], task.table_z + task.transit_height]), rotation, self._hold),
             Waypoint("carry_to_look", park_pose[:3, 3], park_pose[:3, :3], self._hold, joint_space=True,

@@ -232,7 +232,9 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
   and `--save-gift-reference` are removed (major: a command line using them is refused), and so are `--gifts.colour-
   difference-threshold` and `--gifts.same-pose-tolerance-metres`; `--gifts.min-rectangularity` and
   `--gifts.edge-gap-pixels` are added. `gifts` in `PerceptionMessage` now come nearest the tool centre first, not
-  nearest the arm base; the fields and the protocol version (2) are unchanged.
+  nearest the arm base; the fields and the protocol version (2) are unchanged. `hand-handover` with `--calibration`
+  observes the gifts with the wrist camera looking straight down from above the pick spot, and gains
+  `--observe-view-metres`.
 - **2.0.0** (2026-12-12): link protocol version 2. `PerceptionMessage` gains an optional `hand_held_out`, sent with
   `person_in_roi`; `hand-handover` now starts only for a person holding a hand out (`--wait-for-held-out-hand`, on by
   default; `--no-wait-for-held-out-hand` restores the person-only start). Major: a version-1 PC or Jetson is refused by
