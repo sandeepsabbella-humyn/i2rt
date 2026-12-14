@@ -7,9 +7,9 @@ change), joined by edges of colour (a white box on pale wood differs more in col
 edges are closed, and every area they enclose is a candidate of its own, so boxes that touch, or a box with something
 just behind it, stay apart.
 An area that reaches the image's edge is cut by it and ignored: that is the table, the floor and the gripper jaws, and
-a gift only partly in view. A gift counts only if its centre is clear of the image's rim (``image_margin_fraction``
-at the top and bottom, ``image_side_margin_fraction`` at the sides), where the fisheye sees the room rather than the
-table. Print on a face encloses areas too: holes in a face are filled, and an area inside another is dropped.
+a gift only partly in view. A gift counts only if its centre lies in the **search square**: centred on the tool
+centre's spot on the table and as large as the image allows, so it reaches the image's nearest edge and no further
+on the others; the room beyond the table, in the wide image's corners, is left out. Print on a face encloses areas too: holes in a face are filled, and an area inside another is dropped.
 Specks, shadows' soft edges and anything that is not box-shaped fall to the size and rectangle tests. The rectangle
 test runs on the table, after projection, where neither the fisheye lens nor the camera's angle bends a box's sides.
 An optional **pick region** (a rectangle on the table, base frame) keeps only the gifts whose centre lies in it.
@@ -51,11 +51,6 @@ class GiftFinderConfig:
     """(x, y) of the pick region's corner nearest the base's -x/-y, metres, base frame. Given with pick_region_max,
     only gifts whose centre lies in that rectangle count; None: every gift in view."""
     pick_region_max: Optional[Tuple[float, float]] = None
-    image_margin_fraction: float = 0.20
-    """A gift counts only if its outline's centre is at least this far from the image's top and bottom, as a fraction
-    of the image's height (the yellow rectangle in the preview): the fisheye's rim is the room, not the table."""
-    image_side_margin_fraction: float = 0.10
-    """As ``image_margin_fraction``, for the image's left and right edges (still a fraction of the image's height)."""
     min_gift_side: float = 0.03
     """Outlines with a side shorter than this (metres) are ignored: shadows, crumbs, noise."""
     max_gift_side: float = 0.30
@@ -88,15 +83,11 @@ CUT_BY_THE_EDGE_FRACTION = 0.02
 gripper jaws, a gift only partly in view."""
 
 
-def _inset(
-    image_shape: Tuple[int, int], margin_fraction: float, side_margin_fraction: float
-) -> Tuple[int, int, int, int]:
-    """(left, top, right, bottom) pixels of the image less margins given as fractions of its height: ``margin_fraction``
-    at the top and bottom, ``side_margin_fraction`` at the left and right."""
+def _inset(image_shape: Tuple[int, int], margin_fraction: float) -> Tuple[int, int, int, int]:
+    """(left, top, right, bottom) pixels of the image less a margin on every side, a fraction of its height."""
     image_height, image_width = image_shape
     margin = max(2, round(margin_fraction * image_height))
-    side_margin = max(2, round(side_margin_fraction * image_height))
-    return side_margin, margin, image_width - side_margin, image_height - margin
+    return margin, margin, image_width - margin, image_height - margin
 
 
 @dataclass
@@ -195,9 +186,19 @@ class GiftFinder:
         self._camera = camera
         self._config = config
 
-    def search_area(self, image_shape: Tuple[int, int]) -> Tuple[int, int, int, int]:
-        """(left, top, right, bottom) pixels of the rectangle a gift's centre must be in: the image less its margin."""
-        return _inset(image_shape, self._config.image_margin_fraction, self._config.image_side_margin_fraction)
+    def search_area(self, image_shape: Tuple[int, int], tool_pose: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
+        """(left, top, right, bottom) pixels of the square a gift's centre must be in (the yellow square in the
+        preview): centred on the tool centre's spot on the gifts' top plane, reaching the image's nearest edge less the
+        strip where an area is cut by it. None if that spot is out of view."""
+        tool_centre = np.asarray(tool_pose, float)[:3, 3]
+        spot = [tool_centre[0], tool_centre[1], self._config.table_height + self._config.gift_height]
+        column, row = self._camera.project(np.array(spot), tool_pose)[0]
+        image_height, image_width = image_shape
+        cut_by_the_edge = CUT_BY_THE_EDGE_FRACTION * image_height
+        half_side = min(column, row, image_width - column, image_height - row) - cut_by_the_edge
+        if not half_side > 0:
+            return None
+        return round(column - half_side), round(row - half_side), round(column + half_side), round(row + half_side)
 
     def find(self, image_bgr: np.ndarray, tool_pose: np.ndarray) -> List[GiftSighting]:
         """Every gift in view (in the pick region, if one is set), nearest to the tool centre (``tool_pose``'s origin)
@@ -209,12 +210,13 @@ class GiftFinder:
     ) -> Tuple[List[GiftSighting], List[np.ndarray]]:
         """As ``find``, with the outline of every candidate considered (for the preview): each area enclosed by edges
         and not cut by the image's edge, holes (print) filled, with the faces of one box joined back together."""
-        left, top, right, bottom = self.search_area(image_bgr.shape[:2])
+        search_area = self.search_area(image_bgr.shape[:2], tool_pose)
         candidates = self._candidates(image_bgr, tool_pose)
         gifts = []
         for candidate in candidates:
-            if candidate.gift is None or not self._in_pick_region(candidate.gift):
+            if search_area is None or candidate.gift is None or not self._in_pick_region(candidate.gift):
                 continue
+            left, top, right, bottom = search_area
             centre_column, centre_row = candidate.outline.reshape(-1, 2).mean(axis=0)
             if left <= centre_column <= right and top <= centre_row <= bottom:
                 gifts.append(candidate.gift)
@@ -236,7 +238,7 @@ class GiftFinder:
             cv2.cvtColor(cv2.GaussianBlur(image_bgr, (5, 5), 0), cv2.COLOR_BGR2LAB)
         )
         lightness = LOCAL_CONTRAST.apply(lightness)
-        left, top, right, bottom = _inset(lightness.shape, CUT_BY_THE_EDGE_FRACTION, CUT_BY_THE_EDGE_FRACTION)
+        left, top, right, bottom = _inset(lightness.shape, CUT_BY_THE_EDGE_FRACTION)
         searched = np.zeros(lightness.shape, bool)
         searched[top:bottom, left:right] = True
         edges = cv2.Canny(lightness, *LIGHTNESS_EDGE_THRESHOLDS)
@@ -327,8 +329,10 @@ class GiftFinder:
     def draw(self, frame: np.ndarray, gifts: List[GiftSighting], tool_pose: np.ndarray) -> None:
         """Draw the search area and the pick region, if set (yellow), and each gift's top face (green, numbered in pick
         order) on the frame, in place."""
-        left, top, right, bottom = self.search_area(frame.shape[:2])
-        cv2.rectangle(frame, (left, top), (right, bottom), (0, 220, 220), 2)
+        search_area = self.search_area(frame.shape[:2], tool_pose)
+        if search_area is not None:
+            left, top, right, bottom = search_area
+            cv2.rectangle(frame, (left, top), (right, bottom), (0, 220, 220), 2)
         if self._config.pick_region_min is not None and self._config.pick_region_max is not None:
             (x0, y0), (x1, y1) = self._config.pick_region_min, self._config.pick_region_max
             corners = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])

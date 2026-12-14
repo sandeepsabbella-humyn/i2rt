@@ -6,6 +6,13 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **The gift finder searches a square centred on the tool centre instead of the image less fixed margins.** At the
+  camera-down observe pose the tool centre's spot on the table is about the image's centre; the square around it
+  reaches the image's nearest edge (the top and bottom) and no further, so it is as tall as the image but only as wide.
+  On the hardware the old rectangle (image less 20% top and bottom, 10% at the sides) missed boxes low in the image
+  between the jaws and took in the room in the wide image's corners, where carpet tiles read as boxes; replayed, the
+  square keeps the black box in 8 of 9 frames and drops every floor false positive. `--gifts.image-margin-fraction`
+  and `--gifts.image-side-margin-fraction` are gone (contract 4.0.0).
 - **`hand-handover` grasps a box at whichever of its two equivalent yaws turns the wrist least.** The PC reports a
   box's yaw in (-90, 90] degrees, so a box lying along the arm's bearing flips between about -90 and +90 from frame to
   frame; at +90 the pick needed the wrist turned ~180 degrees and IK refused it. On the hardware three of six rounds

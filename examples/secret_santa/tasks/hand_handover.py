@@ -158,10 +158,6 @@ class FixedPlans:
     def observe_joint_positions(self) -> np.ndarray:
         return self.to_observe.joint_positions[-1, :6]
 
-    @property
-    def watch_joint_positions(self) -> np.ndarray:
-        return self.to_watch.joint_positions[-1, :6]
-
 
 def _with_gripper(trajectory: PlannedTrajectory, gripper: float) -> PlannedTrajectory:
     joint_positions = trajectory.joint_positions.copy()

@@ -18,7 +18,7 @@ from typing import Callable, Deque, List, Optional, Tuple
 import numpy as np
 import portal
 
-from link.protocol import DEFAULT_PORT, PROTOCOL_VERSION, LinkReply, PerceptionMessage, StateMessage
+from link.protocol import DEFAULT_PORT, LinkReply, PerceptionMessage, StateMessage
 
 _OFFSET_WINDOW = 200
 """Round trips the clock offset is estimated over; the one with the shortest round trip wins."""
@@ -46,7 +46,6 @@ class JetsonLink:
         self.last_reply: Optional[LinkReply] = None
         self.accepted_count = 0
         self.refused_count = 0
-        self.version_problem = ""
         self.last_error = ""
         self._stop_requested = False
         self._threads = [
@@ -69,10 +68,6 @@ class JetsonLink:
         text = self._client.get_state("{}").result()
         received = self._clock()
         state = StateMessage.model_validate_json(str(text))
-        if state.protocol_version != PROTOCOL_VERSION:
-            self.version_problem = (
-                f"the Jetson speaks protocol {state.protocol_version}; this PC speaks {PROTOCOL_VERSION}"
-            )
         with self._lock:
             self._offset_samples.append((received - sent, state.jetson_time_seconds - (sent + received) / 2))
             self._history.append(state)

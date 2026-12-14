@@ -1,4 +1,4 @@
-# The i2rt contract, v3.1.0
+# The i2rt contract, v4.0.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -228,6 +228,10 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
 
 ## Changelog
 
+- **4.0.0** (2026-12-14): `perception` drops `--gifts.image-margin-fraction` and `--gifts.image-side-margin-fraction`
+  (major: a command line using them is refused). A gift now counts if its centre lies in a square centred on the tool
+  centre's spot on the table and reaching the image's nearest edge, which needs no setting. `hand-handover` grasps a box
+  at whichever of its two equivalent yaws turns the wrist least; its flags and the protocol (2) are unchanged.
 - **3.1.0** (2026-12-14): `hand-handover` gains `--delivery drop|hand`; `drop`, the default, carries the picked gift to
   `--task.drop-xyz` and releases it there, skipping the person check, hand search and follow, which the gift in the
   jaws hides from the wrist camera (`hand` keeps them). `perception` gains `--gifts.image-side-margin-fraction`, and

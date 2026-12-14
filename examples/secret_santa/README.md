@@ -496,9 +496,9 @@ python runner.py hand-handover --hardware.enabled --perception pc
 Gifts need no setup: at the observe pose the wrist camera looks straight down over the pick spot, the PC takes every
 box-shaped area enclosed by edges anywhere in its view as a gift, and the arm picks the one nearest its gripper that it
 can reach. Keep the table plain and clear of anything else; `--preview` outlines every candidate area in orange and
-numbers the gifts it found in pick order. A gift's centre must be clear of the fisheye's rim, where it sees the room
-(the yellow rectangle: `--gifts.image-margin-fraction` 0.20 at the top and bottom, `--gifts.image-side-margin-fraction`
-0.10 at the sides, as fractions of the image height). `--gifts.pick-region-min/max` (base-frame x, y) keeps only gifts
+numbers the gifts it found in pick order. A gift's centre must lie in the yellow square, which needs no setting: it is
+centred on the tool centre's spot on the table and reaches the image's nearest edge, so the room in the wide image's
+corners is left out. `--gifts.pick-region-min/max` (base-frame x, y) keeps only gifts
 whose centre lies in that rectangle. The PC answers once 5 frames have been searched, with the gifts seen in at least
 half of them. The Jetson counts perception older than `--link.perception-max-age-seconds` (0.3 s) as nothing seen;
 over Wi-Fi, where a round trip sometimes slows, `--link.perception-max-age-seconds 0.5` gives margin. The service prints, every 2 s, the phase and how many of its messages the Jetson

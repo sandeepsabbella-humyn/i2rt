@@ -2,6 +2,7 @@
 positions are known exactly. No camera, renderer or GPU needed."""
 
 import math
+from dataclasses import replace
 from typing import List, Tuple
 
 import cv2
@@ -13,15 +14,11 @@ from perception.gift_finder import GiftFinder, GiftFinderConfig, combine_searche
 
 TABLE_BGR = (150, 160, 170)
 GIFT_HEIGHT = 0.06
-IMAGE_MARGIN_FRACTION = 0.03
-"""The synthetic scenes spread their gifts across the frame; the default margin is for the fisheye's rim."""
 CONFIG = GiftFinderConfig(
     table_height=0.0,
     gift_height=GIFT_HEIGHT,
     pick_region_min=(0.12, -0.48),
     pick_region_max=(0.55, -0.08),
-    image_margin_fraction=IMAGE_MARGIN_FRACTION,
-    image_side_margin_fraction=IMAGE_MARGIN_FRACTION,
 )
 
 Gift = Tuple[float, float, float, float, float, Tuple[int, int, int]]
@@ -100,24 +97,20 @@ def test_every_gift_is_found_where_it_is_nearest_first() -> None:
             assert yaw_difference(sighting.yaw_radians, gift[4]) < math.radians(4)
 
 
-def test_without_a_pick_region_every_gift_in_view_counts() -> None:
+def test_a_gift_counts_if_its_centre_is_in_the_search_square_and_in_the_pick_region_if_one_is_set() -> None:
     camera, tool_pose = make_camera(), observe_pose()
-    just_outside_the_pick_region: Gift = (0.30, -0.03, 0.08, 0.06, 0.0, (40, 40, 200))
-    image = render(camera, tool_pose, GIFTS + [just_outside_the_pick_region])
-    assert len(GiftFinder(camera, CONFIG).find(image, tool_pose)) == len(GIFTS)
-    anywhere = GiftFinderConfig(
-        table_height=0.0,
-        gift_height=GIFT_HEIGHT,
-        image_margin_fraction=IMAGE_MARGIN_FRACTION,
-        image_side_margin_fraction=IMAGE_MARGIN_FRACTION,
-    )
-    assert len(GiftFinder(camera, anywhere).find(image, tool_pose)) == len(GIFTS) + 1
+    beyond_the_search_square: Gift = (0.30, -0.03, 0.08, 0.06, 0.0, (20, 200, 220))
+    image = render(camera, tool_pose, GIFTS + [beyond_the_search_square])
+    anywhere = GiftFinderConfig(table_height=0.0, gift_height=GIFT_HEIGHT)
+    assert len(GiftFinder(camera, anywhere).find(image, tool_pose)) == len(GIFTS)
+    short_of_the_last_gift = replace(CONFIG, pick_region_max=(0.40, -0.08))
+    assert len(GiftFinder(camera, short_of_the_last_gift).find(image, tool_pose)) == len(GIFTS) - 1
 
 
 def test_the_side_faces_do_not_push_a_box_seen_at_an_angle_outward() -> None:
     """A box well off the camera's axis shows a side; taking one plane alone would shift it by ~1-2 cm."""
-    camera, tool_pose = make_camera(), observe_pose(x=0.20, y=-0.15)  # the camera is at x = 0.15
-    far_box: Gift = (0.34, -0.40, 0.08, 0.08, 0.0, (40, 40, 200))  # about 34 degrees off the camera axis
+    camera, tool_pose = make_camera(), observe_pose(x=0.20, y=-0.15)  # the camera is at (0.15, -0.15, 0.50)
+    far_box: Gift = (0.36, -0.32, 0.08, 0.08, 0.0, (40, 40, 200))  # about 31 degrees off the camera axis
     finder = GiftFinder(camera, CONFIG)
     [sighting] = finder.find(render(camera, tool_pose, [far_box]), tool_pose)
     assert np.hypot(sighting.position[0] - far_box[0], sighting.position[1] - far_box[1]) < 0.006

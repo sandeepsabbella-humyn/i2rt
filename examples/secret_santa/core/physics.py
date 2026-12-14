@@ -126,8 +126,6 @@ class _ArmRun:
     noise: Optional[WrenchNoise]
     start_tick: Optional[int] = None
     timed_out: bool = False
-    hold_index: Optional[int] = None
-    """Row of the reference at which the arm waits for the grip barrier."""
     is_holding: bool = False
 
     def has_started(self) -> bool:
