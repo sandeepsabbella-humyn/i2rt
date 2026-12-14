@@ -6,6 +6,17 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **`hand-handover`'s observe pose points the wrist camera, not the gripper, straight down** (`--calibration` given;
+  ported from `secret_santa/v1`). The camera sits about 9 cm behind the fingertips, tilted toward them, so with the
+  gripper pointing down it looked only ~31 degrees below horizontal, out over the table's edge: most of the pick region
+  was out of view. Now the observe pose puts the camera above the pick spot, looking straight down, as low as two rules
+  allow: the fingertips stay `--task.observe-height` above the table, and a square `--observe-view-metres` (0.30) wide
+  around the spot is wholly in view. Its turn about the vertical is searched for one the arm reaches **inside the
+  rig's joint limits** (`--hardware.joint1-range-deg`): the first reachable turn put the left arm's joint 1 at 102 deg,
+  past the re-zeroed rig's 85. On the left arm's calibration the camera is 0.26 m above the spot, joint 1 at 51.5 deg.
+  The pick's first move, to above the gift, is a joint-space move, since the gripper turns from that tilt to top-down.
+  Without `--calibration` (the simulation) the observe pose is unchanged. An empty-table photo taken from the old
+  observe pose no longer matches: retake it.
 - **RUNBOOK.md: the hand handover on the real arms, step by step.** One-time setup (both machines, the PC's
   packages, the cable, CAN names, joint-1 range, calibration import, empty-table photos), rehearsal, the first real run
   (one arm, then two, at a third of the speed), driving it from the browser UI and from the terminal (including a
