@@ -6,6 +6,14 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **`hand-handover`'s pick corrects the arm's steady lag before the jaws close** (`HandHandover._play_pick`). A PD
+  arm stops short of its command where gravity compensation and friction leave a torque unbalanced: on the rig's left
+  arm the tool centre sat 16 mm from the commanded observe pose (15 mm low, 3 degrees tilted; joints 3, 5 and 6 short
+  by 1-2 degrees), identically on every run, and a pick played open-loop put a jaw on top of a 78 mm box the 94 mm
+  jaws had only 8 mm per side to clear. The pick now pauses above the gift, reads the joints, and adds the measured
+  lag back onto the command until the measured tool centre is within 2 mm (at most 5 steps, 6 degrees per joint); it
+  descends with that correction, checks again where the jaws are about to close, and plays the rest (close, lift,
+  carry) with it. On a perfect arm (the simulation) it costs one 0.5 s pause at each check.
 - **`hand-handover` grasps a box at whichever of its two equivalent yaws turns the wrist least** (ported from
   `secret_santa/v1`), in the pick and the put-back. The gift finder reports a box's long side in (-90, 90] degrees, so
   a box lying across the arm's bearing can come out as a yaw that needs the wrist turned ~144 degrees, which IK

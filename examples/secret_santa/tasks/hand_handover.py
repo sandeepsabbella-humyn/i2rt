@@ -33,6 +33,7 @@ from typing import Annotated, Callable, List, Literal, Optional, Tuple
 import numpy as np
 import tyro
 from core.arm_profile import get_arm_profile
+from core.constants import ARM_DOFS
 from core.dual_hardware import ArmStalled, open_robots, play_together, require_yam
 from core.execution import ramp_to
 from core.hand_follow import FollowConfig, FollowStatus, HandFollower
@@ -65,6 +66,13 @@ UP = np.array([0.0, 0.0, 1.0])
 GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION = 0.4
 """``grasp_site`` closes 0.4 of the gift's height above its bottom (``pick_xyz``), so the gift hangs that far below."""
 WRIST_RAMP_SECONDS = 1.5
+REACH_TOLERANCE_METRES = 0.002
+"""Before the grasp, the measured tool centre must come within this of the planned one (see ``_settle_onto``)."""
+REACH_CORRECTION_STEPS = 5
+REACH_SETTLE_SECONDS = 0.5
+"""How long each correction takes to ramp, and then to settle, before the joints are read again."""
+REACH_MAX_CORRECTION_RADIANS = np.radians(6.0)
+"""The most a correction may add to any joint's command: a steady lag is a degree or two, more is something else."""
 RETREAT_OFFSET = np.array([-0.08, 0.0, 0.02])
 """After the release (or a lost hand) the gripper backs 8 cm toward the arm and 2 cm up, away from the hand."""
 MINIMUM_JERK_PEAK_TO_AVERAGE_SPEED = 1.875
@@ -486,6 +494,57 @@ class HandHandover:
             checkpoint=self.control.checkpoint,
         )
 
+    def _settle_onto(self, target: np.ndarray, correction: np.ndarray, label: str) -> np.ndarray:
+        """Bring the measured tool centre within ``REACH_TOLERANCE_METRES`` of where ``target`` (arm + gripper row)
+        puts it. A PD arm stops short of its command where gravity compensation and friction leave a torque
+        unbalanced (on the rig ~15 mm low at the observe pose), so each step adds the measured joint lag back onto the
+        command. Returns the arm's correction, to carry on with; ``correction`` is where to start from."""
+        planner = self.plans.planner
+        wanted = planner.fk(target[:ARM_DOFS])[:3, 3]
+        lower, upper = self._rig_limits[:, 0], self._rig_limits[:, 1]
+        for step in range(REACH_CORRECTION_STEPS + 1):
+            self._sleep(REACH_SETTLE_SECONDS)
+            measured = np.asarray(self.robot.get_joint_pos(), float)[:ARM_DOFS]
+            error_metres = float(np.linalg.norm(planner.fk(measured)[:3, 3] - wanted))
+            if error_metres <= REACH_TOLERANCE_METRES:
+                if step:
+                    print(f"  {label}: within {error_metres * 1000:.1f} mm after {step} correction(s)", flush=True)
+                return correction
+            if step == REACH_CORRECTION_STEPS:
+                break
+            correction = np.clip(
+                correction + target[:ARM_DOFS] - measured,
+                -REACH_MAX_CORRECTION_RADIANS,
+                REACH_MAX_CORRECTION_RADIANS,
+            )
+            command = target.copy()
+            command[:ARM_DOFS] = np.clip(target[:ARM_DOFS] + correction, lower, upper)
+            print(f"  {label}: {error_metres * 1000:.1f} mm off, correcting", flush=True)
+            ramp_to(self.robot, command, REACH_SETTLE_SECONDS, checkpoint=self.control.checkpoint)
+        print(
+            f"  {label}: still {error_metres * 1000:.1f} mm off after {REACH_CORRECTION_STEPS} corrections", flush=True
+        )
+        return correction
+
+    def _corrected(self, rows: np.ndarray, correction: np.ndarray, timestep_seconds: float) -> PlannedTrajectory:
+        shifted = rows.copy()
+        shifted[:, :ARM_DOFS] = np.clip(
+            rows[:, :ARM_DOFS] + correction, self._rig_limits[:, 0], self._rig_limits[:, 1]
+        )
+        return PlannedTrajectory(shifted, [""] * len(rows), timestep_seconds)
+
+    def _play_pick(self, pick: PlannedTrajectory) -> None:
+        """Play the pick, correcting the arm's steady lag above the gift and again where the jaws close on it."""
+        labels = np.array(pick.labels)
+        above_end = int(np.flatnonzero(labels == "above_pick")[-1]) + 1
+        closing_start = int(np.flatnonzero(labels == "grasp:gripper")[0])
+        rows = pick.joint_positions
+        self._play(PlannedTrajectory(rows[:above_end], pick.labels[:above_end], pick.timestep_seconds))
+        correction = self._settle_onto(rows[above_end - 1], np.zeros(ARM_DOFS), "above the gift")
+        self._play(self._corrected(rows[above_end:closing_start], correction, pick.timestep_seconds))
+        correction = self._settle_onto(rows[closing_start - 1], correction, "at the grasp")
+        self._play(self._corrected(rows[closing_start:], correction, pick.timestep_seconds))
+
     def _to_waiting_pose(self, gripper: float) -> None:
         ramp_to(
             self.robot,
@@ -672,7 +731,7 @@ class HandHandover:
             return "no_gifts" if not gifts else "unreachable"
         print(f"picking the gift at {np.round(gift.position, 3).tolist()}")
         self._set_phase(Phase.IDLE)
-        self._play(pick)
+        self._play_pick(pick)
 
         self._to_waiting_pose(self._hold)
         if not self._person_stays(Phase.CHECK_PERSON, self.args.person_return_seconds):

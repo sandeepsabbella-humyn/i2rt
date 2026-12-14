@@ -133,6 +133,42 @@ def test_a_box_lying_along_the_arm_is_picked_whichever_way_its_yaw_is_reported(p
         assert handover.plan_pick(gift) is not None, f"yaw {yaw_degrees}"
 
 
+class LaggingRobot(RecordingRobot):
+    """Settles short of every command by a fixed joint lag, as a PD arm does under an unbalanced gravity torque."""
+
+    def __init__(self, start: np.ndarray, lag_radians: np.ndarray) -> None:
+        super().__init__(start)
+        self.lag_radians = lag_radians
+        self.tool_at_close: Optional[np.ndarray] = None
+
+    def get_joint_pos(self) -> np.ndarray:
+        measured = self.position.copy()
+        measured[:6] -= self.lag_radians
+        return measured
+
+
+def test_the_jaws_close_where_planned_on_an_arm_that_stops_short(
+    plans: FixedPlans, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rig's left arm sat 15 mm low at the observe pose (joint lags of 1-2 degrees), and a pick played open-loop
+    put a jaw on the gift's top. The pick reads the joints above the gift and before closing, and corrects."""
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+    lag = np.radians([-0.65, -0.19, -1.83, 0.0, 1.35, 0.99])
+    robot = LaggingRobot(np.append(plans.observe_joint_positions, fast_args().task.open_gripper), lag)
+    handover = HandHandover(fast_args(), plans, robot, None, None)  # type: ignore[arg-type]
+    gift = GiftSighting(position=(0.10, -0.28, 0.06), yaw_radians=0.0, size_metres=(0.1, 0.06))
+    pick = handover.plan_pick(gift)
+    assert pick is not None
+    planned_grasp = plans.planner.fk(pick.joint_positions[pick.labels.index("grasp:gripper")][:6])[:3, 3]
+    handover._play_pick(pick)
+    first_closing = next(
+        index for index, command in enumerate(robot.commands) if command[6] < fast_args().task.open_gripper
+    )
+    measured_at_close = robot.commands[first_closing][:6] - lag
+    error_metres = float(np.linalg.norm(plans.planner.fk(measured_at_close)[:3, 3] - planned_grasp))
+    assert error_metres < 0.002, f"the jaws closed {error_metres * 1000:.1f} mm from the planned grasp"
+
+
 def test_a_person_who_walked_away_gets_their_gift_put_back(plans: FixedPlans, monkeypatch: pytest.MonkeyPatch) -> None:
     args = fast_args()
     script = quick_script(args)
