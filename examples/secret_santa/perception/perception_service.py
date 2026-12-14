@@ -26,7 +26,7 @@ observe pose. Retake it whenever the camera, the table or the lighting changes.
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Annotated, Callable, List, Literal, Optional, Protocol, Sequence, Tuple
+from typing import Annotated, Callable, Dict, List, Literal, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
 import tyro
@@ -42,6 +42,10 @@ from perception.preview import FrameOverlay, PreviewWindow, draw_overlay
 from perception.roi import RegionOfInterest
 
 REFERENCE_SETTLE_SECONDS = 1.0
+"""An empty-table photo is taken once the camera has been still this long at an observe pose."""
+STILL_CAMERA_METRES = 0.0005
+NEW_OBSERVE_POSE_METRES = 0.02
+"""A still camera this far from every observe pose photographed so far is at a new one."""
 STATUS_EVERY_SECONDS = 2.0
 DEFAULT_YOLO_MODEL = Path(__file__).resolve().parent / "models" / "yolov8n_int8_openvino_model"
 """``yolo export model=yolov8n.pt format=openvino int8=True``: on the right wrist camera, 16 ms a frame on 4 cores against
@@ -106,10 +110,11 @@ class PerceptionArgs:
     hand_model: Path = Path("hand_landmarker.task")
     """MediaPipe's hand landmarker model file (see the README for the download)."""
     gift_reference: Optional[Path] = None
-    """Photo of the empty pick region from the observe pose (made with --save-gift-reference). Without it no gift is
-    ever reported."""
+    """Photos of the empty pick region, one from each observe pose (made with --save-gift-reference). With two, each
+    gift's height is measured from the two views; with one, it is taken to be --gifts.gift-height. Without it no gift
+    is ever reported."""
     save_gift_reference: Optional[Path] = None
-    """Save the next observe-pose frame as the empty-table photo, here. Clear the table first."""
+    """Photograph the empty table at every observe pose of the next gift search, here. Clear the table first."""
     gifts: GiftFinderConfig = field(default_factory=default_gift_finder_config)
     hands: HandTrackerConfig = field(default_factory=HandTrackerConfig)
     preview: bool = False
@@ -144,13 +149,21 @@ def choose_hand(hands: Sequence[HandLandmarks]) -> Optional[HandLandmarks]:
     return max(hands, key=lambda hand: float(np.linalg.norm(hand.pixels[INDEX_KNUCKLE] - hand.pixels[LITTLE_KNUCKLE])))
 
 
-def save_gift_reference(path: Path, image_bgr: np.ndarray, tool_pose: np.ndarray) -> None:
-    np.savez_compressed(path, image_bgr=image_bgr, tool_pose=tool_pose)
+def save_gift_references(path: Path, references: List[Tuple[np.ndarray, np.ndarray]]) -> None:
+    """The empty-table photos, one (image, tool pose) per observe pose, in the order the arm visits them."""
+    arrays = {}
+    for index, (image_bgr, tool_pose) in enumerate(references):
+        arrays[f"image_bgr_{index}"], arrays[f"tool_pose_{index}"] = image_bgr, tool_pose
+    np.savez_compressed(path, **arrays)
 
 
-def load_gift_reference(path: Path) -> Tuple[np.ndarray, np.ndarray]:
-    with np.load(path) as reference:
-        return reference["image_bgr"], reference["tool_pose"]
+def load_gift_references(path: Path) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """What ``save_gift_references`` wrote; a one-photo file from before two observe poses is read too."""
+    with np.load(path) as stored:
+        if "image_bgr" in stored:
+            return [(stored["image_bgr"], stored["tool_pose"])]
+        count = sum(1 for name in stored.files if name.startswith("image_bgr_"))
+        return [(stored[f"image_bgr_{index}"], stored[f"tool_pose_{index}"]) for index in range(count)]
 
 
 class FrameRateLimiter:
@@ -209,6 +222,12 @@ class PerceptionService:
         self._hand_detector, self._hand_tracker = hand_detector, hand_tracker
         self._reference_path = reference_path
         self.reference_saved = False
+        """True once the arm has left the gift search with every observe pose photographed (``reference_path``)."""
+        self._saved_references: List[Tuple[np.ndarray, np.ndarray]] = []
+        self._still_pose: Optional[np.ndarray] = None
+        self._still_since_jetson_time = 0.0
+        self._earlier_looks: Dict[int, Tuple[List[np.ndarray], np.ndarray]] = {}
+        """This gift search's outlines from each observe pose before the last, by reference index."""
         self._sequence = int(time.time() * 1000)  # past any number a previous run sent, so a restart is not refused
         self._phase: Optional[Phase] = None
         self._phase_entered_jetson_time = 0.0
@@ -227,6 +246,9 @@ class PerceptionService:
         tool_pose = self._forward_kinematics(joint_positions)
         phase = state.phase
         if phase != self._phase:
+            if self._phase == Phase.FIND_GIFTS and self._saved_references:
+                self.reference_saved = True
+            self._earlier_looks = {}
             if phase in (Phase.FIND_HAND, Phase.WAIT_FOR_PERSON):
                 self._hand_tracker.reset()  # a new person, or a new look for the hand: old sightings do not apply
             self._phase, self._phase_entered_jetson_time = phase, state.jetson_time_seconds
@@ -264,18 +286,43 @@ class PerceptionService:
 
     def _find_gifts(self, image_bgr: np.ndarray, tool_pose: np.ndarray, frame_time: float) -> Optional[list]:
         if self._reference_path is not None:
-            if frame_time - self._phase_entered_jetson_time < REFERENCE_SETTLE_SECONDS:
-                return None
-            if not self.reference_saved:
-                save_gift_reference(self._reference_path, image_bgr, tool_pose)
-                self._gift_finder.set_reference(image_bgr, tool_pose)
-                self.reference_saved = True
-                print(f"saved the empty-table photo to {self._reference_path}")
-            return []
+            return self._photograph_empty_table(image_bgr, tool_pose, frame_time)
+        finder = self._gift_finder
         try:
-            return self._gift_finder.find(image_bgr, tool_pose)
+            if finder.reference_count <= 1:
+                return finder.find(image_bgr, tool_pose)
+            index = finder.reference_index(tool_pose)
+            if index is None:
+                return self._problem("gift finder: the camera is between observe poses")
+            outlines = finder.outlines(image_bgr, tool_pose)
         except ValueError as error:
             return self._problem(f"gift finder: {error}")
+        if index < finder.reference_count - 1:
+            self._earlier_looks[index] = (outlines, tool_pose)
+            return None
+        if 0 not in self._earlier_looks:
+            return self._problem("gift finder: no frame from the first observe pose in this search")
+        return finder.find_from_two_views(self._earlier_looks[0], (outlines, tool_pose))
+
+    def _photograph_empty_table(
+        self, image_bgr: np.ndarray, tool_pose: np.ndarray, frame_time: float
+    ) -> Optional[list]:
+        """Photograph the empty table at each observe pose the arm stops at during the gift search; answer "no gifts"
+        from a pose already photographed, so the arm goes on."""
+        assert self._reference_path is not None
+        position = tool_pose[:3, 3]
+        if self._still_pose is None or np.linalg.norm(position - self._still_pose) > STILL_CAMERA_METRES:
+            self._still_pose, self._still_since_jetson_time = position.copy(), frame_time
+        distances = [np.linalg.norm(position - pose[:3, 3]) for _, pose in self._saved_references]
+        if distances and min(distances) <= self._gift_finder.config.same_pose_tolerance_metres:
+            return []
+        is_new_pose = not distances or min(distances) > NEW_OBSERVE_POSE_METRES
+        if is_new_pose and frame_time - self._still_since_jetson_time >= REFERENCE_SETTLE_SECONDS:
+            self._saved_references.append((image_bgr.copy(), tool_pose.copy()))
+            save_gift_references(self._reference_path, self._saved_references)
+            print(f"saved empty-table photo {len(self._saved_references)} to {self._reference_path}", flush=True)
+            return []
+        return None
 
     def _find_hand(
         self, image_bgr: np.ndarray, tool_pose: np.ndarray, frame_time: float, arrival_pc_time: float
@@ -425,7 +472,8 @@ def serve_camera(
     planner = IKPlanner(get_arm_profile(args.arm_type, GripperType(args.gripper)), PlannerConfig())
     gift_finder = GiftFinder(camera, args.gifts)
     if args.gift_reference is not None:
-        gift_finder.set_reference(*load_gift_reference(args.gift_reference))
+        for image_bgr, tool_pose in load_gift_references(args.gift_reference):
+            gift_finder.add_reference(image_bgr, tool_pose)
     elif args.save_gift_reference is None:
         print("WARNING: no --gift-reference: no gift will ever be reported")
     hand_detector = None

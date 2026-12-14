@@ -9,7 +9,7 @@ import numpy as np
 from link.protocol import Phase, StateMessage
 from perception.gift_finder import GiftFinder
 from perception.hand_tracker import HandLandmarks, HandTracker
-from perception.perception_service import PerceptionService, choose_hand, load_gift_reference
+from perception.perception_service import PerceptionService, choose_hand, load_gift_references
 from perception.person_trigger import PersonDetection
 from test_gift_finder import CONFIG, GIFTS, observe_pose, render
 from test_gift_finder import make_camera as make_gift_camera
@@ -120,8 +120,33 @@ def test_the_empty_table_photo_is_saved_once_the_arm_has_settled(tmp_path: Path)
     link.now_jetson += 2.0
     message = service.handle_frame(empty, arrival_pc_time=entered + 1.5)
     assert message is not None and message.gifts == []
-    image, tool_pose = load_gift_reference(reference)
+    [(image, tool_pose)] = load_gift_references(reference)
     assert np.array_equal(image, empty) and np.allclose(tool_pose, pose)
+
+
+def test_each_observe_pose_is_photographed_and_the_gift_seen_from_both_has_its_height_measured(tmp_path: Path) -> None:
+    camera, first, second = make_gift_camera(), observe_pose(0.40, -0.20, 0.30), observe_pose(0.30, -0.20, 0.30)
+    gift = (0.36, -0.22, 0.10, 0.08, 0.4, (40, 40, 200))
+    reference = tmp_path / "empty_table.npz"
+    link = FakeLink(Phase.FIND_GIFTS)
+    link.poses_by_time = [(-np.inf, 0), (CLOCK_OFFSET + 3.0, 1)]  # first look until t = 3 s, then the second
+    link.now_jetson += 10
+    service, _, _ = make_service(link, {0: first, 1: second}, camera_kind="gift", reference_path=reference)
+    for arrival in (0.2, 1.5, 3.2, 4.5):
+        pose = first if arrival < 3.0 else second
+        service.handle_frame(render(camera, pose, []), arrival_pc_time=arrival + LATENCY)
+    assert [len(load_gift_references(reference))] == [2], "one photo per observe pose, once the camera was still"
+
+    link = FakeLink(Phase.FIND_GIFTS)
+    link.poses_by_time = [(-np.inf, 0), (CLOCK_OFFSET + 3.0, 1)]
+    link.now_jetson += 10
+    service, finder, _ = make_service(link, {0: first, 1: second}, camera_kind="gift")
+    for image, pose in load_gift_references(reference):
+        finder.add_reference(image, pose)
+    assert service.handle_frame(render(camera, first, [gift], 0.015), arrival_pc_time=1.0 + LATENCY) is None
+    message = service.handle_frame(render(camera, second, [gift], 0.015), arrival_pc_time=4.0 + LATENCY)
+    assert message is not None and message.gifts is not None and len(message.gifts) == 1
+    assert abs(message.gifts[0].position[2] - 0.015) < 0.005
 
 
 def test_the_hand_is_triangulated_across_the_sweep_and_forgotten_for_the_next_person() -> None:

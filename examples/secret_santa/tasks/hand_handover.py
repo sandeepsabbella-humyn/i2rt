@@ -66,6 +66,8 @@ UP = np.array([0.0, 0.0, 1.0])
 GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION = 0.4
 """``grasp_site`` closes 0.4 of the gift's height above its bottom (``pick_xyz``), so the gift hangs that far below."""
 WRIST_RAMP_SECONDS = 1.5
+FIRST_LOOK_SECONDS = 2.0
+"""The pause at the first observe pose, long enough for the PC to see the table there with the camera still."""
 REACH_TOLERANCE_METRES = 0.002
 """Before the grasp, the measured tool centre must come within this of the planned one (see ``_settle_onto``)."""
 REACH_CORRECTION_STEPS = 5
@@ -157,6 +159,10 @@ class Args(CommonArgs):
     cooldown_seconds: float = 3.0
     once: bool = False
     """One handover, then stop."""
+    observe_baseline_metres: float = 0.10
+    """With --calibration, the gifts are seen from two camera-down poses this far apart (the second toward the arm's
+    base), so the PC can measure each gift's height; 0 for one look, with the height taken from the PC's
+    --gifts.gift-height."""
     observe_view_metres: float = 0.30
     """With --calibration, the observe pose puts the wrist camera straight above the pick spot, looking down, just high
     enough that a square this wide around the spot is wholly in view (and the fingertips are --task.observe-height
@@ -292,8 +298,10 @@ def camera_down_observe_joints(
     top_down_joint_positions: np.ndarray,
     view_metres: float,
     joint_limits: np.ndarray,
+    camera_offset_xy: Tuple[float, float] = (0.0, 0.0),
 ) -> np.ndarray:
-    """The observe pose with the wrist camera, not the gripper, looking straight down at the pick spot.
+    """The observe pose with the wrist camera, not the gripper, looking straight down at the pick spot (or, with
+    ``camera_offset_xy``, at a point that far from it, still with the square around the spot in view).
 
     The camera is above the spot, as low as two rules allow: the fingertips stay ``observe_height`` above the table
     (clear of the gifts), and a square ``view_metres`` wide around the spot is wholly in the image. The camera's turn
@@ -319,7 +327,7 @@ def camera_down_observe_joints(
         for turn in CAMERA_DOWN_TURNS_DEGREES:
             camera_pose = np.eye(4)
             camera_pose[:3, :3] = Rotation.from_euler("z", turn, degrees=True).as_matrix() @ looking_down
-            camera_pose[:3, 3] = [spot[0], spot[1], task.table_z + height]
+            camera_pose[:3, 3] = [spot[0] + camera_offset_xy[0], spot[1] + camera_offset_xy[1], task.table_z + height]
             tool_pose = camera_pose @ tool_in_camera
             if tool_pose[2, 3] < task.table_z + task.observe_height:
                 continue
@@ -382,6 +390,21 @@ def plan_fixed(args: Args) -> FixedPlans:
             "observe", observe_pose[:3, 3], observe_pose[:3, :3], task.open_gripper, joint_space=True,
             joint_positions=observe_joints,
         )  # fmt: skip
+        if args.observe_baseline_metres > 0.0:
+            spot_xy = pick_xyz(task)[:2]
+            toward_base = -spot_xy / np.linalg.norm(spot_xy)
+            second_joints = camera_down_observe_joints(
+                planner, task, camera, observe_joints, args.observe_view_metres, joint_limits,
+                camera_offset_xy=tuple(args.observe_baseline_metres * toward_base),
+            )  # fmt: skip
+            second_pose = planner.fk(second_joints)
+            observe_waypoints[-1].dwell_seconds = FIRST_LOOK_SECONDS
+            observe_waypoints.append(
+                Waypoint(
+                    "second_look", second_pose[:3, 3], second_pose[:3, :3], task.open_gripper, joint_space=True,
+                    joint_positions=second_joints,
+                )
+            )  # fmt: skip
     try:
         to_observe = planner.plan(observe_waypoints, park_joint_positions, floor_z)
         to_watch = planner.plan(
@@ -646,7 +669,8 @@ class HandHandover:
     # --- perception ---------------------------------------------------------------------------------------------
     def _set_phase(self, phase: Phase) -> None:
         self.board.set_phase(phase)
-        self.phases_visited.append(phase)
+        if not self.phases_visited or self.phases_visited[-1] != phase:
+            self.phases_visited.append(phase)
 
     def _latest(self, phase: Phase, newer_than: float, max_age: Optional[float] = None) -> Optional[PerceptionMessage]:
         message = self.inbox.latest(phase, self.args.link.perception_max_age_seconds if max_age is None else max_age)
@@ -712,6 +736,7 @@ class HandHandover:
             self._person_stays(Phase.WAIT_FOR_PERSON, timeout_seconds=None)
         print("person -> looking for gifts")
         self._straighten_wrist(self._open)
+        self._set_phase(Phase.FIND_GIFTS)  # before the move: the PC needs the first of the two looks too
         self._play(self.plans.to_observe)
 
         answer = self._wait_for(

@@ -6,6 +6,19 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **Gifts are seen from two observe poses, and each gift's height is measured.** One view cannot tell a flat box from
+  a tall one: the gift finder assumed `--gifts.gift-height` (6 cm), and a 1.5 cm box seen 8 cm off the camera's axis
+  came out 14 mm short along the line from the camera, which put a jaw on its top. With `--calibration`,
+  `hand-handover`'s observe move now pauses at the camera-down pose (`FIRST_LOOK_SECONDS`) and goes on to a second
+  camera-down pose `--observe-baseline-metres` (0.10) toward the arm's base, from where the pick starts; the task
+  enters `find_gifts` before the move so the PC sees both. `GiftFinder` holds one empty-table photo per observe pose
+  (picked by the tool pose), and `find_from_two_views` searches heights from `--gifts.min-gift-height` to
+  `--gifts.max-gift-height` for the one at which the two views' footprints agree (centre and sides), then reports the
+  gift at that height. `GiftSighting.position[2]` (the top) already carried a height, so the link is unchanged and the
+  Jetson grasps at 0.4 of the measured height. `--save-gift-reference` photographs every observe pose the arm stops
+  at, once the camera has been still for 1 s, into one file (`save_gift_references`); a one-photo file still loads
+  and keeps the single-view behaviour. On synthetic boxes 1.5 and 10 cm tall the measured height is within 3 mm and
+  the centre within 0.5 mm (one view: 7-12 mm off). `--observe-baseline-metres 0` restores one look.
 - **`hand-handover`'s pick corrects the arm's steady lag before the jaws close** (`HandHandover._play_pick`). A PD
   arm stops short of its command where gravity compensation and friction leave a torque unbalanced: on the rig's left
   arm the tool centre sat 16 mm from the commanded observe pose (15 mm low, 3 degrees tilted; joints 3, 5 and 6 short

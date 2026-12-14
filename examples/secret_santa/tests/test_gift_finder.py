@@ -48,20 +48,20 @@ def observe_pose(x: float = 0.32, y: float = -0.27, z: float = 0.40) -> np.ndarr
     return pose
 
 
-def box_corners(gift: Gift) -> np.ndarray:
+def box_corners(gift: Gift, height: float = GIFT_HEIGHT) -> np.ndarray:
     centre_x, centre_y, length, width, yaw, _ = gift
     along, across = np.array([math.cos(yaw), math.sin(yaw)]), np.array([-math.sin(yaw), math.cos(yaw)])
     footprint = [
         np.array([centre_x, centre_y]) + sign_along * length / 2 * along + sign_across * width / 2 * across
         for sign_along, sign_across in ((1, 1), (-1, 1), (-1, -1), (1, -1))
     ]
-    return np.array([[*corner, height] for height in (0.0, GIFT_HEIGHT) for corner in footprint])
+    return np.array([[*corner, z] for z in (0.0, height) for corner in footprint])
 
 
-def render(camera: WristCamera, tool_pose: np.ndarray, gifts: List[Gift]) -> np.ndarray:
+def render(camera: WristCamera, tool_pose: np.ndarray, gifts: List[Gift], height: float = GIFT_HEIGHT) -> np.ndarray:
     image = np.full((720, 1280, 3), TABLE_BGR, np.uint8)
     for gift in gifts:
-        pixels = np.round(camera.project(box_corners(gift), tool_pose)).astype(np.int32)
+        pixels = np.round(camera.project(box_corners(gift, height), tool_pose)).astype(np.int32)
         darker_sides = tuple(int(channel * 0.6) for channel in gift[5])
         cv2.fillConvexPoly(image, cv2.convexHull(pixels), darker_sides)
         cv2.fillConvexPoly(image, pixels[4:], gift[5])
@@ -97,6 +97,22 @@ def test_the_side_faces_do_not_push_a_box_seen_at_an_angle_outward() -> None:
     [sighting] = finder.find(render(camera, tool_pose, [far_box]), tool_pose)
     assert np.hypot(sighting.position[0] - far_box[0], sighting.position[1] - far_box[1]) < 0.006
     assert sighting.size_metres[0] == pytest.approx(0.08, abs=0.008)
+
+
+@pytest.mark.parametrize("true_height", [0.015, 0.10])
+def test_two_views_measure_the_height_and_place_a_gift_of_any_height(true_height: float) -> None:
+    """One view assumes ``gift_height`` (6 cm), which puts a 1.5 cm or 10 cm box ~1 cm off along the line from the
+    camera; two views 10 cm apart agree only at the box's real height."""
+    camera = make_camera()
+    looks = [observe_pose(0.40, -0.20, 0.30), observe_pose(0.30, -0.20, 0.30)]
+    gift: Gift = (0.36, -0.22, 0.10, 0.08, math.radians(25), (40, 40, 200))
+    finder = GiftFinder(camera, CONFIG)
+    for pose in looks:
+        finder.add_reference(render(camera, pose, []), pose)
+    first, second = [(finder.outlines(render(camera, pose, [gift], true_height), pose), pose) for pose in looks]
+    [found] = finder.find_from_two_views(first, second)
+    assert abs(found.position[2] - true_height) < 0.005
+    assert math.hypot(found.position[0] - gift[0], found.position[1] - gift[1]) < 0.003
 
 
 def test_an_empty_table_has_no_gifts() -> None:
