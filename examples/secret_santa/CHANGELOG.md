@@ -6,19 +6,15 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
-- **The gift finder sees past the gripper's jaws** (new `perception/gripper_mask.py`). The jaws sit in the bottom of
-  every wrist-camera frame, so a box partly behind a finger lost an edge and its area leaked into the jaw's, and it
-  was rejected. At startup the open gripper's mesh is projected through the calibrated camera and grown 40 px (the
-  model sits ~20 px off and its fingers are fatter than the real ones); each frame the jaws are the dark pixels in that
-  region whose patches lie mostly on the model's own jaws, so shadows and dark objects beside them are not taken for a
-  finger. Jaw pixels are excluded from every enclosed area, and the part of a box's rectangle they hide is discounted in
-  the rectangularity test; a box more than half hidden is still rejected. The preview outlines the jaws in red.
 - **`hand-handover` grasps a box at whichever of its two equivalent yaws turns the wrist least.** The PC reports a
   box's yaw in (-90, 90] degrees, so a box lying along the arm's bearing flips between about -90 and +90 from frame to
   frame; at +90 the pick needed the wrist turned ~180 degrees and IK refused it. On the hardware three of six rounds
-  (a white box, a printed box and a partial powerbank, all detected) were refused this way; all six plan now. The
-  observe pose also goes higher by default (`--observe-view-metres` 0.70, from 0.30): the left arm's camera is 0.38 m
-  above the table instead of 0.26 m, about twice the table area in view.
+  (a white box, a printed box and a partial powerbank, all detected) were refused this way; all six plan now.
+  Tried and reverted, both on the hardware: a higher observe pose (`--observe-view-metres` 0.70, camera 0.38 m above
+  the table instead of 0.26 m) took in the floor past the table's edge, whose carpet tiles read as boxes, and put a box
+  on the table's edge against the dark floor, where it lost an edge; masking the gripper's jaws out of the gift
+  finder made a box half behind a jaw pickable at a centre several centimetres off (the jaws closed on it) and turned
+  the jaw's outline into an edge, enclosing a strip of bare table as a gift.
 - **`hand-handover` drops the gift at a fixed spot instead of following the hand** (`--delivery drop`, the default).
   The wrist camera always looks at the fingertips, so once the jaws hold a gift it hides the person: on the hardware
   the post-pick person check saw nobody in any frame, and the hand search and the follow (which hovers the gift right

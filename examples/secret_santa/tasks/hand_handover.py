@@ -126,11 +126,10 @@ class Args(CommonArgs):
     cooldown_seconds: float = 3.0
     once: bool = False
     """One handover, then stop."""
-    observe_view_metres: float = 0.70
+    observe_view_metres: float = 0.30
     """With --calibration, the observe pose puts the wrist camera straight above the pick spot, looking down, just high
     enough that a square this wide around the spot is wholly in view (and the fingertips are --task.observe-height
-    above the table). On the left arm 0.70 puts the camera 0.38 m above the table (0.30: 0.26 m, where the fingertips'
-    clearance sets the height). The PC looks for gifts in the camera's whole view. Without --calibration the
+    above the table). The PC looks for gifts in the camera's whole view. Without --calibration the
     gripper points straight down over the spot, as in gift-handover."""
     delivery: Literal["drop", "hand"] = "drop"
     """How the picked gift reaches the person: ``drop`` carries it to ``--task.drop-xyz`` and lets go there; ``hand``

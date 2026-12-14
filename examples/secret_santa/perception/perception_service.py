@@ -32,7 +32,6 @@ from link.protocol import DEFAULT_PORT, GiftSighting, HandSighting, PerceptionMe
 
 from perception.camera_model import WristCamera, WristCameraCalibration
 from perception.gift_finder import GiftFinder, GiftFinderConfig, combine_searches
-from perception.gripper_mask import gripper_region
 from perception.hand_pose import HandPoseConfig
 from perception.hand_tracker import INDEX_KNUCKLE, LITTLE_KNUCKLE, HandLandmarks, HandTracker, HandTrackerConfig
 from perception.person_trigger import PREVIEW_WINDOW, PersonView
@@ -231,11 +230,7 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
         raise SystemExit(f"cannot use the calibration {args.calibration}: {error}") from None
     camera = WristCamera(calibration)
     planner = IKPlanner(get_arm_profile(args.arm_type, GripperType(args.gripper)), PlannerConfig())
-    gift_finder = GiftFinder(
-        camera,
-        args.gifts,
-        gripper_region(planner.profile.xml_path, camera, (calibration.image_height, calibration.image_width)),
-    )
+    gift_finder = GiftFinder(camera, args.gifts)
     hand_detector = None
     try:
         from perception.hand_tracker import MediaPipeHands
