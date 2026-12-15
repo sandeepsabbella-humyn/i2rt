@@ -25,7 +25,7 @@ from link.protocol import DEFAULT_PORT
 from perception.camera_model import CameraIntrinsics, WristCameraCalibration
 from perception.perception_service import LinkView
 
-from calibration.board import BoardConfig, BoardDetector
+from calibration.board import BoardConfig, BoardDetector, LensModel
 from calibration.solve import LaggedFrame, estimate_latency, solve_hand_eye
 
 ACCEPTABLE_SPREAD_METRES = 0.005
@@ -76,13 +76,14 @@ class HandEyeCollector:
         detector: BoardDetector,
         camera_matrix: np.ndarray,
         distortion: np.ndarray,
+        lens_model: LensModel = "pinhole",
         still_seconds: float = 0.5,
         still_tolerance_radians: float = 0.002,
         max_latency_seconds: float = 0.4,
         latency_step_seconds: float = 0.005,
     ) -> None:
         self._link, self._forward_kinematics, self._detector = link, forward_kinematics, detector
-        self._camera_matrix, self._distortion = camera_matrix, distortion
+        self._camera_matrix, self._distortion, self._lens_model = camera_matrix, distortion, lens_model
         self._still_seconds, self._tolerance = still_seconds, still_tolerance_radians
         self.candidate_lags = np.arange(0.0, max_latency_seconds + 1e-9, latency_step_seconds)
         self.poses: List[StillPose] = []
@@ -97,7 +98,7 @@ class HandEyeCollector:
         view = self._detector.find(image_bgr)
         if view is None:
             return "no board"
-        board_in_camera, error = BoardDetector.pose(view, self._camera_matrix, self._distortion)
+        board_in_camera, error = BoardDetector.pose(view, self._camera_matrix, self._distortion, self._lens_model)
         tool_poses: List[Optional[np.ndarray]] = []
         for lag in self.candidate_lags:
             joints = self._link.joints_at(arrival - lag)
@@ -155,7 +156,7 @@ def run(args: Annotated[HandEyeArgs, tyro.conf.arg(name="")]) -> None:
     link = JetsonLink(args.jetson, port=args.port, history_seconds=max(3.0, 2 * args.max_latency_seconds + 2.0))
     collector = HandEyeCollector(
         link, planner.fk, BoardDetector(args.board), np.array(intrinsics.camera_matrix), np.array(intrinsics.distortion),
-        args.still_seconds, args.still_tolerance_radians, args.max_latency_seconds, args.latency_step_seconds,
+        intrinsics.lens_model, args.still_seconds, args.still_tolerance_radians, args.max_latency_seconds, args.latency_step_seconds,
     )  # fmt: skip
     print(f"connecting to the Jetson at {args.jetson}:{args.port}; start calibration-moves there. Ctrl-C to solve.")
     try:
@@ -182,6 +183,7 @@ def run(args: Annotated[HandEyeArgs, tyro.conf.arg(name="")]) -> None:
         image_height=intrinsics.image_height,
         camera_matrix=intrinsics.camera_matrix,
         distortion=intrinsics.distortion,
+        lens_model=intrinsics.lens_model,
         camera_in_tool=result.camera_in_tool.tolist(),
         latency_seconds=result.latency_seconds,
         reprojection_error_pixels=intrinsics.reprojection_error_pixels,

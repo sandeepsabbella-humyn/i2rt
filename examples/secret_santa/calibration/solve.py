@@ -1,6 +1,7 @@
 """The calibration math, apart from cameras and arms so it can be tested on synthetic data.
 
-- ``calibrate_intrinsics``: camera matrix and distortion from board views (OpenCV's ``calibrateCamera``).
+- ``calibrate_intrinsics``: camera matrix and distortion from board views (OpenCV's ``calibrateCamera``, or
+  ``cv2.fisheye.calibrate`` for a fisheye lens such as the Trinet wrist cameras').
 - ``solve_hand_eye``: the camera's pose in the tool frame from (tool pose, board pose in the camera) pairs taken with
   the arm still (OpenCV's ``calibrateHandEye``, Park's method). The board is fixed, so each pair predicts the same
   board pose in the base frame; how far those predictions spread is the reported error.
@@ -16,7 +17,7 @@ from typing import List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from calibration.board import BoardView
+from calibration.board import BoardView, LensModel
 
 
 @dataclass
@@ -26,10 +27,23 @@ class Intrinsics:
     reprojection_error_pixels: float
 
 
-def calibrate_intrinsics(views: Sequence[BoardView], image_size: Tuple[int, int]) -> Intrinsics:
+def calibrate_intrinsics(
+    views: Sequence[BoardView], image_size: Tuple[int, int], lens_model: LensModel = "pinhole"
+) -> Intrinsics:
     """``image_size`` is (width, height). Needs at least 5 views, ideally 20+ with the board tilted and in the corners."""
     if len(views) < 5:
         raise ValueError(f"{len(views)} board views; calibration needs at least 5 (20 or more is better)")
+    if lens_model == "fisheye":
+        error, camera_matrix, distortion, _, _ = cv2.fisheye.calibrate(
+            [view.object_points.reshape(-1, 1, 3).astype(np.float64) for view in views],
+            [view.image_points.reshape(-1, 1, 2).astype(np.float64) for view in views],
+            image_size,
+            np.eye(3),
+            np.zeros((4, 1)),
+            flags=cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_FIX_SKEW,
+            criteria=(cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 200, 1e-10),
+        )
+        return Intrinsics(camera_matrix, distortion.ravel(), float(error))
     object_points = [view.object_points.astype(np.float32) for view in views]
     image_points = [view.image_points.astype(np.float32) for view in views]
     error, camera_matrix, distortion, _, _ = cv2.calibrateCamera(object_points, image_points, image_size, None, None)

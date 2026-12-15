@@ -6,6 +6,17 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **A joint-space waypoint plays its `dwell_seconds`** (`IKPlanner.plan`). The joint-space branch returned before the
+  hold, so the two-look observe move never paused at the first look: the arm passed through it, and
+  `--save-gift-reference` photographed only the second look, which left every later search without a first view.
+  The PC's empty-table photo also counts the camera as still within 2 mm (`STILL_CAMERA_METRES`, was 0.5 mm), above
+  the arm's encoder flicker.
+- **The calibration tools handle a fisheye lens** (`--lens-model fisheye` on `calibrate-intrinsics`). The Trinet
+  wrist cameras are fisheye, and the perception code already projected through `cv2.fisheye` when a calibration said
+  so, but `calibrate-intrinsics` and `calibrate-hand-eye` only fitted a pinhole model, so a Trinet could only be
+  calibrated from the rig file. `calibrate_intrinsics` now fits `cv2.fisheye.calibrate` for a fisheye lens,
+  `BoardDetector.pose` undistorts the corners with the fisheye model before `solvePnP`, `CameraIntrinsics` records the
+  `lens_model`, and `calibrate-hand-eye` carries it from the intrinsics file into the wrist-camera calibration.
 - **Gifts are seen from two observe poses, and each gift's height is measured.** One view cannot tell a flat box from
   a tall one: the gift finder assumed `--gifts.gift-height` (6 cm), and a 1.5 cm box seen 8 cm off the camera's axis
   came out 14 mm short along the line from the camera, which put a jaw on its top. With `--calibration`,

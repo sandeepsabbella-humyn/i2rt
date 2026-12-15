@@ -5,7 +5,7 @@ from typing import NamedTuple
 
 import numpy as np
 import pytest
-from core.planning import IKPlanner, PlannedTrajectory
+from core.planning import IKPlanner, PlannedTrajectory, Waypoint
 from tasks.gift_handover import Args, PiperArgs, make_sim, plan_handover
 
 PIPER_SHAPE = (724, 7)
@@ -61,6 +61,20 @@ def test_plan_has_no_collisions(planned_case: PlannedCase) -> None:
 def test_plan_ends_at_the_park_pose(planned_case: PlannedCase) -> None:
     final_joint_positions = planned_case.trajectory.joint_positions[-1, :6]
     assert np.allclose(final_joint_positions, planned_case.park_joint_positions, atol=1e-6)
+
+
+def test_a_joint_space_waypoint_holds_for_its_dwell(planned_case: PlannedCase) -> None:
+    if planned_case.name == "piper":
+        pytest.skip("the hand-handover planner runs on YAM arms only")
+    planner, park = planned_case.planner, planned_case.park_joint_positions
+    target = park + 0.2 * (planner.limits.mean(axis=1) - park)
+    pose = planner.fk(target)
+    look = Waypoint(
+        "look", pose[:3, 3], pose[:3, :3], 0.5, dwell_seconds=1.5, joint_space=True, joint_positions=target
+    )
+    trajectory = planner.plan([look], park, table_floor_z=-1.0)
+    held_seconds = trajectory.labels.count("look:gripper") * trajectory.timestep_seconds
+    assert held_seconds == pytest.approx(1.5, abs=trajectory.timestep_seconds)
 
 
 def test_observe_pose_is_top_down_over_the_pick_spot() -> None:

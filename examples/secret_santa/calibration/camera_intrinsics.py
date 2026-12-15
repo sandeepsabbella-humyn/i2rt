@@ -18,7 +18,7 @@ import numpy as np
 import tyro
 from perception.camera_model import CameraIntrinsics
 
-from calibration.board import BoardConfig, BoardDetector, BoardView
+from calibration.board import BoardConfig, BoardDetector, BoardView, LensModel
 from calibration.solve import calibrate_intrinsics
 
 MIN_CORNERS_FOR_INTRINSICS = 12
@@ -36,6 +36,9 @@ class IntrinsicsArgs:
     images: Optional[Path] = None
     """Calibrate from these photos (*.png, *.jpg) instead of the camera."""
     view_count: int = 25
+    lens_model: LensModel = "pinhole"
+    """``fisheye`` for a fisheye lens (the Trinet wrist cameras): OpenCV's ``cv2.fisheye`` model, which the
+    perception code reads from the calibration file."""
     save_views: Optional[Path] = None
     """Also save each kept frame here, to recalibrate later with --images."""
     board: BoardConfig = field(default_factory=BoardConfig)
@@ -128,7 +131,7 @@ def run(args: Annotated[IntrinsicsArgs, tyro.conf.arg(name="")]) -> None:
     detector = BoardDetector(args.board)
     views, size = _views_from_folder(args.images, detector) if args.images else _views_from_camera(args, detector)
     try:
-        intrinsics = calibrate_intrinsics(views, size)
+        intrinsics = calibrate_intrinsics(views, size, args.lens_model)
     except ValueError as error:
         raise SystemExit(str(error)) from None
     CameraIntrinsics(
@@ -136,6 +139,7 @@ def run(args: Annotated[IntrinsicsArgs, tyro.conf.arg(name="")]) -> None:
         image_height=size[1],
         camera_matrix=intrinsics.camera_matrix.tolist(),
         distortion=intrinsics.distortion.tolist(),
+        lens_model=args.lens_model,
         reprojection_error_pixels=intrinsics.reprojection_error_pixels,
         view_count=len(views),
     ).save(args.output)

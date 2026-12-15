@@ -43,7 +43,9 @@ from perception.roi import RegionOfInterest
 
 REFERENCE_SETTLE_SECONDS = 1.0
 """An empty-table photo is taken once the camera has been still this long at an observe pose."""
-STILL_CAMERA_METRES = 0.0005
+STILL_CAMERA_METRES = 0.002
+"""The camera counts as still while within this of where it stopped: above the arm's encoder flicker (about 0.15 mm per
+motor count at the tool), below ``same_pose_tolerance_metres``."""
 NEW_OBSERVE_POSE_METRES = 0.02
 """A still camera this far from every observe pose photographed so far is at a new one."""
 STATUS_EVERY_SECONDS = 2.0

@@ -107,6 +107,14 @@ class IKPlanner:
             sample_rows.append(np.append(arm_joint_positions, gripper_command))
             labels.append(label)
 
+        def append_dwell(waypoint: Waypoint, gripper_before: float) -> None:
+            """Hold the last joints for the waypoint's ``dwell_seconds``, ramping the gripper to its new command."""
+            if waypoint.dwell_seconds <= 0.0:
+                return
+            sample_count = max(int(np.ceil(waypoint.dwell_seconds / timestep_seconds)), 1)
+            for gripper_command in np.linspace(gripper_before, waypoint.gripper_after, sample_count + 1)[1:]:
+                append_sample(previous_joint_positions, float(gripper_command), f"{waypoint.name}:gripper")
+
         for waypoint in waypoints:
             if waypoint.joint_space:
                 end_joint_positions = (
@@ -148,6 +156,7 @@ class IKPlanner:
                     previous_joint_positions = joint_positions
                 end_pose = self.fk(previous_joint_positions)
                 current_position, current_rotation = end_pose[:3, 3], end_pose[:3, :3]
+                append_dwell(waypoint, gripper)
                 gripper = waypoint.gripper_after
                 continue
             distance = float(np.linalg.norm(waypoint.position - current_position))
@@ -191,9 +200,6 @@ class IKPlanner:
                     append_sample(joint_positions, gripper, waypoint.name)
                     previous_joint_positions = joint_positions
             current_position, current_rotation = waypoint.position, waypoint.rotation
-            if waypoint.dwell_seconds > 0.0:
-                sample_count = max(int(np.ceil(waypoint.dwell_seconds / timestep_seconds)), 1)
-                for gripper_command in np.linspace(gripper, waypoint.gripper_after, sample_count + 1)[1:]:
-                    append_sample(previous_joint_positions, float(gripper_command), f"{waypoint.name}:gripper")
+            append_dwell(waypoint, gripper)
             gripper = waypoint.gripper_after
         return PlannedTrajectory(np.array(sample_rows), labels, timestep_seconds)

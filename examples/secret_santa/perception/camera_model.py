@@ -105,6 +105,8 @@ class CameraIntrinsics(BaseModel):
     image_height: int = Field(gt=0)
     camera_matrix: List[List[float]]
     distortion: List[float]
+    lens_model: Literal["pinhole", "fisheye"] = "pinhole"
+    """As in ``WristCameraCalibration``: ``calibrate-intrinsics --lens-model`` fits one or the other."""
     reprojection_error_pixels: float = Field(ge=0.0)
     view_count: int = Field(ge=5)
 
@@ -117,6 +119,12 @@ class CameraIntrinsics(BaseModel):
     @classmethod
     def _distortion_length(cls, value: List[float]) -> List[float]:
         return check_distortion(value)
+
+    @model_validator(mode="after")
+    def _fisheye_takes_four_coefficients(self) -> "CameraIntrinsics":
+        if self.lens_model == "fisheye" and len(self.distortion) != 4:
+            raise ValueError(f"a fisheye lens takes 4 distortion coefficients, got {len(self.distortion)}")
+        return self
 
     @classmethod
     def load(cls, path: Path) -> "CameraIntrinsics":

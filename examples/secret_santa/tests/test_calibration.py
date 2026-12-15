@@ -79,6 +79,44 @@ def test_intrinsics_are_recovered_from_tilted_views() -> None:
         calibrate_intrinsics(views[:3], IMAGE_SIZE)
 
 
+FISHEYE_DISTORTION = np.array([0.05, -0.02, 0.01, -0.005])
+
+
+def render_fisheye(board_in_camera: np.ndarray) -> np.ndarray:
+    """The board seen through an OpenCV fisheye lens: each pixel's ray, undistorted, meets the board plane."""
+    columns, rows = np.meshgrid(np.arange(IMAGE_SIZE[0], dtype=np.float32), np.arange(IMAGE_SIZE[1], dtype=np.float32))
+    pixels = np.stack([columns, rows], axis=-1).reshape(-1, 1, 2)
+    normalized = cv2.fisheye.undistortPoints(pixels, CAMERA_MATRIX, FISHEYE_DISTORTION).reshape(-1, 2)
+    rays = np.column_stack([normalized, np.ones(len(normalized))])
+    camera_to_board = np.linalg.inv(board_in_camera)
+    origin = camera_to_board[:3, 3]
+    directions = rays @ camera_to_board[:3, :3].T
+    distance_along_ray = -origin[2] / directions[:, 2]
+    on_board = origin + distance_along_ray[:, None] * directions
+    map_x = (on_board[:, 0] * PIXELS_PER_METRE).reshape(IMAGE_SIZE[1], IMAGE_SIZE[0]).astype(np.float32)
+    map_y = (on_board[:, 1] * PIXELS_PER_METRE).reshape(IMAGE_SIZE[1], IMAGE_SIZE[0]).astype(np.float32)
+    gray = cv2.remap(BOARD_IMAGE, map_x, map_y, cv2.INTER_LINEAR, borderValue=200)
+    return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+
+def test_a_fisheye_lens_is_calibrated_and_the_board_pose_recovered_through_it() -> None:
+    views = []
+    for tilt_x, tilt_y, roll in [(0, 0, 0), (25, 0, 10), (-25, 0, -10), (0, 25, 20), (0, -25, -20),
+                                 (20, 20, 45), (-20, 20, -30), (20, -20, 60), (-20, -20, 0), (30, 10, 15)]:  # fmt: skip
+        view = DETECTOR.find(render_fisheye(board_seen_from(0.40, tilt_x, tilt_y, roll)))
+        assert view is not None
+        views.append(view)
+    intrinsics = calibrate_intrinsics(views, IMAGE_SIZE, "fisheye")
+    assert intrinsics.reprojection_error_pixels < 0.5
+    assert intrinsics.camera_matrix[0, 0] == pytest.approx(900.0, rel=0.01)
+    truth = board_seen_from(0.35, 20, -15, 30)
+    view = DETECTOR.find(render_fisheye(truth))
+    assert view is not None
+    pose, error = BoardDetector.pose(view, intrinsics.camera_matrix, intrinsics.distortion, "fisheye")
+    assert error < 0.5
+    assert np.linalg.norm(pose[:3, 3] - truth[:3, 3]) < 0.003
+
+
 def tool_looking_at_board(offset: np.ndarray, roll_deg: float, tilt_deg: float) -> np.ndarray:
     """A tool pose above the board, its +Z (the approach axis, near the camera's optical axis) toward the board."""
     target = BOARD_IN_BASE[:3, 3] + BOARD_IN_BASE[:3, :3] @ np.array([*np.array(BOARD.size_metres) / 2, 0.0])
@@ -258,4 +296,6 @@ def test_the_rig_calibration_is_rolled_and_moved_from_the_tcp_to_the_fingertips(
     tcp_behind_the_fingertips[2, 3] = -0.15
     calibration = calibration_from_rig(rig, "right", 0.1, tcp_behind_the_fingertips)
     assert calibration.lens_model == "fisheye"
-    assert np.asarray(calibration.camera_in_tool)[:3, 3] == pytest.approx([0.0, 0.10, -0.10])  # the rig's x is the tool's y
+    assert np.asarray(calibration.camera_in_tool)[:3, 3] == pytest.approx(
+        [0.0, 0.10, -0.10]
+    )  # the rig's x is the tool's y

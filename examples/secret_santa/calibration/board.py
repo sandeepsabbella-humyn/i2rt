@@ -9,12 +9,13 @@ edge, +Z into the board (OpenCV's convention), metres.
 """
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Literal, Optional, Tuple
 
 import cv2
 import numpy as np
 
 MIN_CORNERS_FOR_A_POSE = 6
+LensModel = Literal["pinhole", "fisheye"]
 
 
 @dataclass(frozen=True)
@@ -68,14 +69,32 @@ class BoardDetector:
         return BoardView(object_points.reshape(-1, 3).astype(float), image_points.reshape(-1, 2).astype(float))
 
     @staticmethod
-    def pose(view: BoardView, camera_matrix: np.ndarray, distortion: np.ndarray) -> Tuple[np.ndarray, float]:
-        """The board's 4x4 pose in the camera's optical frame, and the RMS reprojection error in pixels."""
-        found, rotation_vector, translation = cv2.solvePnP(
-            view.object_points, view.image_points, camera_matrix, distortion, flags=cv2.SOLVEPNP_IPPE
-        )
+    def pose(
+        view: BoardView, camera_matrix: np.ndarray, distortion: np.ndarray, lens_model: LensModel = "pinhole"
+    ) -> Tuple[np.ndarray, float]:
+        """The board's 4x4 pose in the camera's optical frame, and the RMS reprojection error in pixels. A fisheye
+        view's corners are undistorted first (``solvePnP`` knows only the pinhole model)."""
+        if lens_model == "fisheye":
+            undistorted = cv2.fisheye.undistortPoints(
+                view.image_points.reshape(-1, 1, 2), camera_matrix, distortion, P=camera_matrix
+            ).reshape(-1, 2)
+            found, rotation_vector, translation = cv2.solvePnP(
+                view.object_points, undistorted, camera_matrix, None, flags=cv2.SOLVEPNP_IPPE
+            )
+        else:
+            found, rotation_vector, translation = cv2.solvePnP(
+                view.object_points, view.image_points, camera_matrix, distortion, flags=cv2.SOLVEPNP_IPPE
+            )
         if not found:
             raise ValueError("solvePnP found no pose for the board")
-        projected, _ = cv2.projectPoints(view.object_points, rotation_vector, translation, camera_matrix, distortion)
+        if lens_model == "fisheye":
+            projected, _ = cv2.fisheye.projectPoints(
+                view.object_points.reshape(-1, 1, 3), rotation_vector, translation, camera_matrix, distortion
+            )
+        else:
+            projected, _ = cv2.projectPoints(
+                view.object_points, rotation_vector, translation, camera_matrix, distortion
+            )
         error = float(np.sqrt(np.mean(np.sum((projected.reshape(-1, 2) - view.image_points) ** 2, axis=1))))
         pose = np.eye(4)
         pose[:3, :3] = cv2.Rodrigues(rotation_vector)[0]
