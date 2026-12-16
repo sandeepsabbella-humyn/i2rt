@@ -124,6 +124,30 @@ def test_with_drop_delivery_the_gift_is_released_at_the_drop_spot(monkeypatch: p
     assert np.allclose(robot.commands[-1][:6], drop_plans.park_joint_positions, atol=1e-6), "back at the look pose"
 
 
+def test_near_hand_delivery_releases_at_the_reachable_point_nearest_a_palm_out_of_reach(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = replace(fast_args(delivery="near-hand"), hand_still_seconds=0.05)
+    near_hand_plans = plan_fixed(args)
+    palm = np.array([0.85, 0.10, 0.25])
+    outcome, robot, handover = run_handover(
+        near_hand_plans, monkeypatch, quick_script(args, hand_start=tuple(palm)), args
+    )
+    assert outcome == "delivered"
+    [release] = gripper_openings(robot)
+    tool = near_hand_plans.planner.fk(robot.commands[release][:6])[:3, 3]
+    gift_height = quick_script(args).gifts[0].position[2] - args.task.table_z
+    above_palm = palm + [0, 0, GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION * gift_height + args.hand_hover_clearance]
+    assert np.linalg.norm(tool - above_palm) < np.linalg.norm(np.array(args.task.drop_xyz) - above_palm) - 0.2, (
+        f"released at {np.round(tool, 3)}, above the palm is {np.round(above_palm, 3)}"
+    )
+    assert abs(math.atan2(tool[1], tool[0]) - math.atan2(palm[1], palm[0])) < 0.02, "on the palm's bearing"
+    assert Phase.FIND_HAND in handover.phases_visited
+    assert np.allclose(robot.commands[-1][:6], near_hand_plans.park_joint_positions, atol=1e-6), (
+        "back at the look pose"
+    )
+
+
 def test_a_box_lying_along_the_arm_is_picked_whichever_way_its_yaw_is_reported(plans: FixedPlans) -> None:
     """A box's yaw is reported in (-90, 90] degrees, so one lying along the arm's bearing flips between about -90 and
     +90 from frame to frame; the two are the same grasp, and only one leaves the wrist near its rest."""

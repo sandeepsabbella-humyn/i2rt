@@ -1,4 +1,4 @@
-# The i2rt contract, v4.0.0
+# The i2rt contract, v4.1.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -98,7 +98,7 @@ only), and `hand-handover` (one YAM; adds `--perception scripted|pc`, `--deliver
 `--person-return-seconds` and its own timings). All five share `CommonArgs`
 ([common_args.py](../examples/secret_santa/tasks/common_args.py)). `perception` is the PC side of `hand-handover` and
 moves no arm, so it does not: it takes `--jetson`, `--port`, `--calibration`, `--camera-source`, the person-detector
-and `--roi` flags, `--hand-model`, `--hand-pose.*`, `--camera-frame-rate`, `--gifts.*` and `--hands.*`. The
+and `--roi` flags, `--hand-model`, `--hand-pose.*`, `--camera-frame-rate`, `--gifts.*`, `--hands.*` and `--oak.*`. The
 shared flags:
 
 | flag | meaning |
@@ -141,6 +141,10 @@ YAML, `WristCameraCalibration` (`examples/secret_santa/perception/camera_model.p
 The intrinsics file, `CameraIntrinsics` (same module), is the step before: `format_version`, `image_width`,
 `image_height`, `camera_matrix`, `distortion`, `reprojection_error_pixels`, `view_count` (at least 5). Written by
 `calibrate-intrinsics`, read by `calibrate-hand-eye`; perception refuses it (it has no `camera_in_tool`).
+
+The mounted OAK's pose file (`perception --oak.extrinsics`) is JSON: `base_from_oak` (4x4: the OAK colour camera's
+OpenCV optical frame in the arm's base frame, metres), plus `device_id`, `placements`, `spread_millimetres`,
+`spread_degrees` and `board`, which are informational. `calibrate-oak` writes it.
 
 The calibration board is a ChArUco board (`examples/secret_santa/calibration/board.py`; default 7 x 5 squares of
 40 mm, 30 mm markers, `DICT_5X5_100`, all set by `--board.*`). Board frame: origin at the top-left chessboard corner
@@ -228,6 +232,11 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
 
 ## Changelog
 
+- **4.1.0** (2026-12-17): `hand-handover` gains `--delivery near-hand` and `--hand-still-seconds`: after the pick it
+  asks for the receiver's palm (phase `find_hand`) and lets go at the reachable point nearest above it, falling back to
+  `--task.drop-xyz`. `perception` gains `--oak.*`: with `--oak.extrinsics`, `find_hand` / `follow_hand` hands come from a
+  mounted OAK stereo camera (`depth_source` `triangulated`), whose pose the new `calibrate-oak` finds and writes
+  as JSON (`base_from_oak`). New flags and a new command only; the protocol (2) is unchanged.
 - **4.0.0** (2026-12-14): `perception` drops `--gifts.image-margin-fraction` and `--gifts.image-side-margin-fraction`
   (major: a command line using them is refused). A gift now counts if its centre lies in a square centred on the tool
   centre's spot on the table and reaching the image's nearest edge, which needs no setting. `hand-handover` grasps a box

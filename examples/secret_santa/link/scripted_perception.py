@@ -44,6 +44,7 @@ class ScriptedPerception:
         self._get_state, self._publish, self._to_jetson_time, self._clock = get_state, publish, to_jetson_time, clock
         self._started = clock()
         self._follow_started: Optional[float] = None
+        self._find_hand_started: Optional[float] = None
         self._released = False
         self._sequence = 0
         self._stop_requested = False
@@ -71,6 +72,8 @@ class ScriptedPerception:
         phase = state.phase
         if phase != Phase.FOLLOW_HAND:
             self._follow_started = None
+        if phase != Phase.FIND_HAND:
+            self._find_hand_started = None
         if phase == Phase.IDLE:
             return None
         if phase == Phase.FOLLOW_HAND and state.gripper_position > 0.5:
@@ -84,7 +87,11 @@ class ScriptedPerception:
         elif phase == Phase.FIND_GIFTS:
             fields["gifts"] = list(self._script.gifts)
         elif phase == Phase.FIND_HAND:
-            fields["hand"] = self._hand(np.array(self._script.hand_start), still_for_seconds=0.0)
+            if self._find_hand_started is None:
+                self._find_hand_started = now
+            fields["hand"] = self._hand(
+                np.array(self._script.hand_start), still_for_seconds=now - self._find_hand_started
+            )
         elif phase == Phase.FOLLOW_HAND:
             if self._follow_started is None:
                 self._follow_started = now

@@ -6,6 +6,16 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **`hand-handover --delivery near-hand` lets go at the reachable point nearest above the receiver's palm**, seen by a
+  mounted OAK-D stereo camera on the PC (`perception --oak.extrinsics`, `perception/oak_hands.py`): MediaPipe on its
+  colour image, the palm's depth from its aligned stereo depth, kept only for a palm ahead of this arm, held above the
+  table and nearer this arm's base than the other's. The wrist camera cannot see the hand past the gift in the jaws,
+  and the fixed drop spot ignores where the person is. The arm tries jaw tilts from straight down to level and bisects
+  the reach along the palm's bearing for each; on the model, a palm 0.85 m out is reached within 0.10 m (level jaws)
+  where straight down stops 0.44 m short. Reach and release are joint-space moves: near the edge of reach a straight
+  line needed more than the joint speed limit. No palm in time, or none reachable nearer than the drop spot, falls back
+  to the fixed drop. The OAK's pose comes from the new `calibrate-oak` (`calibration/oak_pose.py`): a ChArUco board
+  seen by the wrist camera, placed by the arm's forward kinematics, and by the OAK at once (contract 4.1.0).
 - **The gift finder searches a square centred on the tool centre instead of the image less fixed margins.** At the
   camera-down observe pose the tool centre's spot on the table is about the image's centre; the square around it
   reaches the image's nearest edge (the top and bottom) and no further, so it is as tall as the image but only as wide.

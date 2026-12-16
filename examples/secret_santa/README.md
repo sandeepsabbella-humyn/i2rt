@@ -455,6 +455,22 @@ The perception service runs YOLOv8n as an INT8 OpenVINO model by default (`perce
 model=yolov8n.pt format=openvino int8=True`), hence `openvino`. Whether the person holds a hand out comes from MediaPipe's lite pose landmarker,
 also committed there (`pose_landmarker_lite.task`). MediaPipe pulls in `opencv-contrib-python`; left unpinned it installs a newer OpenCV whose `cv2` shadows the repo's.
 
+For `--delivery near-hand` the PC also runs the mounted Luxonis OAK-D stereo camera: `uv pip install depthai` (v3)
+and, on Linux, the udev rule from Luxonis's install guide (`/etc/udev/rules.d/80-movidius.rules`). Start the perception
+service with `--oak.extrinsics oak.json --oak.rig calibration/rig_20261104/rig.json --oak.arm left`. `oak.json`'s
+`base_from_oak` is the OAK colour camera's pose in that arm's base frame (4x4, metres), found from a ChArUco board lying
+on the table where the wrist camera and the OAK both see it, while the Jetson holds the arm still:
+
+```bash
+python runner.py calibrate-oak --jetson 192.168.50.2 --calibration wrist_camera.yml --camera-source usb-serial:<serial> \
+    --board.squares 12 9 --board.square-metres 0.03 --board.marker-metres 0.022 --output oak.json
+```
+
+Press Space for each placement of the board and Q when done; it prints each placement's estimate and their spread
+(the first calibration's four placements agreed within 34-103 mm and 2-7 degrees). The OAK's hand is the palm in front of this arm: ahead of its base, more than
+`--oak.min-height-above-table` (5 cm) above the table, and nearer this arm's base than the other arm's (from the rig
+file), so a person in front of the other arm is ignored.
+
 Both machines need this repo installed, since the PC computes the camera's pose from the arm's joints with the same
 model. The wrist camera's calibration file is checked with
 `python examples/secret_santa/contracts.py validate-calibration wrist_camera.yml`.
@@ -473,6 +489,15 @@ opens the gripper, backs away and returns to the look pose. If the person leaves
 lost mid-follow, the gift goes back where it was picked up. Either way it waits for the region to clear before the next
 person. Every pick, put-back and retreat is planned when it is needed and checked against the joint limits before it
 plays; the follow checks every tick.
+
+`--delivery near-hand` takes the gift to the receiver's palm as a camera fixed above the table sees it (the PC's
+`--oak.extrinsics`, below): back at the look pose with the gift, the arm waits up to `--find-hand-timeout-seconds` for a
+palm in front of it that has stayed put for `--hand-still-seconds` (1 s), then lets go at the reachable point nearest
+above it, the gift's bottom `--hand-hover-clearance` over the palm. A hand held out at arm's length is usually beyond a
+straight-down grip (on the YAM, a palm 0.85 m out and 0.25 m up is 0.44 m beyond it), so the jaws tip forward, up to
+level, if that gets nearer: level gets within 0.10 m of that palm. The arm moves to the release point and back in joint
+space, the path planned and checked against the joint limits once the palm is known. With no palm in time, or none it
+can reach nearer than the drop spot, it drops the gift at `--task.drop-xyz` as `--delivery drop` does.
 
 ```bash
 python runner.py hand-handover --dry-run   # plan the fixed paths and check the handover zone is reachable

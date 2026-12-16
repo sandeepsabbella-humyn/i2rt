@@ -8,7 +8,10 @@ The loop, each step waiting on the PC's perception over the link (``link/``):
 3. **Pick** the nearest gift it can reach (each pick is planned now and checked against the joint limits before it
    plays), and carry it back to the look pose.
 With ``--delivery drop`` (the default) the gift is then carried to ``--task.drop-xyz`` and released there, and steps
-4-6 are skipped: the gift in the jaws blocks the wrist camera's view of the person and their hand.
+4-6 are skipped: the gift in the jaws blocks the wrist camera's view of the person and their hand. With ``--delivery
+near-hand`` the arm asks for the receiver's palm instead (the PC's mounted stereo camera sees it past the gift), carries
+the gift to the reachable point nearest above it and lets go there; without a palm in ``--find-hand-timeout-seconds``,
+or with none it can reach nearer than the drop spot, it drops the gift at ``--task.drop-xyz``.
 
 4. **Check the person** is still there. If they have gone for ``--person-return-seconds``, put the gift back.
 5. **Find the hand**: go to the watch pose above the handover zone and sweep sideways, so the PC can triangulate the
@@ -131,10 +134,13 @@ class Args(CommonArgs):
     enough that a square this wide around the spot is wholly in view (and the fingertips are --task.observe-height
     above the table). The PC looks for gifts in the camera's whole view. Without --calibration the
     gripper points straight down over the spot, as in gift-handover."""
-    delivery: Literal["drop", "hand"] = "drop"
-    """How the picked gift reaches the person: ``drop`` carries it to ``--task.drop-xyz`` and lets go there; ``hand``
-    checks the person is still there, finds their open hand and follows it (steps 4-6), which needs the wrist camera to
-    see past the gift in the jaws, and it cannot."""
+    delivery: Literal["drop", "near-hand", "hand"] = "drop"
+    """How the picked gift reaches the person: ``drop`` carries it to ``--task.drop-xyz`` and lets go there;
+    ``near-hand`` lets go at the reachable point nearest above the receiver's palm, as the PC's stereo camera sees it;
+    ``hand`` checks the person is still there, finds their open hand and follows it (steps 4-6), which needs the wrist
+    camera to see past the gift in the jaws, and it cannot."""
+    hand_still_seconds: float = 1.0
+    """With ``--delivery near-hand``: the palm must have stayed put this long before the arm reaches for it."""
     skip_person_wait: bool = False
     """Go to the observe pose at once instead of waiting for a person (a rehearsal aid; the person is still required
     later, when the arm has the gift and checks they are there)."""
@@ -152,7 +158,8 @@ class FixedPlans:
     waiting_joint_positions: np.ndarray
     """The look pose with the wrist bent back so the camera looks ahead: where the arm starts and waits."""
     drop: Optional[PlannedTrajectory] = None
-    """With ``--delivery drop``: look pose -> above the drop spot -> release -> back to the look pose."""
+    """With ``--delivery drop`` or ``near-hand`` (its fallback): look pose -> above the drop spot -> release -> back to
+    the look pose."""
 
     @property
     def observe_joint_positions(self) -> np.ndarray:
@@ -194,6 +201,67 @@ def watch_xyz(follow: FollowConfig) -> np.ndarray:
 
 def _seed_towards(profile_tail: np.ndarray, xyz: np.ndarray) -> np.ndarray:
     return np.concatenate([[np.arctan2(xyz[1], xyz[0])], profile_tail])
+
+
+RELEASE_TILTS_DEGREES = (0.0, 30.0, 60.0, 90.0)
+"""Jaw tilts tried for a release near the hand, from straight down to level. Tipping forward reaches further: on the
+YAM, for a palm 0.85 m out and 0.25 m up, straight down gets within 0.44 m of it and level within 0.10 m."""
+REACH_SEARCH_HALVINGS = 7
+"""Bisections of the reach along the palm's bearing: the found point is within 1/128 of the searched span."""
+SAME_DISTANCE_METRES = 0.01
+"""Release points this close in distance to the palm count as equal, and the least tilted wins."""
+
+
+def release_rotation(bearing_radians: float, tilt_degrees: float) -> np.ndarray:
+    """grasp_site orientation at a release toward ``bearing_radians``: jaws down, tipped forward (away from the arm) by
+    ``tilt_degrees``, the wrist at rest."""
+    return (
+        Rotation.from_euler("z", bearing_radians).as_matrix()
+        @ Rotation.from_euler("y", -tilt_degrees, degrees=True).as_matrix()
+        @ top_down_rotation(0.0)
+    )
+
+
+def nearest_releases(
+    planner: IKPlanner, target: np.ndarray, min_reach_metres: float, seed_tail: np.ndarray
+) -> List[tuple]:
+    """For each tilt in ``RELEASE_TILTS_DEGREES``, the reachable point nearest ``target`` on the line from above the arm
+    base out to it, at its height and no nearer the base than ``min_reach_metres``: ``(position, rotation, joints)``
+    tuples, nearest first. Along that line the arm reaches from the inner end out to some distance, so a bisection
+    finds the edge."""
+    bearing = float(np.arctan2(target[1], target[0]))
+    outward = np.array([np.cos(bearing), np.sin(bearing), 0.0])
+    target_reach = float(np.hypot(target[0], target[1]))
+    seed = np.concatenate([[bearing], seed_tail])
+
+    def at_reach(reach: float) -> np.ndarray:
+        return outward * reach + UP * target[2]
+
+    found = []
+    for tilt in RELEASE_TILTS_DEGREES:
+        rotation = release_rotation(bearing, tilt)
+        joints = planner.solve(target, rotation, seed)
+        if joints is not None:
+            found.append((target.copy(), rotation, joints, tilt))
+            continue
+        if target_reach <= min_reach_metres:
+            continue
+        inner, outer = min_reach_metres, target_reach
+        best = planner.solve(at_reach(inner), rotation, seed)
+        if best is None:
+            continue
+        for _ in range(REACH_SEARCH_HALVINGS):
+            middle = (inner + outer) / 2
+            joints = planner.solve(at_reach(middle), rotation, best)
+            if joints is not None:
+                inner, best = middle, joints
+            else:
+                outer = middle
+        found.append((at_reach(inner), rotation, best, tilt))
+    found.sort(
+        key=lambda release: (round(float(np.linalg.norm(release[0] - target)) / SAME_DISTANCE_METRES), release[3])
+    )
+    return [(position, rotation, joints) for position, rotation, joints, _ in found]
 
 
 def level_camera_wrist_tilt(planner: IKPlanner, park_joint_positions: np.ndarray, camera_in_tool: np.ndarray) -> float:
@@ -336,7 +404,7 @@ def plan_fixed(args: Args) -> FixedPlans:
             floor_z,
         )
         drop = None
-        if args.delivery == "drop":
+        if args.delivery in ("drop", "near-hand"):
             drop_spot, release_rotation = np.array(task.drop_xyz), drop_rotation(task)
             above_drop = drop_spot + UP * task.approach_height
             drop_waypoints = [
@@ -512,6 +580,33 @@ class HandHandover:
         ]  # fmt: skip
         return self._plan_checked(waypoints, np.append(joint_positions, gripper), "retreat")
 
+    def plan_release_near(self, palm: np.ndarray, gift: GiftSighting) -> Optional[PlannedTrajectory]:
+        """look pose -> the reachable point nearest above the palm -> release -> look pose, both moves in joint space
+        (the point is often at the edge of reach, where a straight line needs the joints to race); None if no such point is nearer the arm than the fixed drop spot, or none plans."""
+        task, planner = self.args.task, self.plans.planner
+        gift_height = gift.position[2] - task.table_z
+        target = palm + UP * (GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION * gift_height + self.args.hand_hover_clearance)
+        drop_reach = float(np.hypot(task.drop_xyz[0], task.drop_xyz[1]))
+        park_pose = planner.fk(self._park)
+        for position, rotation, joints in nearest_releases(
+            planner, target, drop_reach, planner.profile.top_down_seed_tail
+        ):
+            waypoints = [
+                Waypoint("look", park_pose[:3, 3], park_pose[:3, :3], self._hold),
+                Waypoint("reach", position, rotation, self._hold, joint_space=True, joint_positions=joints),
+                Waypoint("release", position, rotation, self._open, task.dwell_seconds),
+                Waypoint("look_return", park_pose[:3, 3], park_pose[:3, :3], self._open, joint_space=True,
+                         joint_positions=self._park),
+            ]  # fmt: skip
+            trajectory = self._plan_checked(waypoints, np.append(self._park, self._hold), "release near the hand")
+            if trajectory is not None:
+                print(
+                    f"releasing at {np.round(position, 3).tolist()}, {np.linalg.norm(position - target):.2f} m from "
+                    f"the point above the palm {np.round(target, 3).tolist()}"
+                )
+                return trajectory
+        return None
+
     def _grasp_point(self, gift: GiftSighting) -> np.ndarray:
         gift_height = gift.position[2] - self.args.task.table_z
         return np.array([gift.position[0], gift.position[1], self.args.task.table_z + 0.4 * gift_height])
@@ -604,6 +699,8 @@ class HandHandover:
         print(f"picking the gift at {np.round(gift.position, 3).tolist()}")
         self._set_phase(Phase.IDLE)
         self._play(pick)
+        if self.args.delivery == "near-hand":
+            return self._release_near_hand(gift)
         if self.plans.drop is not None:
             print(f"dropping the gift at {np.round(self.args.task.drop_xyz, 3).tolist()}")
             self._play(self.plans.drop)
@@ -648,6 +745,36 @@ class HandHandover:
             self._put_back(gift)
             return "hand_lost"
         print("delivered")
+        return "delivered"
+
+    def _release_near_hand(self, gift: GiftSighting) -> str:
+        """Ask for the receiver's palm, and let go at the reachable point nearest above it; the fixed drop otherwise."""
+        print("looking for the receiver's hand")
+        hand_message = self._wait_for(
+            Phase.FIND_HAND,
+            lambda message: (
+                message.hand is not None
+                and message.hand.depth_source != "assumed_palm_width"
+                and message.hand.still_for_seconds >= self.args.hand_still_seconds
+            ),
+            self.args.find_hand_timeout_seconds,
+        )
+        self._set_phase(Phase.IDLE)
+        release = None
+        if hand_message is not None and hand_message.hand is not None:
+            palm = np.array(hand_message.hand.palm_position)
+            print(f"palm at {np.round(palm, 3).tolist()}")
+            release = self.plan_release_near(palm, gift)
+            if release is None:
+                print("no release point nearer the palm than the drop spot is reachable")
+        else:
+            print("no hand seen")
+        if release is None:
+            assert self.plans.drop is not None
+            print(f"dropping the gift at {np.round(self.args.task.drop_xyz, 3).tolist()}")
+            self._play(self.plans.drop)
+            return "delivered"
+        self._play(release)
         return "delivered"
 
     def _put_back(self, gift: GiftSighting) -> None:
