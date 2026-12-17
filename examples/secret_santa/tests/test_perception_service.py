@@ -90,18 +90,17 @@ def test_nothing_is_published_while_the_task_is_idle() -> None:
     assert service.handle_frame(BLANK, arrival_pc_time=1.0) is None
 
 
-def test_gifts_are_found_from_each_frames_pose_and_sent_once_enough_settled_frames_agree() -> None:
-    camera, first_pose, second_pose = make_gift_camera(), observe_pose(), observe_pose(0.32, -0.20)
+def test_gifts_are_sent_once_enough_settled_frames_agree() -> None:
+    camera, pose = make_gift_camera(), observe_pose()
     link = FakeLink(Phase.FIND_GIFTS)
     link.now_jetson = CLOCK_OFFSET + 1.0  # the Jetson entered find_gifts at t = 1 s
-    service, _, _ = make_service(link, {0: first_pose, 1: second_pose}, camera_kind="gift")
-    shaking = service.handle_frame(render(camera, first_pose, GIFTS), arrival_pc_time=1.0 + LATENCY)
+    service, finder, _ = make_service(link, {0: pose}, camera_kind="gift")
+    finder.set_reference(render(camera, pose, []), pose)
+    shaking = service.handle_frame(render(camera, pose, GIFTS), arrival_pc_time=1.0 + LATENCY)
     assert shaking is not None and shaking.gifts is None, "a frame taken while the camera settles is not searched"
     link.now_jetson += 10
-    link.poses_by_time = [(-np.inf, 0), (CLOCK_OFFSET + 5.0, 1)]  # the arm moved at t = 5 s, mid-window
     arrival_pc_times = [4.0 + 0.2 * index for index in range(GIFT_SEARCH_FRAMES)]
     for arrival_pc_time in arrival_pc_times:
-        pose = first_pose if arrival_pc_time - LATENCY < 5.0 else second_pose
         message = service.handle_frame(render(camera, pose, GIFTS), arrival_pc_time=arrival_pc_time)
         assert message is not None
         if arrival_pc_time != arrival_pc_times[-1]:

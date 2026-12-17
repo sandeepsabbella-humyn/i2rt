@@ -1,4 +1,4 @@
-# The i2rt contract, v4.1.0
+# The i2rt contract, v5.0.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -98,7 +98,7 @@ only), and `hand-handover` (one YAM; adds `--perception scripted|pc`, `--deliver
 `--person-return-seconds` and its own timings). All five share `CommonArgs`
 ([common_args.py](../examples/secret_santa/tasks/common_args.py)). `perception` is the PC side of `hand-handover` and
 moves no arm, so it does not: it takes `--jetson`, `--port`, `--calibration`, `--camera-source`, the person-detector
-and `--roi` flags, `--hand-model`, `--hand-pose.*`, `--camera-frame-rate`, `--gifts.*`, `--hands.*` and `--oak.*`. The
+and `--roi` flags, `--hand-model`, `--hand-pose.*`, `--camera-frame-rate`, `--gifts.*`, `--gift-reference`, `--save-gift-reference`, `--hands.*` and `--oak.*`. The
 shared flags:
 
 | flag | meaning |
@@ -232,6 +232,10 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
 
 ## Changelog
 
+- **5.0.0** (2026-12-17): `perception` finds gifts as what differs from a photo of the empty table from the observe
+  pose: `--save-gift-reference` takes it (NumPy `.npz`: `image_bgr`, `tool_pose`), `--gift-reference` reads it, and
+  `--gifts.colour-difference-threshold` / `--gifts.same-pose-tolerance-metres` tune it. `--gifts.min-rectangularity` and
+  `--gifts.edge-gap-pixels` are gone (major: a command line using them is refused). The protocol (2) is unchanged.
 - **4.1.0** (2026-12-17): `hand-handover` gains `--delivery near-hand` and `--hand-still-seconds`: after the pick it
   asks for the receiver's palm (phase `find_hand`) and lets go at the reachable point nearest above it, falling back to
   `--task.drop-xyz`. `perception` gains `--oak.*`: with `--oak.extrinsics`, `find_hand` / `follow_hand` hands come from a

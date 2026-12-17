@@ -10,8 +10,9 @@ the answer (``link/protocol.py``):
 
 - ``wait_for_person`` / ``check_person``: is a person in the region of interest (YOLO or HOG, ``--roi``), and is
   that person holding a hand out (``perception/hand_pose.py``);
-- ``find_gifts``: where the gifts are, nearest the gripper first (``perception/gift_finder.py``: box-shaped edge
-  outlines on the table);
+- ``find_gifts``: where the gifts are, nearest the gripper first (``perception/gift_finder.py``: what differs from a
+  photo of the empty table taken from the same observe pose, ``--gift-reference``). Take that photo once per setup:
+  clear the table, run with ``--save-gift-reference empty_table.npz`` and let the arm reach the observe pose;
 - ``find_hand`` / ``follow_hand``: where the open palm is (``perception/hand_tracker.py``, MediaPipe), or, with
   ``--oak.extrinsics``, where the mounted OAK stereo camera sees the palm in front of this arm (``perception/oak_hands.py``).
 
@@ -35,13 +36,15 @@ from perception.camera_model import WristCamera, WristCameraCalibration
 from perception.gift_finder import GiftFinder, GiftFinderConfig, combine_searches
 from perception.hand_pose import HandPoseConfig
 from perception.hand_tracker import INDEX_KNUCKLE, LITTLE_KNUCKLE, HandLandmarks, HandTracker, HandTrackerConfig
+from perception.oak_hands import PREVIEW_WINDOW as OAK_PREVIEW_WINDOW
 from perception.oak_hands import OakHandsConfig
 from perception.person_trigger import PREVIEW_WINDOW, PersonView
 
 STATUS_EVERY_SECONDS = 2.0
 GIFT_SEARCH_SETTLE_SECONDS = 0.5
-"""Frames this soon after the Jetson enters find_gifts are not searched: the camera is still shaking (hand-handover's
---settle-seconds default)."""
+"""In find_gifts, frames are searched (or the empty table photographed) only once the camera has stayed within
+``STILL_CAMERA_METRES`` this long: the real arm is still catching up when the Jetson's playback ends."""
+STILL_CAMERA_METRES = 0.001
 GIFT_SEARCH_FRAMES = 5
 """The gifts sent are those found in at least half of this many frames. A search takes about 0.2 s on the PC, so this
 answers in about a second, well inside the Jetson's wait (``--find-gifts-timeout-seconds``, 5 s)."""
@@ -86,6 +89,11 @@ class PerceptionArgs:
     hand_model: Path = Path("hand_landmarker.task")
     """MediaPipe's hand landmarker model file (see the README for the download)."""
     gifts: GiftFinderConfig = field(default_factory=GiftFinderConfig)
+    gift_reference: Optional[Path] = None
+    """The photo of the empty table from the observe pose (made with ``--save-gift-reference``): gifts are what differs
+    from it."""
+    save_gift_reference: Optional[Path] = None
+    """Photograph the empty table when the arm reaches the observe pose, save it here, and answer "no gifts"."""
     hands: HandTrackerConfig = field(default_factory=HandTrackerConfig)
     hand_pose: HandPoseConfig = field(default_factory=HandPoseConfig)
     oak: OakHandsConfig = field(default_factory=OakHandsConfig)
@@ -118,6 +126,18 @@ class HandDetector(Protocol):
     def detect(self, image_bgr: np.ndarray, timestamp_milliseconds: int) -> List[HandLandmarks]: ...
 
 
+def save_gift_reference(path: Path, image_bgr: np.ndarray, tool_pose: np.ndarray) -> None:
+    np.savez_compressed(path, image_bgr=image_bgr, tool_pose=tool_pose)
+
+
+def load_gift_reference(path: Path) -> Tuple[np.ndarray, np.ndarray]:
+    """What ``save_gift_reference`` wrote: the empty table's image and the tool pose it was taken from."""
+    with np.load(path) as stored:
+        if "image_bgr" in stored:
+            return stored["image_bgr"], stored["tool_pose"]
+        return stored["image_bgr_0"], stored["tool_pose_0"]  # the hand-handover branch's file: its first look
+
+
 def choose_hand(hands: Sequence[HandLandmarks]) -> Optional[HandLandmarks]:
     """The hand nearest the camera: the widest across the knuckles in the image."""
     if not hands:
@@ -138,19 +158,22 @@ class PerceptionService:
         gift_finder: GiftFinder,
         hand_detector: Optional[HandDetector],
         hand_tracker: HandTracker,
+        save_gift_reference: Optional[Path] = None,
         mounted_camera_hand: Optional[Callable[[], Optional[Tuple[HandSighting, float]]]] = None,
     ) -> None:
         self._link, self._forward_kinematics, self._latency_seconds = link, forward_kinematics, latency_seconds
         self._look_at_person, self._gift_finder = look_at_person, gift_finder
         self._hand_detector, self._hand_tracker = hand_detector, hand_tracker
         self._mounted_camera_hand = mounted_camera_hand
+        self._save_gift_reference = save_gift_reference
         """Set: the hand comes from a mounted camera, as the latest sighting and its frame's PC time."""
         self.last_gift_search: Optional[GiftSearch] = None
         """The latest gift search, for the preview."""
         self._sequence = int(time.time() * 1000)  # past any number a previous run sent, so a restart is not refused
         self._phase: Optional[Phase] = None
-        self._phase_started_jetson_time = 0.0
         self._gift_searches: List[List[GiftSighting]] = []
+        self._still_camera_position: Optional[np.ndarray] = None
+        self._camera_still_since_jetson_time = 0.0
         self._last_hand_timestamp_milliseconds = -1
         self.last_problem: Optional[str] = None
 
@@ -168,8 +191,8 @@ class PerceptionService:
             if phase in (Phase.FIND_HAND, Phase.WAIT_FOR_PERSON):
                 self._hand_tracker.reset()  # a new person, or a new look for the hand: old sightings do not apply
             self._phase = phase
-            self._phase_started_jetson_time = state.jetson_time_seconds
             self._gift_searches = []
+            self._still_camera_position = None
         if phase == Phase.IDLE:
             return None
 
@@ -178,8 +201,19 @@ class PerceptionService:
             view = self._look_at_person(image_bgr)
             fields["person_in_roi"], fields["hand_held_out"] = view.person_present, view.hand_held_out
         elif phase == Phase.FIND_GIFTS:
-            if frame_time >= self._phase_started_jetson_time + GIFT_SEARCH_SETTLE_SECONDS:
-                gifts, outlines = self._gift_finder.find_with_outlines(image_bgr, tool_pose)
+            if not self._camera_is_still(tool_pose, frame_time):
+                pass  # the camera is still shaking
+            elif self._save_gift_reference is not None:
+                save_gift_reference(self._save_gift_reference, image_bgr, tool_pose)
+                self._gift_finder.set_reference(image_bgr, tool_pose)
+                print(f"saved the empty-table photo to {self._save_gift_reference}", flush=True)
+                self._save_gift_reference = None
+                fields["gifts"] = []
+            else:
+                try:
+                    gifts, outlines = self._gift_finder.find_with_outlines(image_bgr, tool_pose)
+                except ValueError as error:
+                    return self._problem(f"gift finder: {error}")
                 self._gift_searches = (self._gift_searches + [gifts])[-GIFT_SEARCH_FRAMES:]
                 if len(self._gift_searches) == GIFT_SEARCH_FRAMES:
                     fields["gifts"] = combine_searches(self._gift_searches, tool_pose[:3, 3])
@@ -199,6 +233,16 @@ class PerceptionService:
         self._sequence += 1
         self.last_problem = None
         return PerceptionMessage(sequence=self._sequence, phase=phase, frame_time_jetson_seconds=frame_time, **fields)
+
+    def _camera_is_still(self, tool_pose: np.ndarray, frame_time: float) -> bool:
+        """True once the tool has stayed within ``STILL_CAMERA_METRES`` for ``GIFT_SEARCH_SETTLE_SECONDS``."""
+        position = tool_pose[:3, 3]
+        if (
+            self._still_camera_position is None
+            or np.linalg.norm(position - self._still_camera_position) > STILL_CAMERA_METRES
+        ):
+            self._still_camera_position, self._camera_still_since_jetson_time = position.copy(), frame_time
+        return frame_time - self._camera_still_since_jetson_time >= GIFT_SEARCH_SETTLE_SECONDS
 
     def _problem(self, reason: str) -> None:
         self.last_problem = reason
@@ -245,6 +289,15 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     camera = WristCamera(calibration)
     planner = IKPlanner(get_arm_profile(args.arm_type, GripperType(args.gripper)), PlannerConfig())
     gift_finder = GiftFinder(camera, args.gifts)
+    if args.gift_reference is not None and args.save_gift_reference is not None:
+        raise SystemExit("--gift-reference and --save-gift-reference are exclusive: take the photo first")
+    if args.gift_reference is not None:
+        try:
+            gift_finder.set_reference(*load_gift_reference(args.gift_reference))
+        except (OSError, KeyError, ValueError) as error:
+            raise SystemExit(f"cannot use the empty-table photo {args.gift_reference}: {error}") from None
+    elif args.save_gift_reference is None:
+        print("WARNING: no --gift-reference: no gift will ever be found (take one with --save-gift-reference)")
     hand_detector = None
     try:
         from perception.hand_tracker import MediaPipeHands
@@ -298,6 +351,7 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
         gift_finder,
         hand_detector,
         HandTracker(camera, args.hands),
+        args.save_gift_reference,
         oak_hands.latest if oak_hands is not None else None,
     )
     print(f"connecting to the Jetson at {args.jetson}:{args.port} ...", flush=True)
@@ -334,6 +388,10 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                     if message.gifts is not None:
                         gift_counts.append(len(message.gifts))
                 if args.preview:
+                    oak_frame = oak_hands.preview_frame() if oak_hands is not None else None
+                    if oak_frame is not None:
+                        cv2.imshow(OAK_PREVIEW_WINDOW, oak_frame)
+                        cv2.waitKey(1)
                     state = link.latest_state()
                     phase = state.phase if state is not None else None
                     search = service.last_gift_search

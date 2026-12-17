@@ -518,13 +518,15 @@ python runner.py perception --jetson 192.168.50.2 --calibration wrist_camera.yml
 python runner.py hand-handover --hardware.enabled --perception pc
 ```
 
-Gifts need no setup: at the observe pose the wrist camera looks straight down over the pick spot, the PC takes every
-box-shaped area enclosed by edges anywhere in its view as a gift, and the arm picks the one nearest its gripper that it
-can reach. Keep the table plain and clear of anything else; `--preview` outlines every candidate area in orange and
-numbers the gifts it found in pick order. A gift's centre must lie in the yellow square, which needs no setting: it is
-centred on the tool centre's spot on the table and reaches the image's nearest edge, so the room in the wide image's
-corners is left out. `--gifts.pick-region-min/max` (base-frame x, y) keeps only gifts
-whose centre lies in that rectangle. The PC answers once 5 frames have been searched, with the gifts seen in at least
+Gifts are whatever differs from a photo of the empty table taken from the observe pose. Take it once per setup, and
+again whenever the light, the table or the observe pose changes: clear the table, run the PC with
+`--save-gift-reference empty_table.npz` and the Jetson with `--skip-person-wait --once`; when the arm reaches the
+observe pose the PC saves the photo and answers "no gifts", and the arm goes back. Then run the PC with
+`--gift-reference empty_table.npz`. Keep the gifts a few centimetres apart (touching gifts merge into one area);
+`--preview` outlines every changed area in orange and numbers the gifts it found in pick order. A gift's centre must
+lie in the yellow square, which needs no setting: it is centred on the tool centre's spot on the table and reaches the
+image's nearest edge. `--gifts.colour-difference-threshold` (25, CIELAB) sets how different from the empty table a pixel
+must be. `--gifts.pick-region-min/max` (base-frame x, y) keeps only gifts whose centre lies in that rectangle. The PC answers once 5 frames have been searched, with the gifts seen in at least
 half of them. The Jetson counts perception older than `--link.perception-max-age-seconds` (0.3 s) as nothing seen;
 over Wi-Fi, where a round trip sometimes slows, `--link.perception-max-age-seconds 0.5` gives margin. The service prints, every 2 s, the phase and how many of its messages the Jetson
 accepted and refused, with the reason for a refusal.

@@ -60,7 +60,7 @@ class HandPoseConfig:
     """Run the hand pose detector on the counted person and draw their keypoints on the preview."""
     model: Path = DEFAULT_POSE_MODEL
     """MediaPipe's pose landmarker model file."""
-    min_forward_reach_fraction: float = 0.4
+    min_forward_reach_fraction: float = 0.30
     """How far in front of the shoulder the wrist must be, as a fraction of the arm's length, to count as held out. An
     arm hanging at the side reaches about 0, a forearm held forward with the elbow bent about 0.5 and more."""
     min_visibility: float = 0.5

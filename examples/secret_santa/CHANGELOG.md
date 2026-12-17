@@ -6,6 +6,17 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **A hand counts as held out from 0.30 of the arm's length in front of the shoulder instead of 0.4**
+  (`--hand-pose.min-forward-reach-fraction`): on the hardware the person had to reach further than is natural before
+  the arm started.
+- **The gift finder finds what differs from a photo of the empty table, as the hand-handover branch does, instead of
+  edge-enclosed areas.** On the hardware the edge finder answered no gifts at the camera-down observe pose. The PC
+  takes the photo with `--save-gift-reference` (at the observe pose, answering "no gifts") and reads it with
+  `--gift-reference`; a frame from a camera more than 3 mm from where it was taken is refused. Both the photo and the
+  search wait until the camera has stayed within 1 mm for 0.5 s: the first photo, taken 0.5 s after the search began,
+  caught the arm 10.5 mm from where it settles, and every later frame was refused. The changed areas are
+  projected to footprints as before, inside the same search square. `--gifts.min-rectangularity` and
+  `--gifts.edge-gap-pixels` are gone; touching gifts now merge into one area (contract 5.0.0).
 - **`hand-handover --delivery near-hand` lets go at the reachable point nearest above the receiver's palm**, seen by a
   mounted OAK-D stereo camera on the PC (`perception --oak.extrinsics`, `perception/oak_hands.py`): MediaPipe on its
   colour image, the palm's depth from its aligned stereo depth, kept only for a palm ahead of this arm, held above the
@@ -16,6 +27,8 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   line needed more than the joint speed limit. No palm in time, or none reachable nearer than the drop spot, falls back
   to the fixed drop. The OAK's pose comes from the new `calibrate-oak` (`calibration/oak_pose.py`): a ChArUco board
   seen by the wrist camera, placed by the arm's forward kinematics, and by the OAK at once (contract 4.1.0).
+  The OAK is reopened when it drops off USB, and `--preview` adds an OAK window showing the hand sent to the arm
+  (green) and those ignored (red). First hardware run: palm at (0.33, 0.13, 0.09), released straight above it.
 - **The gift finder searches a square centred on the tool centre instead of the image less fixed margins.** At the
   camera-down observe pose the tool centre's spot on the table is about the image's centre; the square around it
   reaches the image's nearest edge (the top and bottom) and no further, so it is as tall as the image but only as wide.

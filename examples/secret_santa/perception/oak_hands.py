@@ -17,7 +17,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Optional, Tuple
+from typing import List, Literal, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -27,6 +27,10 @@ from perception.hand_tracker import INDEX_KNUCKLE, LITTLE_KNUCKLE, HandLandmarks
 
 PALM_LANDMARKS = (0, 5, 9, 13, 17)
 """Wrist and the index, middle, ring and little knuckles."""
+REOPEN_SECONDS = 3.0
+"""After the OAK drops off USB, wait this long before opening it again (it re-enumerates in about a second)."""
+PREVIEW_WINDOW = "OAK hands (green: sent to the arm, red: ignored)"
+PREVIEW_SCALE = 0.5
 MIN_PALM_DEPTH_PIXELS = 20
 """A palm with fewer valid depth pixels than this has no depth."""
 
@@ -101,6 +105,14 @@ def palm_in_camera(
     return back_project(pixels.mean(axis=0), depth_metres, intrinsics), float(width)
 
 
+@dataclass
+class _SeenHand:
+    hand: HandLandmarks
+    palm_in_base: Optional[np.ndarray]
+    """None without depth on the palm."""
+    is_sent: bool = False
+
+
 class OakHands:
     """Runs the OAK and the hand landmarker on a thread; ``latest()`` is the newest palm in front of this arm."""
 
@@ -112,6 +124,8 @@ class OakHands:
         self._hands = MediaPipeHands(str(hand_model))
         self._lock = threading.Lock()
         self._latest: Optional[Tuple[HandSighting, float]] = None
+        self._view: Optional[Tuple[np.ndarray, List[_SeenHand]]] = None
+        """The latest colour frame and every hand in it, for the preview."""
         self._still_anchor: Optional[np.ndarray] = None
         self._still_since = 0.0
         self._stop_requested = False
@@ -135,58 +149,74 @@ class OakHands:
         return latest
 
     def _run(self) -> None:
+        """Stream until stopped, reopening the OAK whenever it drops off USB."""
+        while not self._stop_requested:
+            try:
+                self._stream()
+            except Exception as error:  # depthai raises its own exception types when the device goes away
+                self.problem = f"OAK dropped ({type(error).__name__}: {error}); reopening in {REOPEN_SECONDS:.0f} s"
+                with self._lock:
+                    self._latest = None
+                time.sleep(REOPEN_SECONDS)
+
+    def _stream(self) -> None:
         import depthai
 
         config = self._config
-        try:
-            with depthai.Pipeline() as pipeline:
-                colour = pipeline.create(depthai.node.Camera).build(depthai.CameraBoardSocket.CAM_A)
-                colour_output = colour.requestOutput((config.width, config.height), depthai.ImgFrame.Type.BGR888i)
-                stereo = pipeline.create(depthai.node.StereoDepth).build(autoCreateCameras=True)
-                stereo.setDepthAlign(depthai.CameraBoardSocket.CAM_A)
-                stereo.setOutputSize(config.width, config.height)
-                stereo.setLeftRightCheck(True)
-                stereo.setSubpixel(True)
-                colour_queue = colour_output.createOutputQueue(maxSize=2, blocking=False)
-                depth_queue = stereo.depth.createOutputQueue(maxSize=2, blocking=False)
-                intrinsics = np.array(
-                    pipeline.getDefaultDevice()
-                    .readCalibration()
-                    .getCameraIntrinsics(depthai.CameraBoardSocket.CAM_A, config.width, config.height)
-                )
-                pipeline.start()
-                depth_millimetres = None
-                last_timestamp = -1
-                while pipeline.isRunning() and not self._stop_requested:
-                    colour_message = colour_queue.get()
-                    arrival = time.monotonic()
-                    depth_message = depth_queue.tryGet()
-                    if depth_message is not None:
-                        depth_millimetres = depth_message.getFrame()
-                    if depth_millimetres is None:
-                        continue
-                    last_timestamp = max(int(arrival * 1000), last_timestamp + 1)  # must increase
-                    hands = self._hands.detect(colour_message.getCvFrame(), last_timestamp)
-                    self._update(hands, depth_millimetres, intrinsics, arrival)
-        except RuntimeError as error:
-            self.problem = f"OAK stopped: {error}"
+        with depthai.Pipeline() as pipeline:
+            colour = pipeline.create(depthai.node.Camera).build(depthai.CameraBoardSocket.CAM_A)
+            colour_output = colour.requestOutput((config.width, config.height), depthai.ImgFrame.Type.BGR888i)
+            stereo = pipeline.create(depthai.node.StereoDepth).build(autoCreateCameras=True)
+            stereo.setDepthAlign(depthai.CameraBoardSocket.CAM_A)
+            stereo.setOutputSize(config.width, config.height)
+            stereo.setLeftRightCheck(True)
+            stereo.setSubpixel(True)
+            colour_queue = colour_output.createOutputQueue(maxSize=2, blocking=False)
+            depth_queue = stereo.depth.createOutputQueue(maxSize=2, blocking=False)
+            intrinsics = np.array(
+                pipeline.getDefaultDevice()
+                .readCalibration()
+                .getCameraIntrinsics(depthai.CameraBoardSocket.CAM_A, config.width, config.height)
+            )
+            pipeline.start()
+            self.problem = None
+            depth_millimetres = None
+            last_timestamp = -1
+            while pipeline.isRunning() and not self._stop_requested:
+                colour_message = colour_queue.get()
+                arrival = time.monotonic()
+                depth_message = depth_queue.tryGet()
+                if depth_message is not None:
+                    depth_millimetres = depth_message.getFrame()
+                if depth_millimetres is None:
+                    continue
+                last_timestamp = max(int(arrival * 1000), last_timestamp + 1)  # must increase
+                image_bgr = colour_message.getCvFrame()
+                hands = self._hands.detect(image_bgr, last_timestamp)
+                seen = self._update(hands, depth_millimetres, intrinsics, arrival)
+                with self._lock:
+                    self._view = (image_bgr, seen)
 
     def _update(
         self, hands: list, depth_millimetres: np.ndarray, intrinsics: np.ndarray, frame_pc_time: float
-    ) -> None:
+    ) -> List[_SeenHand]:
+        """Track the palm in front of this arm nearest its base, and publish it; every hand seen, for the preview."""
         config = self._config
-        palms = []
+        seen, palms = [], []
         for hand in hands:
             measured = palm_in_camera(hand, depth_millimetres, intrinsics)
-            if measured is None:
-                continue
-            in_base = (self._base_from_oak @ np.append(measured[0], 1.0))[:3]
-            if in_front_of_this_arm(in_base, self._other_base_xy, config.table_z, config.min_height_above_table):
-                palms.append((in_base, measured[1], hand.score))
+            in_base = None if measured is None else (self._base_from_oak @ np.append(measured[0], 1.0))[:3]
+            seen.append(_SeenHand(hand, in_base))
+            if measured is not None and in_front_of_this_arm(
+                in_base, self._other_base_xy, config.table_z, config.min_height_above_table
+            ):
+                palms.append((seen[-1], measured[1]))
         if not palms:
             self._still_anchor = None
-            return
-        palm, width, score = min(palms, key=lambda found: float(np.linalg.norm(found[0][:2])))
+            return seen
+        nearest, width = min(palms, key=lambda found: float(np.linalg.norm(found[0].palm_in_base[:2])))
+        nearest.is_sent = True
+        palm, score = nearest.palm_in_base, nearest.hand.score
         if self._still_anchor is None or np.linalg.norm(palm - self._still_anchor) > config.stillness_radius_metres:
             self._still_anchor, self._still_since = palm, frame_pc_time
         sighting = HandSighting(
@@ -200,3 +230,28 @@ class OakHands:
         )
         with self._lock:
             self._latest = (sighting, frame_pc_time)
+        return seen
+
+    def preview_frame(self) -> Optional[np.ndarray]:
+        """The latest OAK frame at half size: each hand's landmarks and base-frame palm, green for the one sent to the
+        arm and red for the rest. None before the first frame."""
+        with self._lock:
+            view, latest = self._view, self._latest
+        if view is None:
+            return None
+        image_bgr, seen = view
+        frame = image_bgr.copy()
+        for seen_hand in seen:
+            colour = (0, 255, 0) if seen_hand.is_sent else (0, 0, 255)
+            for pixel in seen_hand.hand.pixels:
+                cv2.circle(frame, (int(pixel[0]), int(pixel[1])), 4, colour, -1)
+            label = "no depth" if seen_hand.palm_in_base is None else str(np.round(seen_hand.palm_in_base, 2).tolist())
+            if seen_hand.is_sent and latest is not None:
+                label += f" still {latest[0].still_for_seconds:.1f} s"
+            anchor = seen_hand.hand.pixels[9]
+            cv2.putText(
+                frame, label, (int(anchor[0]) - 80, int(anchor[1]) - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.9, colour, 2
+            )
+        if self.problem:
+            cv2.putText(frame, self.problem, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
+        return cv2.resize(frame, None, fx=PREVIEW_SCALE, fy=PREVIEW_SCALE)

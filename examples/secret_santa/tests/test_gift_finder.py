@@ -1,5 +1,5 @@
-"""Finding gifts on synthetic images: boxes projected through the camera model onto a plain table, so the true
-positions are known exactly. No camera, renderer or GPU needed."""
+"""Finding gifts on synthetic images: boxes projected through the camera model onto a plain table, against a render of
+the empty table from the same pose, so the true positions are known exactly. No camera, renderer or GPU needed."""
 
 import math
 from dataclasses import replace
@@ -73,6 +73,13 @@ def render(camera: WristCamera, tool_pose: np.ndarray, gifts: List[Gift]) -> np.
     return image
 
 
+def finder_at(camera: WristCamera, tool_pose: np.ndarray, config: GiftFinderConfig = CONFIG) -> GiftFinder:
+    """A finder with the empty table photographed from ``tool_pose``."""
+    finder = GiftFinder(camera, config)
+    finder.set_reference(render(camera, tool_pose, []), tool_pose)
+    return finder
+
+
 def yaw_difference(found: float, true: float) -> float:
     difference = (found - true) % math.pi  # a box's long side has no front
     return min(difference, math.pi - difference)
@@ -80,7 +87,7 @@ def yaw_difference(found: float, true: float) -> float:
 
 def test_every_gift_is_found_where_it_is_nearest_first() -> None:
     camera, tool_pose = make_camera(), observe_pose()
-    finder = GiftFinder(camera, CONFIG)
+    finder = finder_at(camera, tool_pose)
     found = finder.find(render(camera, tool_pose, GIFTS + [OUTSIDE_THE_PICK_REGION]), tool_pose)
     assert len(found) == len(GIFTS), "the gift outside the pick region is ignored"
     tool_centre = tool_pose[:3, 3]
@@ -102,16 +109,16 @@ def test_a_gift_counts_if_its_centre_is_in_the_search_square_and_in_the_pick_reg
     beyond_the_search_square: Gift = (0.30, -0.03, 0.08, 0.06, 0.0, (20, 200, 220))
     image = render(camera, tool_pose, GIFTS + [beyond_the_search_square])
     anywhere = GiftFinderConfig(table_height=0.0, gift_height=GIFT_HEIGHT)
-    assert len(GiftFinder(camera, anywhere).find(image, tool_pose)) == len(GIFTS)
+    assert len(finder_at(camera, tool_pose, anywhere).find(image, tool_pose)) == len(GIFTS)
     short_of_the_last_gift = replace(CONFIG, pick_region_max=(0.40, -0.08))
-    assert len(GiftFinder(camera, short_of_the_last_gift).find(image, tool_pose)) == len(GIFTS) - 1
+    assert len(finder_at(camera, tool_pose, short_of_the_last_gift).find(image, tool_pose)) == len(GIFTS) - 1
 
 
 def test_the_side_faces_do_not_push_a_box_seen_at_an_angle_outward() -> None:
     """A box well off the camera's axis shows a side; taking one plane alone would shift it by ~1-2 cm."""
     camera, tool_pose = make_camera(), observe_pose(x=0.20, y=-0.15)  # the camera is at (0.15, -0.15, 0.50)
     far_box: Gift = (0.36, -0.32, 0.08, 0.08, 0.0, (40, 40, 200))  # about 31 degrees off the camera axis
-    finder = GiftFinder(camera, CONFIG)
+    finder = finder_at(camera, tool_pose)
     [sighting] = finder.find(render(camera, tool_pose, [far_box]), tool_pose)
     assert np.hypot(sighting.position[0] - far_box[0], sighting.position[1] - far_box[1]) < 0.006
     assert sighting.size_metres[0] == pytest.approx(0.08, abs=0.008)
@@ -119,40 +126,22 @@ def test_the_side_faces_do_not_push_a_box_seen_at_an_angle_outward() -> None:
 
 def test_an_empty_table_has_no_gifts() -> None:
     camera, tool_pose = make_camera(), observe_pose()
-    assert GiftFinder(camera, CONFIG).find(render(camera, tool_pose, []), tool_pose) == []
+    assert finder_at(camera, tool_pose).find(render(camera, tool_pose, []), tool_pose) == []
 
 
-def test_an_outline_that_is_not_box_shaped_is_ignored() -> None:
+def test_a_camera_away_from_where_the_empty_table_was_photographed_is_refused() -> None:
     camera, tool_pose = make_camera(), observe_pose()
-    image = render(camera, tool_pose, [GIFTS[0]])
-    centre = camera.project(np.array([[0.40, -0.40, 0.0]]), tool_pose)[0]
-    cv2.circle(image, tuple(int(value) for value in centre), 45, (40, 180, 40), -1)  # a round thing, ~7 cm across
-    [sighting] = GiftFinder(camera, CONFIG).find(image, tool_pose)
-    assert np.hypot(sighting.position[0] - GIFTS[0][0], sighting.position[1] - GIFTS[0][1]) < 0.01
-
-
-def test_touching_boxes_are_found_apart_and_print_on_a_lid_is_not_a_gift() -> None:
-    camera, tool_pose = make_camera(), observe_pose()
-    large: Gift = (0.30, -0.30, 0.16, 0.10, 0.0, (40, 150, 40))
-    small_in_front: Gift = (0.30, -0.20, 0.10, 0.08, 0.0, (200, 200, 200))  # its far side touches the large box's
-    image = render(camera, tool_pose, [large, small_in_front])
-    label = camera.project(np.array([[0.27, -0.32, GIFT_HEIGHT], [0.33, -0.28, GIFT_HEIGHT]]), tool_pose)
-    cv2.rectangle(image, *(tuple(int(value) for value in corner) for corner in label), (255, 255, 255), -1)
-    cv2.putText(image, "MERRY", tuple(int(value) for value in label[0]), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
-    found = GiftFinder(camera, CONFIG).find(image, tool_pose)
-    assert len(found) == 2
-    for gift in (large, small_in_front):
-        nearest = min(
-            found, key=lambda sighting: np.hypot(sighting.position[0] - gift[0], sighting.position[1] - gift[1])
-        )
-        assert np.hypot(nearest.position[0] - gift[0], nearest.position[1] - gift[1]) < 0.01
-        assert nearest.size_metres[0] == pytest.approx(gift[2], abs=0.012)
+    with pytest.raises(ValueError, match="no empty-table photo"):
+        GiftFinder(camera, CONFIG).find(render(camera, tool_pose, GIFTS), tool_pose)
+    moved = observe_pose(x=0.32 + 0.01)
+    with pytest.raises(ValueError, match=r"10\.0 mm"):
+        finder_at(camera, tool_pose).find(render(camera, moved, GIFTS), moved)
 
 
 def test_a_gift_cut_by_the_image_edge_is_ignored() -> None:
     camera, tool_pose = make_camera(), observe_pose(x=0.20, y=-0.15)
     half_out_of_view: Gift = (0.45, -0.40, 0.08, 0.08, 0.0, (40, 40, 200))
-    finder = GiftFinder(camera, CONFIG)
+    finder = finder_at(camera, tool_pose)
     assert finder.find(render(camera, tool_pose, [half_out_of_view]), tool_pose) == []
 
 
