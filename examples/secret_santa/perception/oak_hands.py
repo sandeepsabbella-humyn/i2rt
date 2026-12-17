@@ -3,7 +3,7 @@
 Once the jaws hold a gift it hides the person from the wrist camera; a camera fixed above the table still sees them. The
 OAK's colour camera (CAM_A) runs MediaPipe's hand landmarker, its stereo depth is aligned to that image, and the palm's
 depth is the median of the depth inside the palm (the wrist and the four knuckles), back-projected with the device's
-own colour intrinsics and mapped into the arm's base frame through ``base_from_oak``.
+own colour calibration (lens distortion included) and mapped into the arm's base frame through ``base_from_oak``.
 
 Only a palm in front of this arm counts: ahead of its base (x > 0), held above the table, and, with the rig file, nearer
 this arm's base than the other arm's, so a person in front of the other arm is ignored. Of those, the one nearest
@@ -76,18 +76,25 @@ def in_front_of_this_arm(
     return bool(palm[0] > 0 and nearer_this_arm and palm[2] > table_z + min_height_above_table)
 
 
-def back_project(pixel: np.ndarray, depth_metres: float, intrinsics: np.ndarray) -> np.ndarray:
-    return np.array(
-        [
-            (pixel[0] - intrinsics[0, 2]) * depth_metres / intrinsics[0, 0],
-            (pixel[1] - intrinsics[1, 2]) * depth_metres / intrinsics[1, 1],
-            depth_metres,
-        ]
-    )
+@dataclass
+class ColourLens:
+    """The OAK colour camera's factory calibration at the streamed size. Its output is not undistorted (depthai's
+    default), and the wide lens (108 degrees) bends a pixel near the image's edge by tens of pixels."""
+
+    camera_matrix: np.ndarray
+    distortion: np.ndarray
+
+
+def back_project(pixel: np.ndarray, depth_metres: float, lens: ColourLens) -> np.ndarray:
+    """The point at ``depth_metres`` (along the optical axis) seen at ``pixel``, in the camera's optical frame."""
+    normalised = cv2.undistortPoints(
+        np.asarray(pixel, np.float64).reshape(1, 1, 2), lens.camera_matrix, lens.distortion
+    ).ravel()
+    return np.array([normalised[0] * depth_metres, normalised[1] * depth_metres, depth_metres])
 
 
 def palm_in_camera(
-    hand: HandLandmarks, depth_millimetres: np.ndarray, intrinsics: np.ndarray
+    hand: HandLandmarks, depth_millimetres: np.ndarray, lens: ColourLens
 ) -> Optional[Tuple[np.ndarray, float]]:
     """The palm centre in the OAK colour camera's frame and the palm's width (index to little knuckle), metres; None
     without enough depth on the palm."""
@@ -99,10 +106,10 @@ def palm_in_camera(
         return None
     depth_metres = float(np.median(depths)) / 1000.0
     width = np.linalg.norm(
-        back_project(hand.pixels[INDEX_KNUCKLE], depth_metres, intrinsics)
-        - back_project(hand.pixels[LITTLE_KNUCKLE], depth_metres, intrinsics)
+        back_project(hand.pixels[INDEX_KNUCKLE], depth_metres, lens)
+        - back_project(hand.pixels[LITTLE_KNUCKLE], depth_metres, lens)
     )
-    return back_project(pixels.mean(axis=0), depth_metres, intrinsics), float(width)
+    return back_project(pixels.mean(axis=0), depth_metres, lens), float(width)
 
 
 @dataclass
@@ -173,10 +180,10 @@ class OakHands:
             stereo.setSubpixel(True)
             colour_queue = colour_output.createOutputQueue(maxSize=2, blocking=False)
             depth_queue = stereo.depth.createOutputQueue(maxSize=2, blocking=False)
-            intrinsics = np.array(
-                pipeline.getDefaultDevice()
-                .readCalibration()
-                .getCameraIntrinsics(depthai.CameraBoardSocket.CAM_A, config.width, config.height)
+            factory = pipeline.getDefaultDevice().readCalibration()
+            lens = ColourLens(
+                np.array(factory.getCameraIntrinsics(depthai.CameraBoardSocket.CAM_A, config.width, config.height)),
+                np.array(factory.getDistortionCoefficients(depthai.CameraBoardSocket.CAM_A)),
             )
             pipeline.start()
             self.problem = None
@@ -193,18 +200,18 @@ class OakHands:
                 last_timestamp = max(int(arrival * 1000), last_timestamp + 1)  # must increase
                 image_bgr = colour_message.getCvFrame()
                 hands = self._hands.detect(image_bgr, last_timestamp)
-                seen = self._update(hands, depth_millimetres, intrinsics, arrival)
+                seen = self._update(hands, depth_millimetres, lens, arrival)
                 with self._lock:
                     self._view = (image_bgr, seen)
 
     def _update(
-        self, hands: list, depth_millimetres: np.ndarray, intrinsics: np.ndarray, frame_pc_time: float
+        self, hands: list, depth_millimetres: np.ndarray, lens: ColourLens, frame_pc_time: float
     ) -> List[_SeenHand]:
         """Track the palm in front of this arm nearest its base, and publish it; every hand seen, for the preview."""
         config = self._config
         seen, palms = [], []
         for hand in hands:
-            measured = palm_in_camera(hand, depth_millimetres, intrinsics)
+            measured = palm_in_camera(hand, depth_millimetres, lens)
             in_base = None if measured is None else (self._base_from_oak @ np.append(measured[0], 1.0))[:3]
             seen.append(_SeenHand(hand, in_base))
             if measured is not None and in_front_of_this_arm(

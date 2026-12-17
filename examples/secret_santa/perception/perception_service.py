@@ -324,24 +324,31 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
             oak_hands = OakHands(args.oak, args.hand_model)
         except (ImportError, OSError, KeyError, ValueError) as error:
             raise SystemExit(f"cannot start the OAK hand source ({args.oak.extrinsics}): {error}") from None
-        oak_hands.start()
 
     source = int(args.camera_source) if args.camera_source.isdigit() else args.camera_source
     frame_size = (calibration.image_width, calibration.image_height)
-    trigger = CameraPersonTrigger(
-        source,
-        detector=args.detector,
-        min_box_height_fraction=args.min_person_height_fraction,
-        yolo_model=args.yolo_model,
-        yolo_confidence=args.yolo_confidence,
-        yolo_device=args.yolo_device,
-        preview=args.preview,
-        frame_size=frame_size,
-        max_frame_rate=args.camera_frame_rate,
-        roi=args.roi,
-        roi_min_overlap=args.roi_min_overlap,
-        hand_pose=hand_pose_detector,
-    )
+    try:
+        trigger = CameraPersonTrigger(
+            source,
+            detector=args.detector,
+            min_box_height_fraction=args.min_person_height_fraction,
+            yolo_model=args.yolo_model,
+            yolo_confidence=args.yolo_confidence,
+            yolo_device=args.yolo_device,
+            preview=args.preview,
+            frame_size=frame_size,
+            max_frame_rate=args.camera_frame_rate,
+            roi=args.roi,
+            roi_min_overlap=args.roi_min_overlap,
+            hand_pose=hand_pose_detector,
+        )
+    except RuntimeError as error:
+        hand_detector.close()
+        if hand_pose_detector is not None:
+            hand_pose_detector.close()
+        raise SystemExit(f"cannot open the wrist camera: {error}") from None
+    if oak_hands is not None:
+        oak_hands.start()  # only once the wrist camera has opened: a failed start must not leave its thread running
     link = JetsonLink(args.jetson, port=args.port)
     service = PerceptionService(
         link,

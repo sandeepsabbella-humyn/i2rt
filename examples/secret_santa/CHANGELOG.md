@@ -6,6 +6,10 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Changed
+- **The OAK's palm pixel is undistorted with the camera's factory lens model before it is back-projected.** Its colour
+  output is not undistorted, and the 108 deg lens bends a hand 0.5-0.85 m out by 14-20 mm. The perception service also
+  opens the wrist camera before starting the OAK, and exits with one line when the wrist camera is missing instead of
+  dumping core.
 - **A hand counts as held out from 0.30 of the arm's length in front of the shoulder instead of 0.4**
   (`--hand-pose.min-forward-reach-fraction`): on the hardware the person had to reach further than is natural before
   the arm started.
