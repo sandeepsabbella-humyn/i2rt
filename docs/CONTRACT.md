@@ -1,4 +1,4 @@
-# The i2rt contract, v5.0.0
+# The i2rt contract, v6.0.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -98,7 +98,12 @@ only), and `hand-handover` (one YAM; adds `--perception scripted|pc`, `--deliver
 `--person-return-seconds` and its own timings). All five share `CommonArgs`
 ([common_args.py](../examples/secret_santa/tasks/common_args.py)). `perception` is the PC side of `hand-handover` and
 moves no arm, so it does not: it takes `--jetson`, `--port`, `--calibration`, `--camera-source`, the person-detector
-and `--roi` flags, `--hand-model`, `--hand-pose.*`, `--camera-frame-rate`, `--gifts.*`, `--gift-reference`, `--save-gift-reference`, `--hands.*` and `--oak.*`. The
+and `--roi` flags, `--hand-model`, `--hand-pose.*`, `--camera-frame-rate`, `--gifts.*`, `--gift-reference`, `--save-gift-reference`, `--hands.*` and `--oak.*`
+(`--oak.service`, `--oak.arm`, `--oak.max-age-seconds`). `oak` is the PC's OAK service, shared by both arms'
+`perception`: `--extrinsics`, `--extrinsics-arm`, `--rig`, `--hand-model`, the YOLO flags,
+`--max-person-distance-metres`, `--hand-pose.*`, `--min-wrist-height-above-table`, `--min-wrist-ahead-of-person`, `--min-held-out-seconds`, the palm
+flags, `--frames-per-second`, `--port`, `--preview` and `--save-frames`; it answers each arm's
+`OakArmView` (`perception/oak_link.py`) over `portal`. The
 shared flags:
 
 | flag | meaning |
@@ -142,7 +147,7 @@ The intrinsics file, `CameraIntrinsics` (same module), is the step before: `form
 `image_height`, `camera_matrix`, `distortion`, `reprojection_error_pixels`, `view_count` (at least 5). Written by
 `calibrate-intrinsics`, read by `calibrate-hand-eye`; perception refuses it (it has no `camera_in_tool`).
 
-The mounted OAK's pose file (`perception --oak.extrinsics`) is JSON: `base_from_oak` (4x4: the OAK colour camera's
+The mounted OAK's pose file (`oak --extrinsics`) is JSON: `base_from_oak` (4x4: the OAK colour camera's
 OpenCV optical frame in the arm's base frame, metres), plus `device_id`, `placements`, `spread_millimetres`,
 `spread_degrees` and `board`, which are informational. `calibrate-oak` writes it.
 
@@ -232,6 +237,12 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
 
 ## Changelog
 
+- **6.0.0** (2026-12-20): the OAK runs in its own process, `oak`, which serves both arms; `perception` reads it with
+  `--oak.service host:port --oak.arm left|right`, and with it the person check and the held-out hand come from the OAK
+  (a person within `--max-person-distance-metres` of the arm's base) instead of the wrist camera's box height and ROI.
+  `perception` drops `--oak.extrinsics`, `--oak.rig`, `--oak.width`, `--oak.height`, `--oak.table-z`,
+  `--oak.min-height-above-table` and `--oak.stillness-radius-metres` (major: a command line using them is refused);
+  they are `oak`'s flags now. The protocol (2) is unchanged.
 - **5.0.0** (2026-12-17): `perception` finds gifts as what differs from a photo of the empty table from the observe
   pose: `--save-gift-reference` takes it (NumPy `.npz`: `image_bgr`, `tool_pose`), `--gift-reference` reads it, and
   `--gifts.colour-difference-threshold` / `--gifts.same-pose-tolerance-metres` tune it. `--gifts.min-rectangularity` and

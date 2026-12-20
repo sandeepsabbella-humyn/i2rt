@@ -9,12 +9,13 @@ For each camera frame it asks the Jetson which phase the task is in, runs only w
 the answer (``link/protocol.py``):
 
 - ``wait_for_person`` / ``check_person``: is a person in the region of interest (YOLO or HOG, ``--roi``), and is
-  that person holding a hand out (``perception/hand_pose.py``);
+  that person holding a hand out (``perception/hand_pose.py``); with ``--oak.service``, the OAK service's answer for
+  this arm instead (a person within its distance of the arm's base, ``perception/oak_service.py``);
 - ``find_gifts``: where the gifts are, nearest the gripper first (``perception/gift_finder.py``: what differs from a
   photo of the empty table taken from the same observe pose, ``--gift-reference``). Take that photo once per setup:
   clear the table, run with ``--save-gift-reference empty_table.npz`` and let the arm reach the observe pose;
 - ``find_hand`` / ``follow_hand``: where the open palm is (``perception/hand_tracker.py``, MediaPipe), or, with
-  ``--oak.extrinsics``, where the mounted OAK stereo camera sees the palm in front of this arm (``perception/oak_hands.py``).
+  ``--oak.service``, where the mounted OAK stereo camera sees the palm in front of this arm.
 
 Positions need the camera's pose at the moment the frame was taken: the frame's arrival time, minus the camera's
 measured latency, is turned into Jetson time with the link's clock offset; the arm's joints at that time are
@@ -36,8 +37,7 @@ from perception.camera_model import WristCamera, WristCameraCalibration
 from perception.gift_finder import GiftFinder, GiftFinderConfig, combine_searches
 from perception.hand_pose import HandPoseConfig
 from perception.hand_tracker import INDEX_KNUCKLE, LITTLE_KNUCKLE, HandLandmarks, HandTracker, HandTrackerConfig
-from perception.oak_hands import PREVIEW_WINDOW as OAK_PREVIEW_WINDOW
-from perception.oak_hands import OakHandsConfig
+from perception.oak_link import OakArmView, OakClient, OakLinkConfig
 from perception.person_trigger import PREVIEW_WINDOW, PersonView
 
 STATUS_EVERY_SECONDS = 2.0
@@ -83,6 +83,7 @@ class PerceptionArgs:
     yolo_confidence: float = 0.85
     yolo_device: str = "cpu"
     min_person_height_fraction: float = 0.60
+    """A person box must be this tall (fraction of the frame) to count. Not used with ``--oak.service``."""
     roi: Optional[Tuple[float, ...]] = None
     """Person region of interest, fractions of the image: 4 numbers (x0 y0 x1 y1) or 6+ (polygon corners)."""
     roi_min_overlap: float = 0.5
@@ -96,9 +97,10 @@ class PerceptionArgs:
     """Photograph the empty table when the arm reaches the observe pose, save it here, and answer "no gifts"."""
     hands: HandTrackerConfig = field(default_factory=HandTrackerConfig)
     hand_pose: HandPoseConfig = field(default_factory=HandPoseConfig)
-    oak: OakHandsConfig = field(default_factory=OakHandsConfig)
-    """The mounted OAK stereo camera, for the receiver's palm while the gift hides it from the wrist camera
-    (``hand-handover --delivery near-hand``); off unless ``--oak.extrinsics`` is set."""
+    oak: OakLinkConfig = field(default_factory=OakLinkConfig)
+    """The OAK service (``runner.py oak``): with ``--oak.service`` set, who is at this arm, whether they hold a hand
+    out, and the receiver's palm while the gift hides it from the wrist camera (``--delivery near-hand``) all come from
+    the mounted OAK."""
     preview: bool = False
     """Show the person detector's boxes, the region of interest and the person's arm keypoints in a window (needs a
     display)."""
@@ -160,12 +162,15 @@ class PerceptionService:
         hand_tracker: HandTracker,
         save_gift_reference: Optional[Path] = None,
         mounted_camera_hand: Optional[Callable[[], Optional[Tuple[HandSighting, float]]]] = None,
+        mounted_camera_person: Optional[Callable[[], Optional[OakArmView]]] = None,
     ) -> None:
         self._link, self._forward_kinematics, self._latency_seconds = link, forward_kinematics, latency_seconds
         self._look_at_person, self._gift_finder = look_at_person, gift_finder
         self._hand_detector, self._hand_tracker = hand_detector, hand_tracker
         self._mounted_camera_hand = mounted_camera_hand
         self._save_gift_reference = save_gift_reference
+        self._mounted_camera_person = mounted_camera_person
+        """Set: whether a person is at this arm and holds a hand out comes from a mounted camera's latest view."""
         """Set: the hand comes from a mounted camera, as the latest sighting and its frame's PC time."""
         self.last_gift_search: Optional[GiftSearch] = None
         """The latest gift search, for the preview."""
@@ -198,8 +203,14 @@ class PerceptionService:
 
         fields: dict = {}
         if phase in (Phase.WAIT_FOR_PERSON, Phase.CHECK_PERSON):
-            view = self._look_at_person(image_bgr)
-            fields["person_in_roi"], fields["hand_held_out"] = view.person_present, view.hand_held_out
+            if self._mounted_camera_person is None:
+                view = self._look_at_person(image_bgr)
+                fields["person_in_roi"], fields["hand_held_out"] = view.person_present, view.hand_held_out
+            else:
+                oak_view = self._mounted_camera_person()
+                if oak_view is None:
+                    return self._problem("no fresh view from the OAK service")
+                fields["person_in_roi"], fields["hand_held_out"] = oak_view.person_present, oak_view.hand_held_out
         elif phase == Phase.FIND_GIFTS:
             if not self._camera_is_still(tool_pose, frame_time):
                 pass  # the camera is still shaking
@@ -306,24 +317,13 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         raise SystemExit(f"cannot start the hand detector ({args.hand_model}): {error}") from None
     hand_pose_detector = None
-    if args.hand_pose.enabled:
+    if args.hand_pose.enabled and args.oak.service is None:
         try:
             from perception.hand_pose import HandPoseDetector
 
             hand_pose_detector = HandPoseDetector(args.hand_pose)
         except (ImportError, OSError, RuntimeError, ValueError) as error:
             raise SystemExit(f"cannot start the hand pose detector ({args.hand_pose.model}): {error}") from None
-
-    oak_hands = None
-    if args.oak.extrinsics is not None:
-        try:
-            import depthai  # noqa: F401
-
-            from perception.oak_hands import OakHands
-
-            oak_hands = OakHands(args.oak, args.hand_model)
-        except (ImportError, OSError, KeyError, ValueError) as error:
-            raise SystemExit(f"cannot start the OAK hand source ({args.oak.extrinsics}): {error}") from None
 
     source = int(args.camera_source) if args.camera_source.isdigit() else args.camera_source
     frame_size = (calibration.image_width, calibration.image_height)
@@ -347,8 +347,7 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
         if hand_pose_detector is not None:
             hand_pose_detector.close()
         raise SystemExit(f"cannot open the wrist camera: {error}") from None
-    if oak_hands is not None:
-        oak_hands.start()  # only once the wrist camera has opened: a failed start must not leave its thread running
+    oak = OakClient(args.oak) if args.oak.service is not None else None
     link = JetsonLink(args.jetson, port=args.port)
     service = PerceptionService(
         link,
@@ -359,7 +358,8 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
         hand_detector,
         HandTracker(camera, args.hands),
         args.save_gift_reference,
-        oak_hands.latest if oak_hands is not None else None,
+        oak.palm if oak is not None else None,
+        oak.view if oak is not None else None,
     )
     print(f"connecting to the Jetson at {args.jetson}:{args.port} ...", flush=True)
     preview_is_open = False
@@ -395,10 +395,6 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                     if message.gifts is not None:
                         gift_counts.append(len(message.gifts))
                 if args.preview:
-                    oak_frame = oak_hands.preview_frame() if oak_hands is not None else None
-                    if oak_frame is not None:
-                        cv2.imshow(OAK_PREVIEW_WINDOW, oak_frame)
-                        cv2.waitKey(1)
                     state = link.latest_state()
                     phase = state.phase if state is not None else None
                     search = service.last_gift_search
@@ -418,8 +414,8 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                 phase = state.phase.value if state is not None else "no link"
                 accepted, refused = link.accepted_count - accepted_before, link.refused_count - refused_before
                 notes = [service.last_problem] if service.last_problem else []
-                if oak_hands is not None and oak_hands.problem:
-                    notes.append(oak_hands.problem)
+                if oak is not None and oak.last_error:
+                    notes.append(oak.last_error)
                 if refused and link.last_reply is not None and not link.last_reply.accepted:
                     notes.append(f"Jetson refused: {link.last_reply.reason}")
                 if link.last_error != reported_error:  # the link keeps only its latest error: report each once
@@ -451,8 +447,8 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
         print("stopped")
     finally:
         trigger.close()
-        if oak_hands is not None:
-            oak_hands.stop()
+        if oak is not None:
+            oak.close()
         hand_detector.close()
         if hand_pose_detector is not None:
             hand_pose_detector.close()

@@ -5,7 +5,42 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 
 ## Unreleased
 
+### Added
+- **`runner.py level-oak` re-levels the OAK's calibration from the empty table after the OAK is tilted**
+  (`calibration/oak_level.py`), so tilting it for a better view of the people does not mean a new ChArUco
+  calibration. It takes the largest plane within 30 deg of the old calibration's level and refits every point
+  within 3 cm of it: the stereo depth of the table bows by a few millimetres, so a 1 cm band held several planes
+  about 2 deg apart equally well. On the rig the refit agrees within 0.3 deg and 4 mm between RANSAC seeds,
+  where the 1 cm fit alone spread over 17-26 deg.
+
 ### Changed
+- **The OAK service pairs colour and depth on the camera and always processes the newest pair, stamped with its capture
+  time** (`perception/oak_service.py`). It read each queue's oldest frame, each queue on its own, and stamped the frame
+  with its arrival, so a preview a second behind still looked fresh to `perception`. On the rig the OAK was on USB 2,
+  which carries its 1280x720 colour and depth at about 8 frames/s: at 30 frames/s they queued on the camera and arrived
+  about a second late. The service now streams 7 frames/s on USB 2 (0.16 s from capture to arrival, measured) and warns,
+  and 30 on USB 3.
+- **The OAK decides who is at each arm, for both arms from one image, instead of the wrist camera's person box being
+  60% of the frame tall** (`runner.py oak`, `perception/oak_service.py`, `perception/oak_geometry.py`,
+  `perception/oak_link.py`). The box height mixes up distance with posture and framing; the OAK's depth says where a
+  person is. One process owns the OAK, since only one can open it: YOLO finds people on its colour image, each is
+  placed by depth, assigned to the arm on the half of the image their head is in and counted within 1.45 m of its
+  base; a wrist that MediaPipe's pose finds and the OAK's depth puts at least 0.20 m above the table and 0.40 m nearer
+  the arm than the person's body, for 0.3 s, is a hand held out, and the hand landmarker gives each arm's palm for `--delivery near-hand`.
+  Each arm's `perception` polls it (`--oak.service`, `--oak.arm`) and no longer opens the OAK. On the rig the service
+  runs at about 29 frames/s; a person seated behind the far edge measured 1.6 m. An empty-scene depth zone was tried
+  first and dropped: YOLO already tells people from the other robots at the table (contract 6.0.0). In a recorded
+  session with two people seated at the table the whole time, YOLO's 0.85 threshold found both in 108 of 481 frames and
+  0.4 in 478, with no other box; and the box's centre put a person reaching sideways at the other arm, so the head's
+  column decides the half, and the person nearest the middle moves to an arm that has nobody when the other has two.
+  The wrist camera's held-out rule, the wrist's forward reach as MediaPipe estimates it, was tried on the OAK first and
+  dropped: in two labelled sessions a seated person's hands on the table, crossed arms and hands in the lap reached
+  0.4-0.6 of the arm's length and read as held out in 63 frames, where the wrist's height read none of them as held out
+  and still caught all six held-out hands (0.26-0.30 m up, median, against at most 0.09 m in 90% of the others). Height
+  alone failed standing: crossed arms and a phone at the chest were 0.38-0.48 m up, as high as a held-out hand, but
+  within 0.02 m of the body, where a hand reached toward the arm was 0.46-0.59 m ahead of it (median). The 0.40 m
+  keeps out a hand raised to touch the chest, which comes 0.31-0.38 m ahead and, seen from the OAK, matches a held-out
+  hand in height, hand shape and duration.
 - **The OAK's palm pixel is undistorted with the camera's factory lens model before it is back-projected.** Its colour
   output is not undistorted, and the 108 deg lens bends a hand 0.5-0.85 m out by 14-20 mm. The perception service also
   opens the wrist camera before starting the OAK, and exits with one line when the wrist camera is missing instead of

@@ -1,5 +1,5 @@
 """Find a mounted OAK stereo camera's pose in the arm's base frame from a ChArUco board that it and the wrist camera
-see at once: the ``--oak.extrinsics`` file ``perception`` reads for ``hand-handover --delivery near-hand``.
+see at once: the ``--extrinsics`` file the OAK service (``runner.py oak``) reads.
 
 Run on the PC while the Jetson holds the arm still (any ``hand-handover`` run serves, e.g. parked at the gift search
 with ``--skip-person-wait --once --find-gifts-timeout-seconds 600``):

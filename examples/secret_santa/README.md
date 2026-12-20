@@ -455,11 +455,45 @@ The perception service runs YOLOv8n as an INT8 OpenVINO model by default (`perce
 model=yolov8n.pt format=openvino int8=True`), hence `openvino`. Whether the person holds a hand out comes from MediaPipe's lite pose landmarker,
 also committed there (`pose_landmarker_lite.task`). MediaPipe pulls in `opencv-contrib-python`; left unpinned it installs a newer OpenCV whose `cv2` shadows the repo's.
 
-For `--delivery near-hand` the PC also runs the mounted Luxonis OAK-D stereo camera: `uv pip install depthai` (v3)
-and, on Linux, the udev rule from Luxonis's install guide (`/etc/udev/rules.d/80-movidius.rules`). Start the perception
-service with `--oak.extrinsics oak.json --oak.rig calibration/rig_20261104/rig.json --oak.arm left`. `oak.json`'s
-`base_from_oak` is the OAK colour camera's pose in that arm's base frame (4x4, metres), found from a ChArUco board lying
-on the table where the wrist camera and the OAK both see it, while the Jetson holds the arm still:
+The PC also runs the mounted Luxonis OAK-D stereo camera, in one process shared by both arms (`runner.py oak`,
+`perception/oak_service.py`): `uv pip install depthai` (v3) and, on Linux, the udev rule from Luxonis's install guide
+(`/etc/udev/rules.d/80-movidius.rules`). Start it before the perception processes:
+
+```bash
+python runner.py oak --extrinsics oak.json --hand-model hand_landmarker.task --preview
+```
+
+and give each arm's perception `--oak.service localhost:11490 --oak.arm left` (or `right`). The OAK then answers, for
+each arm:
+
+- **who is at it**: YOLO on the OAK's colour image finds every person; each is placed by the depth of the middle of
+  their box, belongs to the arm on the half of the image their head is in (the half that arm's base is seen in; the
+  rig file, `--rig`, gives the other base), and counts while ahead of it and within `--max-person-distance-metres` (1.45 m) of its base. This replaces the wrist camera's person
+  box, its 60% height rule and the ROI; other robots and laptops at the table are not people to YOLO
+  (`--yolo-confidence 0.4`). The head, not the box's centre, decides the half, since an arm stretched sideways widens
+  the box; and when everyone at the table is on one half and the other arm has nobody, the one nearest the middle
+  belongs to the other arm, since a person seated near the middle crosses it when they lean. With the first,
+  rough OAK calibration a person standing at the far table edge measured 1.25-1.4 m and one seated behind it 1.6 m;
+- **whether they hold a hand out**: MediaPipe's pose landmarker finds that person's wrists and the OAK's depth puts
+  them above the table; a wrist `--min-wrist-height-above-table` (0.20 m) up and `--min-wrist-ahead-of-person`
+  (0.40 m) nearer the arm than the person's body, for `--min-held-out-seconds` (0.3 s), is a hand held out. The
+  person has to reach toward the arm: a hand held palm up at the chest or out to the side does not count, since
+  standing it is as high as crossed arms or a phone held at the chest, and as near the body. Not the wrist camera's forward-reach rule: from the OAK, a seated person's hands on the table, crossed
+  arms or in their lap reach as far forward as a held-out hand. Keep the space between the person and the arm clear: a
+  hand on a laptop there is hidden by its lid, and the lid reads as a raised wrist;
+- **the receiver's palm**, for `--delivery near-hand`: the palm in front of the arm nearest its base, ahead of it, more
+  than `--min-palm-height-above-table` (5 cm) above the table and nearer its base than the other's.
+
+The preview draws each person's box in their arm's colour (green left, blue right, grey for nobody's) with their
+distance, and the status line every 2 s prints every person seen and how far they are from the nearer base.
+`--save-frames DIR` keeps every frame (colour, depth and a `frames.jsonl` line with each person's box and position
+and each arm's verdict) for analysis. Ctrl-C stops it cleanly. Plug the OAK into a USB 3 port with a USB 3 cable: on USB 2 its colour and depth get
+through at only about 8 frames/s, so the service streams 7 (`--frames-per-second`) and warns; any faster and frames
+queue on the camera and arrive a second late. The status line prints how old each frame is when processed.
+
+`oak.json`'s `base_from_oak` is the OAK colour camera's pose in one arm's base frame (`--extrinsics-arm`, left by
+default; 4x4, metres), found from a ChArUco board lying on the table where the wrist camera and the OAK both see it,
+while the Jetson holds the arm still:
 
 ```bash
 python runner.py calibrate-oak --jetson 192.168.50.2 --calibration wrist_camera.yml --camera-source usb-serial:<serial> \
@@ -467,9 +501,15 @@ python runner.py calibrate-oak --jetson 192.168.50.2 --calibration wrist_camera.
 ```
 
 Press Space for each placement of the board and Q when done; it prints each placement's estimate and their spread
-(the first calibration's four placements agreed within 34-103 mm and 2-7 degrees). The OAK's hand is the palm in front of this arm: ahead of its base, more than
-`--oak.min-height-above-table` (5 cm) above the table, and nearer this arm's base than the other arm's (from the rig
-file), so a person in front of the other arm is ignored.
+(the first calibration's four placements agreed within 34-103 mm and 2-7 degrees).
+
+After the OAK is tilted, `level-oak` corrects the calibration from the table instead of a new ChArUco session: with the
+table clear, it fits the table's plane in the OAK's depth and turns and lifts `base_from_oak` until that plane is
+level at `--table-z`. It keeps the position along the table and the heading, which a tilt barely changes.
+
+```bash
+python runner.py level-oak --extrinsics oak.json --output oak_levelled.json
+```
 
 Both machines need this repo installed, since the PC computes the camera's pose from the arm's joints with the same
 model. The wrist camera's calibration file is checked with
@@ -491,7 +531,7 @@ person. Every pick, put-back and retreat is planned when it is needed and checke
 plays; the follow checks every tick.
 
 `--delivery near-hand` takes the gift to the receiver's palm as a camera fixed above the table sees it (the PC's
-`--oak.extrinsics`, below): back at the look pose with the gift, the arm waits up to `--find-hand-timeout-seconds` for a
+`runner.py oak`, below): back at the look pose with the gift, the arm waits up to `--find-hand-timeout-seconds` for a
 palm in front of it that has stayed put for `--hand-still-seconds` (1 s), then lets go at the reachable point nearest
 above it, the gift's bottom `--hand-hover-clearance` over the palm. A hand held out at arm's length is usually beyond a
 straight-down grip (on the YAM, a palm 0.85 m out and 0.25 m up is 0.44 m beyond it), so the jaws tip forward, up to
