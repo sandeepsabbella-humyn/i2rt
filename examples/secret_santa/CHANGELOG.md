@@ -6,6 +6,13 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
+- **Spoken cues** (contract 7.0.0, link protocol 3). The Jetson announces each cue when it happens, in the state the PC
+  already polls (`cues_announced`, `last_cue`), and `perception` plays it on the PC's speaker
+  (`perception/audio_cues.py`): "Waiting for the next person" when it starts waiting, "Welcome to Secret Santa" when
+  the person is first seen, "Looking for a gift for you" when their held-out hand starts the handover, and "Ho ho ho"
+  once the gift is let go. The Jetson decides when, because only it knows when the hold, the clear-out and the release
+  end; the PC sees the phase change seconds later. The lines are synthesised once with Piper, offline, and cached as
+  WAV files. A count rather than an event, so a missed poll loses no cue and a restarted PC replays none.
 - **`runner.py level-oak` re-levels the OAK's calibration from the empty table after the OAK is tilted**
   (`calibration/oak_level.py`), so tilting it for a better view of the people does not mean a new ChArUco
   calibration. It takes the largest plane within 30 deg of the old calibration's level and refits every point
@@ -14,6 +21,14 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
   where the 1 cm fit alone spread over 17-26 deg.
 
 ### Changed
+- **The OAK service runs YOLO and the pose detector only while an arm needs to know who is at it** (waiting for or
+  checking a person). Each perception process says so whenever it polls; while no arm does (searching for gifts,
+  carrying one, looking for the receiver's palm) only the hand landmarker runs. Measured at 30 frames/s, the service
+  then takes about 0.8 of a CPU thread instead of 2.4, and frames are about 105 ms old when processed instead of 150.
+  An arm whose perception has not polled for 1 s does not count, so one arm runs palms only without the other; with no
+  arm polling (the preview on its own) people are still found. Counting a silent arm as needing people kept YOLO on
+  for a one-arm run, at 11 frames/s, and the palm's OAK view was about 0.2 s old when published: too little margin
+  under the Jetson's 0.3 s limit on a hand message.
 - **The OAK service pairs colour and depth on the camera and always processes the newest pair, stamped with its capture
   time** (`perception/oak_service.py`). It read each queue's oldest frame, each queue on its own, and stamped the frame
   with its arrival, so a preview a second behind still looked fresh to `perception`. On the rig the OAK was on USB 2,

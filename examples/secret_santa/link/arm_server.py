@@ -12,7 +12,7 @@ from typing import Callable, Optional
 import portal
 from pydantic import ValidationError
 
-from link.protocol import DEFAULT_PORT, PROTOCOL_VERSION, LinkReply, PerceptionMessage, Phase, StateMessage
+from link.protocol import DEFAULT_PORT, PROTOCOL_VERSION, Cue, LinkReply, PerceptionMessage, Phase, StateMessage
 
 
 class PerceptionInbox:
@@ -100,6 +100,8 @@ class StateBoard:
         self._lock = threading.Lock()
         self._phase = Phase.IDLE
         self._sequence = 0
+        self._cues_announced = 0
+        self._last_cue: Optional[Cue] = None
 
     @property
     def phase(self) -> Phase:
@@ -109,6 +111,11 @@ class StateBoard:
     def set_phase(self, phase: Phase) -> None:
         with self._lock:
             self._phase = phase
+
+    def announce(self, cue: Cue) -> None:
+        with self._lock:
+            self._cues_announced += 1
+            self._last_cue = cue
 
     def state(self) -> StateMessage:
         reading = [float(value) for value in self._read_joints()]  # type: ignore[attr-defined]
@@ -121,4 +128,6 @@ class StateBoard:
                 phase=self._phase,
                 joint_positions=tuple(reading[:6]),  # type: ignore[arg-type]
                 gripper_position=reading[6] if len(reading) > 6 else 1.0,
+                cues_announced=self._cues_announced,
+                last_cue=self._last_cue,
             )

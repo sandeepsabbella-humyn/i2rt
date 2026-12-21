@@ -66,6 +66,9 @@ USB2_FRAMES_PER_SECOND = 7.0
 (measured: 7 frames/s arrive 0.16 s after capture, 10 frames/s about 0.95 s)."""
 SYNC_THRESHOLD_MILLISECONDS = 20
 """Colour and depth are paired on the OAK when captured within this of each other (a frame is 33 ms at 30 frames/s)."""
+PERSON_REQUEST_SECONDS = 1.0
+"""An arm whose perception has not said within this whether it needs people (or that has no perception) is not
+running and does not count. With no arm counting, YOLO and the pose detector run, as for the preview on its own."""
 REOPEN_SECONDS = 3.0
 """After the OAK drops off USB, wait this long before opening it again (it re-enumerates in about a second)."""
 PREVIEW_WINDOW = "OAK service"
@@ -164,11 +167,14 @@ class OakService:
         if args.save_frames is not None:
             args.save_frames.mkdir(parents=True, exist_ok=True)
         self._server = portal.Server(args.port, name="oak-service")
+        self._person_requests: Dict[Arm, Tuple[bool, float]] = {}
+        """Per arm, whether its perception last said it needs people, and when (``time.monotonic()``)."""
         self._server.bind("arm_view", self._arm_view)
         self._server.start(block=False)
 
-    def _arm_view(self, arm: str) -> str:
+    def _arm_view(self, arm: str, wants_people: bool = True) -> str:
         with self._lock:
+            self._person_requests[arm] = (wants_people, time.monotonic())  # type: ignore[index]
             view = self._views.get(arm)  # type: ignore[call-overload]
         if view is None:
             view = OakArmView(
@@ -269,10 +275,12 @@ class OakService:
     ) -> None:
         self._last_timestamp_milliseconds = max(int(frame_pc_time * 1000), self._last_timestamp_milliseconds + 1)
         timestamp = self._last_timestamp_milliseconds  # MediaPipe's video mode needs increasing timestamps
-        result = self._yolo.predict(
-            image_bgr, classes=[0], conf=self._args.yolo_confidence, device=self._args.yolo_device, verbose=False
-        )[0]
-        boxes = [tuple(int(value) for value in box) for box in result.boxes.xyxy.cpu().numpy()]
+        boxes = []
+        if self._people_wanted():
+            result = self._yolo.predict(
+                image_bgr, classes=[0], conf=self._args.yolo_confidence, device=self._args.yolo_device, verbose=False
+            )[0]
+            boxes = [tuple(int(value) for value in box) for box in result.boxes.xyxy.cpu().numpy()]
         people = [(box, person_in_camera(box, depth_millimetres, lens)) for box in boxes]
         at_arms = people_at_arms(people, image_bgr.shape[1], self._bases, self._args.max_person_distance_metres)
         hands = self._hands.detect(image_bgr, timestamp)
@@ -320,6 +328,19 @@ class OakService:
         self.frame_count += 1
         if self._saver is not None:
             self._save(image_bgr, depth_millimetres, frame_pc_time, people, at_arms, wrist_reaches_at_arms, views)
+
+    def _people_wanted(self) -> bool:
+        """Whether any arm needs to know who is at it: no arm does while it searches for gifts, carries one or looks for
+        the receiver's palm, and then only the hand landmarker runs. An arm whose perception is not polling does not
+        count; with none polling (the preview on its own) people are wanted."""
+        now = time.monotonic()
+        with self._lock:
+            polling = [
+                wants_people
+                for wants_people, requested_at in self._person_requests.values()
+                if now - requested_at <= PERSON_REQUEST_SECONDS
+            ]
+        return not polling or any(polling)
 
     def _save(
         self,
@@ -372,7 +393,9 @@ class OakService:
     def _print_status(self, elapsed_seconds: float) -> None:
         with self._lock:
             views, frame = dict(self._views), self._frame
-        parts = [f"{self.frame_count / elapsed_seconds:.1f} frames/s"]
+        parts = [
+            f"{self.frame_count / elapsed_seconds:.1f} frames/s" + ("" if self._people_wanted() else " (palms only)")
+        ]
         if self.frame_ages_seconds:
             parts[0] += f", {np.median(self.frame_ages_seconds) * 1000:.0f} ms old when processed"
             self.frame_ages_seconds.clear()

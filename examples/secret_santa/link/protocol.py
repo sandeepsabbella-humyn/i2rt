@@ -4,7 +4,8 @@ The Jetson runs a ``portal`` server on ``DEFAULT_PORT``; the PC is the client an
 string and returning one JSON string:
 
 * ``get_state("{}")`` -> ``StateMessage``: the arm's joints, the Jetson's clock and the phase it is in. The PC polls it
-  (100 Hz) to know where the wrist camera was for each frame and which detectors the Jetson needs.
+  (100 Hz) to know where the wrist camera was for each frame and which detectors the Jetson needs, and plays each
+  ``Cue`` the Jetson announces on the PC's speaker.
 * ``publish(PerceptionMessage)`` -> ``LinkReply``: what the PC saw in one frame, for one phase.
 
 Frames and units: metres and radians, positions in the **arm base frame** (the arm MJCF's frame, as ``IKPlanner.fk``),
@@ -21,7 +22,7 @@ from typing import List, Literal, Optional, Tuple
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 DEFAULT_PORT = 11480
 
 Vector3 = Tuple[float, float, float]
@@ -47,6 +48,15 @@ class _Message(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class Cue(str, Enum):
+    """A spoken line, announced by the Jetson when it happens and played on the PC's speaker."""
+
+    WAITING_FOR_NEXT_PERSON = "waiting_for_next_person"
+    WELCOME = "welcome"
+    LOOKING_FOR_GIFT = "looking_for_gift"
+    HO_HO_HO = "ho_ho_ho"
+
+
 class StateMessage(_Message):
     """Jetson -> PC."""
 
@@ -59,6 +69,10 @@ class StateMessage(_Message):
     """Arm joints 1-6, radians."""
     gripper_position: float
     """0 = closed, 1 = open."""
+    cues_announced: int = Field(default=0, ge=0)
+    """How many cues the Jetson has announced: the PC plays ``last_cue`` each time this rises, so a missed poll loses
+    no cue and a restarted PC replays none."""
+    last_cue: Optional[Cue] = None
 
 
 class GiftSighting(_Message):

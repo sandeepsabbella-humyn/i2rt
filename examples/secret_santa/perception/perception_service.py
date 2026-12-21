@@ -33,6 +33,7 @@ import numpy as np
 import tyro
 from link.protocol import DEFAULT_PORT, GiftSighting, HandSighting, PerceptionMessage, Phase, StateMessage
 
+from perception.audio_cues import AudioConfig, CuePlayer
 from perception.camera_model import WristCamera, WristCameraCalibration
 from perception.gift_finder import GiftFinder, GiftFinderConfig, combine_searches
 from perception.hand_pose import HandPoseConfig
@@ -101,6 +102,8 @@ class PerceptionArgs:
     """The OAK service (``runner.py oak``): with ``--oak.service`` set, who is at this arm, whether they hold a hand
     out, and the receiver's palm while the gift hides it from the wrist camera (``--delivery near-hand``) all come from
     the mounted OAK."""
+    audio: AudioConfig = field(default_factory=AudioConfig)
+    """Spoken cues: the Jetson says when, this PC's speaker plays them (``perception/audio_cues.py``)."""
     preview: bool = False
     """Show the person detector's boxes, the region of interest and the person's arm keypoints in a window (needs a
     display)."""
@@ -182,6 +185,10 @@ class PerceptionService:
         self._camera_still_since_jetson_time = 0.0
         self._last_hand_timestamp_milliseconds = -1
         self.last_problem: Optional[str] = None
+
+    def needs_people(self) -> bool:
+        """Whether the Jetson is asking who is at the arm (or has not said yet what it is doing)."""
+        return self._phase in (None, Phase.WAIT_FOR_PERSON, Phase.CHECK_PERSON)
 
     def handle_frame(self, image_bgr: np.ndarray, arrival_pc_time: float) -> Optional[PerceptionMessage]:
         state = self._link.latest_state()
@@ -375,8 +382,11 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     hand_held_out_answers: List[bool] = []
     gift_counts: List[int] = []
     last_status, accepted_before, refused_before, reported_error = time.monotonic(), 0, 0, ""
+    cue_player = CuePlayer(args.audio) if args.audio.enabled else None
     try:
         while True:
+            if cue_player is not None:
+                cue_player.follow(link.latest_state())
             stamped = trigger.next_stamped_frame()
             if stamped is None:
                 continue
@@ -388,6 +398,8 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
                 )
             if link.is_connected(JETSON_SILENCE_SECONDS):
                 message = service.handle_frame(image_bgr, arrival_pc_time)
+                if oak is not None:
+                    oak.wants_people = service.needs_people()
                 if message is not None:
                     link.publish(message)
                     sent_jetson_time = link.to_jetson_time(time.monotonic())
@@ -451,6 +463,8 @@ def run(args: Annotated[PerceptionArgs, tyro.conf.arg(name="")]) -> None:
     except KeyboardInterrupt:
         print("stopped")
     finally:
+        if cue_player is not None:
+            cue_player.stop()
         trigger.close()
         if oak is not None:
             oak.close()

@@ -1,4 +1,4 @@
-# The i2rt contract, v6.0.0
+# The i2rt contract, v7.0.0
 
 This page says what i2rt accepts and what it produces, for anyone who builds on it without reading its code: a new arm
 revision or gripper, a program that drives a robot through `get_yam_robot`, or a tool that reads a demo's results. It
@@ -127,10 +127,11 @@ Jetson serves `portal` on TCP port `11480`; the PC calls two methods, each takin
 
 | method | argument | returns |
 |---|---|---|
-| `get_state` | `"{}"` | `StateMessage`: `protocol_version`, `sequence`, `jetson_time_seconds`, `phase`, `joint_positions` (6, rad), `gripper_position` (0 closed .. 1 open) |
+| `get_state` | `"{}"` | `StateMessage`: `protocol_version`, `sequence`, `jetson_time_seconds`, `phase`, `joint_positions` (6, rad), `gripper_position` (0 closed .. 1 open), `cues_announced` (count), `last_cue` |
 | `publish` | `PerceptionMessage`: `protocol_version`, `sequence`, `phase`, `frame_time_jetson_seconds`, optional `person_in_roi`, `hand_held_out` (that person holds a hand out to the arm), `gifts` (nearest the tool centre first: top-face centre, yaw, size), `hand` (palm centre and normal, flat/open, palm width, how depth was found, seconds still, confidence) | `LinkReply`: `accepted`, `reason` |
 
-`phase` is one of `idle`, `wait_for_person`, `find_gifts`, `check_person`, `find_hand`, `follow_hand`. Positions are
+`last_cue` is one of `waiting_for_next_person`, `welcome`, `looking_for_gift`, `ho_ho_ho` (or null): the PC plays it
+each time `cues_announced` rises. `phase` is one of `idle`, `wait_for_person`, `find_gifts`, `check_person`, `find_hand`, `follow_hand`. Positions are
 metres in the arm base frame (the arm MJCF's frame); times are seconds on the **Jetson's** monotonic clock (the PC
 converts each frame's capture time, latency taken off, using the clock offset from its fastest `get_state` round
 trips). Protocol version: **2**.
@@ -237,6 +238,10 @@ Consumers pin the version they read: `from i2rt.contract import CONTRACT_VERSION
 
 ## Changelog
 
+- **7.0.0** (2026-12-21): link protocol version 3. `StateMessage` gains `cues_announced` and `last_cue`: the Jetson
+  announces spoken cues (waiting for the next person, welcome, looking for a gift, ho ho ho) and `perception` plays
+  them on the PC's speaker, with `--audio.*` (on by default; `--audio.no-enabled` turns it off). Major: a version-2 PC
+  or Jetson is refused by the other side, so both must be updated together.
 - **6.0.0** (2026-12-20): the OAK runs in its own process, `oak`, which serves both arms; `perception` reads it with
   `--oak.service host:port --oak.arm left|right`, and with it the person check and the held-out hand come from the OAK
   (a person within `--max-person-distance-metres` of the arm's base) instead of the wrist camera's box height and ROI.

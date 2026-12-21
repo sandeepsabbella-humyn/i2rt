@@ -1,7 +1,7 @@
 """Between the OAK service (``runner.py oak``, one process that owns the OAK) and each arm's perception process.
 
-The service runs a ``portal`` server on ``DEFAULT_OAK_PORT`` with one method, ``arm_view``: given an arm's name it
-answers that arm's latest ``OakArmView`` as JSON. A perception process polls it with ``OakClient``. Both run on the
+The service runs a ``portal`` server on ``DEFAULT_OAK_PORT`` with one method, ``arm_view``: given an arm's name, and
+whether that arm needs to know who is at it, it answers that arm's latest ``OakArmView`` as JSON. A perception process polls it with ``OakClient``. Both run on the
 same PC, so their ``time.monotonic()`` clocks are the same clock.
 """
 
@@ -54,6 +54,8 @@ class OakClient:
         self._lock = threading.Lock()
         self._latest: Optional[OakArmView] = None
         self.last_error = ""
+        self.wants_people = True
+        """Whether this arm needs to know who is at it; while it does not, the service skips YOLO and the pose detector."""
         self._stop_requested = False
         self._thread = threading.Thread(target=self._poll, name="oak-poller", daemon=True)
         self._thread.start()
@@ -62,7 +64,9 @@ class OakClient:
         while not self._stop_requested:
             started = time.monotonic()
             try:
-                view = OakArmView.model_validate_json(str(self._client.arm_view(self._config.arm).result()))
+                view = OakArmView.model_validate_json(
+                    str(self._client.arm_view(self._config.arm, self.wants_people).result())
+                )
                 with self._lock:
                     self._latest = view
                 self.last_error = view.problem or ""

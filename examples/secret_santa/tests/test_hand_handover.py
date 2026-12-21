@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from core.hand_follow import FollowConfig
 from link.arm_server import PerceptionInbox, StateBoard
-from link.protocol import GiftSighting, Phase
+from link.protocol import Cue, GiftSighting, Phase
 from link.scripted_perception import PerceptionScript, ScriptedPerception
 from tasks.hand_handover import (
     GIFT_BOTTOM_BELOW_GRASP_SITE_FRACTION,
@@ -227,3 +227,13 @@ def test_scripted_perception_cannot_drive_a_real_arm() -> None:
 
     with pytest.raises(SystemExit, match="--perception pc"):
         run(Args(hardware=HardwareOptions(enabled=True)))
+
+
+def test_the_cues_follow_the_person_from_waiting_to_the_gift_search(
+    plans: FixedPlans, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    announced: List[Cue] = []
+    monkeypatch.setattr(StateBoard, "announce", lambda board, cue: announced.append(cue))
+    args = fast_args()
+    run_handover(plans, monkeypatch, quick_script(args), args)
+    assert announced == [Cue.WAITING_FOR_NEXT_PERSON, Cue.WELCOME, Cue.LOOKING_FOR_GIFT]

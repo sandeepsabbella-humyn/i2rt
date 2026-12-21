@@ -46,7 +46,7 @@ from core.joint_limits import model_joint_limits, rig_joint_limits
 from core.planning import IKPlanner, PlannedTrajectory, Waypoint
 from link.arm_server import ArmLinkServer, PerceptionInbox, StateBoard
 from link.perception_client import JetsonLink
-from link.protocol import DEFAULT_PORT, GiftSighting, PerceptionMessage, Phase
+from link.protocol import DEFAULT_PORT, Cue, GiftSighting, PerceptionMessage, Phase
 from link.scripted_perception import PerceptionScript, ScriptedPerception
 from perception.camera_model import WristCamera, WristCameraCalibration
 from scipy.spatial.transform import Rotation
@@ -642,8 +642,12 @@ class HandHandover:
         started = self._clock()
         present_since: Optional[float] = None
         last_reason = ""
+        welcomed = phase != Phase.WAIT_FOR_PERSON
         while timeout_seconds is None or self._clock() - started < timeout_seconds:
             message = self._latest(phase, started)
+            if not welcomed and message is not None and message.person_in_roi:
+                self.board.announce(Cue.WELCOME)
+                welcomed = True
             if message is not None and message.person_in_roi and (not with_hand_held_out or message.hand_held_out):
                 present_since = present_since if present_since is not None else self._clock()
                 reason = f"confirming: must last {self.args.person_confirm_seconds:.1f} s"
@@ -694,7 +698,9 @@ class HandHandover:
         else:
             waiting_for = "a person holding a hand out" if self.args.wait_for_held_out_hand else "a person"
             print(f"waiting for {waiting_for} in the region of interest ...", flush=True)
+            self.board.announce(Cue.WAITING_FOR_NEXT_PERSON)
             self._person_stays(Phase.WAIT_FOR_PERSON, None, with_hand_held_out=self.args.wait_for_held_out_hand)
+            self.board.announce(Cue.LOOKING_FOR_GIFT)
         print("person -> looking for gifts")
         self._straighten_wrist(self._open)
         self._play(self.plans.to_observe)
@@ -853,6 +859,8 @@ class HandHandover:
         while True:
             outcome = self.handover_once()
             print(f"handover: {outcome}")
+            if outcome == "delivered":
+                self.board.announce(Cue.HO_HO_HO)
             if self.args.once:
                 return True
             self._to_waiting_pose(self._open)

@@ -489,7 +489,7 @@ distance, and the status line every 2 s prints every person seen and how far the
 `--save-frames DIR` keeps every frame (colour, depth and a `frames.jsonl` line with each person's box and position
 and each arm's verdict) for analysis. Ctrl-C stops it cleanly. Plug the OAK into a USB 3 port with a USB 3 cable: on USB 2 its colour and depth get
 through at only about 8 frames/s, so the service streams 7 (`--frames-per-second`) and warns; any faster and frames
-queue on the camera and arrive a second late. The status line prints how old each frame is when processed.
+queue on the camera and arrive a second late. The status line prints how old each frame is when processed. YOLO and the pose detector run only while an arm waits for or checks a person: during the gift search, the carry and the hand search only the hand landmarker runs, and the status line says "palms only".
 
 `oak.json`'s `base_from_oak` is the OAK colour camera's pose in one arm's base frame (`--extrinsics-arm`, left by
 default; 4x4, metres), found from a ChArUco board lying on the table where the wrist camera and the OAK both see it,
@@ -538,6 +538,13 @@ straight-down grip (on the YAM, a palm 0.85 m out and 0.25 m up is 0.44 m beyond
 level, if that gets nearer: level gets within 0.10 m of that palm. The arm moves to the release point and back in joint
 space, the path planned and checked against the joint limits once the palm is known. With no palm in time, or none it
 can reach nearer than the drop spot, it drops the gift at `--task.drop-xyz` as `--delivery drop` does.
+
+The arm speaks through the PC's speaker: "Waiting for the next person", "Welcome to Secret Santa" when a person is
+first seen, "Looking for a gift for you" when their held-out hand starts the handover, and "Ho ho ho" once the gift is
+let go. The Jetson announces each cue and `perception` plays it (`perception/audio_cues.py`), synthesised once with
+Piper (offline text to speech) into `--audio.clips`. Set it up on the PC with `uv pip install piper-tts` and
+`python -m piper.download_voices en_US-ryan-high` in a directory, then pass `--audio.voice
+<directory>/en_US-ryan-high.onnx`; `--audio.no-enabled` turns the cues off.
 
 ```bash
 python runner.py hand-handover --dry-run   # plan the fixed paths and check the handover zone is reachable
