@@ -54,6 +54,11 @@ class PerceptionInbox:
             self._latest = message
         return LinkReply(accepted=True)
 
+    def newest(self) -> Optional[PerceptionMessage]:
+        """The newest message whatever its phase or age, to say why ``latest`` found none."""
+        with self._lock:
+            return self._latest
+
     def latest(self, phase: Phase, max_age_seconds: float) -> Optional[PerceptionMessage]:
         """The newest message for ``phase`` whose frame is at most ``max_age_seconds`` old, else None."""
         with self._lock:

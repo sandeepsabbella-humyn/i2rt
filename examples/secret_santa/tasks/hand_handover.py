@@ -641,16 +641,34 @@ class HandHandover:
         self._set_phase(phase)
         started = self._clock()
         present_since: Optional[float] = None
+        last_reason = ""
         while timeout_seconds is None or self._clock() - started < timeout_seconds:
             message = self._latest(phase, started)
             if message is not None and message.person_in_roi and (not with_hand_held_out or message.hand_held_out):
                 present_since = present_since if present_since is not None else self._clock()
+                reason = f"confirming: must last {self.args.person_confirm_seconds:.1f} s"
                 if self._clock() - present_since >= self.args.person_confirm_seconds:
+                    print(f"[{phase.value}] confirmed after {self._clock() - present_since:.1f} s", flush=True)
                     return True
             else:
                 present_since = None
+                reason = self._why_not_present(phase, message)
+            if reason != last_reason:
+                print(f"[{phase.value}] {reason}", flush=True)
+                last_reason = reason
             self._sleep(0.02)
         return False
+
+    def _why_not_present(self, phase: Phase, message: Optional[PerceptionMessage]) -> str:
+        if message is not None:
+            return "nobody in the region" if not message.person_in_roi else "person, but no hand held out"
+        newest = self.inbox.newest()
+        if newest is None:
+            return "no message from the PC yet"
+        if newest.phase != phase:
+            return f"the PC's newest message is for {newest.phase.value}, not {phase.value}"
+        age_seconds = self._clock() - newest.frame_time_jetson_seconds
+        return f"the PC's newest message is {age_seconds:.2f} s old (stale, or taken before this wait began)"
 
     def _wait_until_clear(self) -> None:
         self._set_phase(Phase.WAIT_FOR_PERSON)

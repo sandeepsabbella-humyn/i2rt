@@ -127,6 +127,7 @@ class _Frame:
     """Every person's box and place in the OAK's frame (None without depth)."""
     at_arms: Dict[Arm, Optional[PersonAtArm]]
     poses: Dict[Arm, Optional[HandPose]]
+    wrist_reaches: Dict[Arm, Dict[str, Optional[WristReach]]]
     palms: Dict[Arm, Optional[PalmAtArm]]
     views: Dict[Arm, Optional[OakArmView]]
 
@@ -315,7 +316,7 @@ class OakService:
             )
         with self._lock:
             self._views = views
-            self._frame = _Frame(image_bgr, people, at_arms, poses, palms, views)
+            self._frame = _Frame(image_bgr, people, at_arms, poses, wrist_reaches_at_arms, palms, views)
         self.frame_count += 1
         if self._saver is not None:
             self._save(image_bgr, depth_millimetres, frame_pc_time, people, at_arms, wrist_reaches_at_arms, views)
@@ -394,9 +395,29 @@ class OakService:
                 parts.append(f"{arm}: nobody")
             else:
                 held_out = "hand held out" if view.hand_held_out else "no hand held out"
-                parts.append(f"{arm}: person at {view.person_distance_metres:.2f} m, {held_out}")
+                wrists = "" if frame is None else f" ({self._describe_wrists(frame, arm)})"
+                parts.append(f"{arm}: person at {view.person_distance_metres:.2f} m, {held_out}{wrists}")
         print("[oak] " + "; ".join(parts), flush=True)
         self.frame_count = 0
+
+    def _describe_wrists(self, frame: _Frame, arm: Arm) -> str:
+        """Each wrist against the held-out thresholds, so a hand that does not count says which one it missed."""
+        if frame.poses[arm] is None:
+            return "no body pose"
+        described = []
+        for side, reach in frame.wrist_reaches[arm].items():
+            if reach is None:
+                described.append(f"{side} wrist unseen or no depth")
+                continue
+            high_enough = reach.height_above_table_metres >= self._args.min_wrist_height_above_table
+            far_enough = reach.ahead_of_person_metres >= self._args.min_wrist_ahead_of_person
+            described.append(
+                f"{side} wrist {reach.height_above_table_metres:.2f} m up"
+                f"{'' if high_enough else f' < {self._args.min_wrist_height_above_table:.2f}'}, "
+                f"{reach.ahead_of_person_metres:.2f} m ahead"
+                f"{'' if far_enough else f' < {self._args.min_wrist_ahead_of_person:.2f}'}"
+            )
+        return "; ".join(described) or "no wrists"
 
     def _show(self) -> None:
         with self._lock:

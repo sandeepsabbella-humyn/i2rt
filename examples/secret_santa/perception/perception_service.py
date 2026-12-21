@@ -176,6 +176,7 @@ class PerceptionService:
         """The latest gift search, for the preview."""
         self._sequence = int(time.time() * 1000)  # past any number a previous run sent, so a restart is not refused
         self._phase: Optional[Phase] = None
+        self._last_person_answer: Optional[Tuple[bool, Optional[bool]]] = None
         self._gift_searches: List[List[GiftSighting]] = []
         self._still_camera_position: Optional[np.ndarray] = None
         self._camera_still_since_jetson_time = 0.0
@@ -211,6 +212,10 @@ class PerceptionService:
                 if oak_view is None:
                     return self._problem("no fresh view from the OAK service")
                 fields["person_in_roi"], fields["hand_held_out"] = oak_view.person_present, oak_view.hand_held_out
+            answer = (fields["person_in_roi"], fields["hand_held_out"])
+            if answer != self._last_person_answer:
+                print(f"[{phase.value}] sending person in region {answer[0]}, hand held out {answer[1]}", flush=True)
+                self._last_person_answer = answer
         elif phase == Phase.FIND_GIFTS:
             if not self._camera_is_still(tool_pose, frame_time):
                 pass  # the camera is still shaking
