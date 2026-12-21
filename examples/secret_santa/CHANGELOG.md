@@ -6,13 +6,16 @@ changes, behaviour changes of a task) is recorded here in the same commit as the
 ## Unreleased
 
 ### Added
-- **Spoken cues** (contract 7.0.0, link protocol 3). The Jetson announces each cue when it happens, in the state the PC
-  already polls (`cues_announced`, `last_cue`), and `perception` plays it on the PC's speaker
-  (`perception/audio_cues.py`): "Waiting for the next person" when it starts waiting, "Welcome to Secret Santa" when
-  the person is first seen, "Looking for a gift for you" when their held-out hand starts the handover, and "Ho ho ho"
-  once the gift is let go. The Jetson decides when, because only it knows when the hold, the clear-out and the release
-  end; the PC sees the phase change seconds later. The lines are synthesised once with Piper, offline, and cached as
-  WAV files. A count rather than an event, so a missed poll loses no cue and a restarted PC replays none.
+- **Spoken cues** (contract 8.0.0, link protocol 4). The Jetson announces each cue when it happens, in the state the PC
+  already polls (`cues_announced`, `recent_cues`), and `perception` plays them in order on the PC's speaker
+  (`perception/audio_cues.py`): "Waiting for the next person" when it starts waiting; "Welcome to Secret Santa" and
+  "Please hold out your hands if you want a gift" once a person has stayed `--welcome-after-seconds` (1.5 s; someone
+  passing by is not welcomed), or only the welcome when their held-out hand starts the handover sooner; "Looking for a
+  gift for you" as it starts; "Uh oh! Out of gifts, sorry" when no gift is found; and "Ho ho ho" as soon as the gripper
+  has let go, before the arm moves back. The Jetson decides when, because only it knows when the hold, the clear-out
+  and the release end. The lines are synthesised once with Piper, offline, and cached as WAV files. A count and the
+  latest cues rather than events, so a missed poll loses no cue and a restarted PC replays none; a cue waits for the
+  one playing to finish.
 - **`runner.py level-oak` re-levels the OAK's calibration from the empty table after the OAK is tilted**
   (`calibration/oak_level.py`), so tilting it for a better view of the people does not mean a new ChArUco
   calibration. It takes the largest plane within 30 deg of the old calibration's level and refits every point

@@ -7,12 +7,21 @@ If the PC stops sending, messages simply age out.
 
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, List, Optional
 
 import portal
 from pydantic import ValidationError
 
-from link.protocol import DEFAULT_PORT, PROTOCOL_VERSION, Cue, LinkReply, PerceptionMessage, Phase, StateMessage
+from link.protocol import (
+    DEFAULT_PORT,
+    PROTOCOL_VERSION,
+    RECENT_CUES,
+    Cue,
+    LinkReply,
+    PerceptionMessage,
+    Phase,
+    StateMessage,
+)
 
 
 class PerceptionInbox:
@@ -101,7 +110,7 @@ class StateBoard:
         self._phase = Phase.IDLE
         self._sequence = 0
         self._cues_announced = 0
-        self._last_cue: Optional[Cue] = None
+        self._recent_cues: List[Cue] = []
 
     @property
     def phase(self) -> Phase:
@@ -115,7 +124,7 @@ class StateBoard:
     def announce(self, cue: Cue) -> None:
         with self._lock:
             self._cues_announced += 1
-            self._last_cue = cue
+            self._recent_cues = (self._recent_cues + [cue])[-RECENT_CUES:]
 
     def state(self) -> StateMessage:
         reading = [float(value) for value in self._read_joints()]  # type: ignore[attr-defined]
@@ -129,5 +138,5 @@ class StateBoard:
                 joint_positions=tuple(reading[:6]),  # type: ignore[arg-type]
                 gripper_position=reading[6] if len(reading) > 6 else 1.0,
                 cues_announced=self._cues_announced,
-                last_cue=self._last_cue,
+                recent_cues=list(self._recent_cues),
             )

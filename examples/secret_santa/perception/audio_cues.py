@@ -9,16 +9,19 @@ import hashlib
 import shutil
 import subprocess
 import wave
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Deque, Dict, Optional
 
 from link.protocol import Cue, StateMessage
 
 CUE_LINES: Dict[Cue, str] = {
     Cue.WAITING_FOR_NEXT_PERSON: "Waiting for the next person.",
     Cue.WELCOME: "Welcome to Secret Santa!",
+    Cue.HOLD_OUT_HANDS: "Please hold out your hands if you want a gift!",
     Cue.LOOKING_FOR_GIFT: "Looking for a gift for you!",
+    Cue.OUT_OF_GIFTS: "Uh oh! Out of gifts, sorry!",
     Cue.HO_HO_HO: "Ho, ho, ho!",
 }
 
@@ -55,7 +58,7 @@ def synthesise_clips(config: AudioConfig) -> Dict[Cue, Path]:
 
 
 class CuePlayer:
-    """Plays each cue the Jetson announces, once. A new cue cuts off one still playing."""
+    """Plays each cue the Jetson announces, once, in order: a cue waits for the one playing to finish."""
 
     def __init__(self, config: AudioConfig) -> None:
         if shutil.which(config.player) is None:
@@ -72,17 +75,19 @@ class CuePlayer:
         self._cues_heard: Optional[int] = None
         """The Jetson's cue count when last seen; None until the first state, whose cue is from before this PC."""
         self._playing: Optional[subprocess.Popen] = None
+        self._waiting: Deque[Cue] = deque()
 
     def follow(self, state: Optional[StateMessage]) -> None:
-        if state is None:
-            return
-        is_new = self._cues_heard is not None and state.cues_announced > self._cues_heard
-        if is_new and state.last_cue is not None:
-            self.play(state.last_cue)
-        self._cues_heard = state.cues_announced
+        """Queue the cues announced since the last state, and start the next one once the speaker is free."""
+        if state is not None:
+            if self._cues_heard is not None and state.cues_announced > self._cues_heard:
+                new_count = min(state.cues_announced - self._cues_heard, len(state.recent_cues))
+                self._waiting.extend(state.recent_cues[-new_count:])
+            self._cues_heard = state.cues_announced
+        if self._waiting and (self._playing is None or self._playing.poll() is not None):
+            self.play(self._waiting.popleft())
 
     def play(self, cue: Cue) -> None:
-        self.stop()
         print(f"[audio] {CUE_LINES[cue]}", flush=True)
         self._playing = subprocess.Popen(
             [self._player, str(self._clips[cue])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL

@@ -111,6 +111,9 @@ class Args(CommonArgs):
     person_confirm_seconds: float = 0.5
     """A person must stand in the region of interest this long before the arm moves (holding a hand out, with
     --wait-for-held-out-hand)."""
+    welcome_after_seconds: float = 1.5
+    """A person must stay at the arm this long to be welcomed and asked to hold out their hands: someone passing by is
+    not. A person who holds a hand out sooner is welcomed as the handover starts, without being asked."""
     wait_for_held_out_hand: bool = True
     """Start only for a person holding a hand out to the arm, not for anyone standing there. Needs the PC's hand pose
     detector (on by default)."""
@@ -509,6 +512,17 @@ class HandHandover:
             stall_ticks=hardware.stall_ticks,
         )
 
+    def _play_announcing_release(self, trajectory: PlannedTrajectory) -> None:
+        """Play a trajectory that lets go of the gift, announcing it as soon as its release segment (the gripper
+        opening, then the dwell) ends, before the arm moves away."""
+        released_at = max(index for index, label in enumerate(trajectory.labels) if label.startswith("release")) + 1
+        until_released, after_release = slice(None, released_at), slice(released_at - 1, None)
+        self._play(replace(trajectory, joint_positions=trajectory.joint_positions[until_released],
+                           labels=trajectory.labels[until_released]))  # fmt: skip
+        self.board.announce(Cue.HO_HO_HO)
+        self._play(replace(trajectory, joint_positions=trajectory.joint_positions[after_release],
+                           labels=trajectory.labels[after_release]))  # fmt: skip
+
     def _to_waiting_pose(self, gripper: float) -> None:
         ramp_to(self.robot, np.append(self.plans.waiting_joint_positions, gripper), WRIST_RAMP_SECONDS)
 
@@ -643,16 +657,26 @@ class HandHandover:
         present_since: Optional[float] = None
         last_reason = ""
         welcomed = phase != Phase.WAIT_FOR_PERSON
+        person_since: Optional[float] = None
         while timeout_seconds is None or self._clock() - started < timeout_seconds:
             message = self._latest(phase, started)
-            if not welcomed and message is not None and message.person_in_roi:
-                self.board.announce(Cue.WELCOME)
-                welcomed = True
+            if not welcomed and message is not None:
+                if not message.person_in_roi:
+                    person_since = None
+                elif person_since is None:
+                    person_since = self._clock()
+                if person_since is not None and self._clock() - person_since >= self.args.welcome_after_seconds:
+                    self.board.announce(Cue.WELCOME)
+                    if not message.hand_held_out:
+                        self.board.announce(Cue.HOLD_OUT_HANDS)
+                    welcomed = True
             if message is not None and message.person_in_roi and (not with_hand_held_out or message.hand_held_out):
                 present_since = present_since if present_since is not None else self._clock()
                 reason = f"confirming: must last {self.args.person_confirm_seconds:.1f} s"
                 if self._clock() - present_since >= self.args.person_confirm_seconds:
                     print(f"[{phase.value}] confirmed after {self._clock() - present_since:.1f} s", flush=True)
+                    if not welcomed:
+                        self.board.announce(Cue.WELCOME)
                     return True
             else:
                 present_since = None
@@ -717,6 +741,8 @@ class HandHandover:
                 break
         if pick is None or gift is None:
             print("no gift found" if not gifts else "no gift is within reach")
+            if not gifts:
+                self.board.announce(Cue.OUT_OF_GIFTS)
             self._set_phase(Phase.IDLE)
             self._play(_reversed(self.plans.to_observe))
             return "no_gifts" if not gifts else "unreachable"
@@ -727,7 +753,7 @@ class HandHandover:
             return self._release_near_hand(gift)
         if self.plans.drop is not None:
             print(f"dropping the gift at {np.round(self.args.task.drop_xyz, 3).tolist()}")
-            self._play(self.plans.drop)
+            self._play_announcing_release(self.plans.drop)
             return "delivered"
 
         self._to_waiting_pose(self._hold)
@@ -758,6 +784,8 @@ class HandHandover:
 
         print("open hand -> following it")
         status, joint_positions = self._follow_hand(gift)
+        if status == FollowStatus.RELEASE:
+            self.board.announce(Cue.HO_HO_HO)
         gripper = self._open if status == FollowStatus.RELEASE else self._hold
         retreat = self.plan_retreat(joint_positions, gripper)
         if retreat is not None:
@@ -796,9 +824,9 @@ class HandHandover:
         if release is None:
             assert self.plans.drop is not None
             print(f"dropping the gift at {np.round(self.args.task.drop_xyz, 3).tolist()}")
-            self._play(self.plans.drop)
+            self._play_announcing_release(self.plans.drop)
             return "delivered"
-        self._play(release)
+        self._play_announcing_release(release)
         return "delivered"
 
     def _put_back(self, gift: GiftSighting) -> None:
@@ -859,8 +887,6 @@ class HandHandover:
         while True:
             outcome = self.handover_once()
             print(f"handover: {outcome}")
-            if outcome == "delivered":
-                self.board.announce(Cue.HO_HO_HO)
             if self.args.once:
                 return True
             self._to_waiting_pose(self._open)

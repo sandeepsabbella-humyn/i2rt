@@ -22,7 +22,7 @@ from typing import List, Literal, Optional, Tuple
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 DEFAULT_PORT = 11480
 
 Vector3 = Tuple[float, float, float]
@@ -53,8 +53,14 @@ class Cue(str, Enum):
 
     WAITING_FOR_NEXT_PERSON = "waiting_for_next_person"
     WELCOME = "welcome"
+    HOLD_OUT_HANDS = "hold_out_hands"
     LOOKING_FOR_GIFT = "looking_for_gift"
+    OUT_OF_GIFTS = "out_of_gifts"
     HO_HO_HO = "ho_ho_ho"
+
+
+RECENT_CUES = 8
+"""How many of the latest cues the state carries: more than are ever announced between two of the PC's polls."""
 
 
 class StateMessage(_Message):
@@ -70,9 +76,10 @@ class StateMessage(_Message):
     gripper_position: float
     """0 = closed, 1 = open."""
     cues_announced: int = Field(default=0, ge=0)
-    """How many cues the Jetson has announced: the PC plays ``last_cue`` each time this rises, so a missed poll loses
-    no cue and a restarted PC replays none."""
-    last_cue: Optional[Cue] = None
+    """How many cues the Jetson has announced: when it rises by n, the PC plays the last n of ``recent_cues`` in order,
+    so a missed poll loses no cue and a restarted PC replays none."""
+    recent_cues: List[Cue] = Field(default_factory=list, max_length=RECENT_CUES)
+    """The latest cues, oldest first."""
 
 
 class GiftSighting(_Message):

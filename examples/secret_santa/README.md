@@ -539,12 +539,13 @@ level, if that gets nearer: level gets within 0.10 m of that palm. The arm moves
 space, the path planned and checked against the joint limits once the palm is known. With no palm in time, or none it
 can reach nearer than the drop spot, it drops the gift at `--task.drop-xyz` as `--delivery drop` does.
 
-The arm speaks through the PC's speaker: "Waiting for the next person", "Welcome to Secret Santa" when a person is
-first seen, "Looking for a gift for you" when their held-out hand starts the handover, and "Ho ho ho" once the gift is
-let go. The Jetson announces each cue and `perception` plays it (`perception/audio_cues.py`), synthesised once with
-Piper (offline text to speech) into `--audio.clips`. Set it up on the PC with `uv pip install piper-tts` and
-`python -m piper.download_voices en_US-ryan-high` in a directory, then pass `--audio.voice
-<directory>/en_US-ryan-high.onnx`; `--audio.no-enabled` turns the cues off.
+The arm speaks through the PC's speaker: "Waiting for the next person"; "Welcome to Secret Santa" and "Please hold out
+your hands if you want a gift" once a person has stayed `--welcome-after-seconds` (1.5 s), or only the welcome if
+their held-out hand starts the handover sooner; "Looking for a gift for you" as it starts; "Uh oh! Out of gifts,
+sorry" when it finds none; and "Ho ho ho" as soon as it lets go. The Jetson announces each cue and `perception` plays
+them in order (`perception/audio_cues.py`), synthesised once with Piper (offline text to speech) into `--audio.clips`.
+Set it up on the PC with `uv pip install piper-tts` and `python -m piper.download_voices en_US-ryan-high` in a
+directory, then pass `--audio.voice <directory>/en_US-ryan-high.onnx`; `--audio.no-enabled` turns the cues off.
 
 ```bash
 python runner.py hand-handover --dry-run   # plan the fixed paths and check the handover zone is reachable

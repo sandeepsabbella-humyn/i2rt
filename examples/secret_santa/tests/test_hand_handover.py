@@ -229,11 +229,34 @@ def test_scripted_perception_cannot_drive_a_real_arm() -> None:
         run(Args(hardware=HardwareOptions(enabled=True)))
 
 
-def test_the_cues_follow_the_person_from_waiting_to_the_gift_search(
-    plans: FixedPlans, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "holds_hand_out, expected",
+    [
+        (True, [Cue.WAITING_FOR_NEXT_PERSON, Cue.WELCOME, Cue.LOOKING_FOR_GIFT, Cue.HO_HO_HO]),
+        (False, [Cue.WAITING_FOR_NEXT_PERSON, Cue.WELCOME, Cue.HOLD_OUT_HANDS, Cue.LOOKING_FOR_GIFT, Cue.HO_HO_HO]),
+    ],
+)
+def test_the_cues_follow_the_person_and_ho_ho_ho_comes_with_the_open_gripper(
+    monkeypatch: pytest.MonkeyPatch, holds_hand_out: bool, expected: List[Cue]
 ) -> None:
+    """A person holding a hand out at once is welcomed without being asked to; one who stays without is asked once
+    they have stayed --welcome-after-seconds (here 0, and a hand is not needed to start)."""
+    args = replace(fast_args("near-hand"), hand_still_seconds=0.05, welcome_after_seconds=0.0 if not holds_hand_out
+                   else 1.5, wait_for_held_out_hand=holds_hand_out)  # fmt: skip
+    near_hand_plans = plan_fixed(args)
     announced: List[Cue] = []
-    monkeypatch.setattr(StateBoard, "announce", lambda board, cue: announced.append(cue))
-    args = fast_args()
-    run_handover(plans, monkeypatch, quick_script(args), args)
-    assert announced == [Cue.WAITING_FOR_NEXT_PERSON, Cue.WELCOME, Cue.LOOKING_FOR_GIFT]
+    arm_at_ho_ho_ho: List[np.ndarray] = []
+
+    def record(board: StateBoard, cue: Cue) -> None:
+        announced.append(cue)
+        if cue == Cue.HO_HO_HO:
+            arm_at_ho_ho_ho.append(np.array(board.state().joint_positions + (board.state().gripper_position,)))
+
+    monkeypatch.setattr(StateBoard, "announce", record)
+    outcome, _, _ = run_handover(near_hand_plans, monkeypatch, quick_script(args, holds_hand_out=holds_hand_out), args)
+    assert outcome == "delivered"
+    assert announced == expected
+    assert arm_at_ho_ho_ho[0][6] > OPEN_THRESHOLD, "ho ho ho before the gripper opened"
+    assert not np.allclose(arm_at_ho_ho_ho[0][:6], near_hand_plans.park_joint_positions, atol=0.05), (
+        "ho ho ho after the arm went back"
+    )
